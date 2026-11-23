@@ -1,0 +1,155 @@
+"""Mirror compatibility reports into a short path for the Firebase Console.
+
+Source layout written by the app (long, and fixed by the shipped APK):
+
+  compatibility_devices/{manufacturer}/{model}/{config}/reporters/{uid}/tests/{run}
+  compatibility_devices/{manufacturer}/models/{model}/configurations/{config}/reporters/{uid}/tests/{run}
+
+Target layout created here (short, read-only for clients):
+
+  compatibility/{manufacturer}-{model}/tests/{run}
+
+Firestore alternates collection and document, so a document id combining
+manufacturer and model is the shortest shape that still groups by device.
+
+The Admin SDK bypasses security rules, so mirroring works without changing the
+client, the APK or the rules that accept reports.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+from google.cloud import firestore
+
+TARGET_ROOT = 'compatibility'
+SOURCE_ROOT = 'compatibility_devices'
+
+SLUG = re.compile(r'^[a-z0-9][a-z0-9._-]{0,127}$')
+
+
+def valid_slug(value):
+    return bool(value) and bool(SLUG.match(value))
+
+
+def device_document_id(manufacturer, model):
+    return '%s-%s' % (manufacturer, model)
+
+
+def plain(value):
+    """Recursively convert Firestore types into JSON-safe values."""
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    if isinstance(value, tuple):
+        return [plain(v) for v in value]
+    return value
+
+
+def report_collections(client):
+    """Yield (manufacturer, model, config, tests_ref) for both source shapes.
+
+    Walks the tree explicitly instead of using a collection-group query: a
+    collection group on "tests" would also match the mirrored copies under
+    compatibility/{device}/tests and would spend its read budget on them.
+    """
+    devices = client.collection(SOURCE_ROOT)
+    for manufacturer_doc in devices.list_documents():
+        manufacturer = manufacturer_doc.id
+        if not valid_slug(manufacturer):
+            continue
+        for sub in manufacturer_doc.collections():
+            name = sub.id
+            if name == 'models':
+                # legacy: .../{mfr}/models/{model}/configurations/{config}/reporters/{uid}/tests
+                for model_doc in sub.list_documents():
+                    model = model_doc.id
+                    if not valid_slug(model):
+                        continue
+                    configs = model_doc.collection('configurations')
+                    for config_doc in configs.list_documents():
+                        config = config_doc.id
+                        if not valid_slug(config):
+                            continue
+                        yield from reporter_tests(manufacturer, model, config, config_doc)
+            else:
+                # direct: .../{mfr}/{model}/{config}/reporters/{uid}/tests
+                model = name
+                if not valid_slug(model):
+                    continue
+                for config_doc in sub.list_documents():
+                    config = config_doc.id
+                    if not valid_slug(config):
+                        continue
+                    yield from reporter_tests(manufacturer, model, config, config_doc)
+
+
+def reporter_tests(manufacturer, model, config, config_doc):
+    reporters = config_doc.collection('reporters')
+    for reporter_doc in reporters.list_documents():
+        yield manufacturer, model, config, reporter_doc.collection('tests')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--project', default='u-avf-7481c')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='report what would be written without writing')
+    parser.add_argument('--verbose', action='store_true',
+                        help='print every device group inspected')
+    args = parser.parse_args()
+
+    client = firestore.Client(project=args.project)
+
+    seen = copied = skipped = groups = 0
+    for manufacturer, model, config, tests in report_collections(client):
+        groups += 1
+        if args.verbose:
+            print('group %s/%s/%s' % (manufacturer, model, config), file=sys.stderr)
+        device_id = device_document_id(manufacturer, model)
+        target = client.collection(TARGET_ROOT).document(device_id).collection('tests')
+
+        for report in tests.stream():
+            seen += 1
+            data = report.to_dict() or {}
+            if not data:
+                skipped += 1
+                continue
+
+            run = report.id
+            destination = target.document(run)
+            if destination.get().exists:
+                skipped += 1
+                continue
+
+            payload = plain(data)
+            payload.update({
+                'manufacturer': manufacturer,
+                'model': model,
+                'configuration': config,
+                'run': run,
+                'sourcePath': report.reference.path,
+                'mirroredAt': firestore.SERVER_TIMESTAMP,
+            })
+
+            if args.dry_run:
+                print('would mirror %s -> %s' % (report.reference.path, destination.path))
+            else:
+                destination.set(payload)
+            copied += 1
+
+    print(json.dumps({
+        'groups': groups,
+        'inspected': seen,
+        'mirrored': copied,
+        'skipped': skipped,
+        'dryRun': args.dry_run,
+    }))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

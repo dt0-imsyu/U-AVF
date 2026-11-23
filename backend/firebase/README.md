@@ -46,6 +46,42 @@ the move. The previous path still accepts older APKs. The emulator covered
 the new path, receipt lookup, consent, duplicate rejection and legacy writes.
 The deployed v1 paths and permissions were preserved.
 
+## Mirrored short path
+
+Reading a run in the console used to take eight clicks:
+`compatibility_devices/{manufacturer}/{model}/{configuration}/reporters/{uid}/tests/{run}`.
+The path is fixed by the shipped APK, so it cannot be shortened from the rules.
+
+`.github/workflows/mirror-reports.yml` copies each report into:
+
+```
+compatibility/{manufacturer}-{model}/tests/{run}
+```
+
+Three levels instead of eight. The workflow runs every 15 minutes and keeps a
+read-only copy; the long path stays authoritative and every source report keeps
+its `sourcePath`. Clients are denied all access to the mirror collection; only
+the Admin SDK writes it.
+
+Set it up once:
+
+1. Firebase Console → Project settings → Service accounts → **Generate new
+   private key**.
+2. GitHub repository → Settings → Secrets and variables → Actions → **New
+   repository secret**, name `FIREBASE_SERVICE_ACCOUNT`, paste the whole JSON.
+3. Run the workflow manually once with `dry_run` enabled to check the output.
+
+Because the repository is public, the standard runner is free and no payment
+method is needed. Scheduled runs may be delayed under load, and GitHub disables
+scheduled workflows after 60 days without repository activity.
+
+Local check against the emulators:
+
+```powershell
+npx --yes firebase-tools@14.23.0 emulators:exec --only firestore --project demo-uavf --config backend/firebase/firebase.json 'python backend/firebase/test-mirror-script.py'
+npx --yes firebase-tools@14.23.0 emulators:exec --only auth,firestore --project demo-uavf --config backend/firebase/firebase.json 'python backend/firebase/test-mirror-rules.py'
+```
+
 ## Historical v1 reports
 
 - `compatibility_reports/{anonymousUid}/runs/{0..31}`: immutable opt-in reports.

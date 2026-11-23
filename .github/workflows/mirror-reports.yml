@@ -1,0 +1,60 @@
+name: Mirror compatibility reports
+
+# Copies compatibility reports into a short, console-friendly path.
+# The repository is public, so standard GitHub-hosted runners are free and no
+# payment method is required.
+#
+# Secret required: FIREBASE_SERVICE_ACCOUNT
+#   Firebase Console -> Project settings -> Service accounts -> Generate new
+#   private key. Paste the whole JSON file as the secret value.
+
+on:
+  schedule:
+    # Runs every 15 minutes. GitHub may delay scheduled runs under load.
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what would be written, write nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-compatibility-reports
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the Firestore client
+        run: pip install --disable-pip-version-check 'google-cloud-firestore==2.20.2'
+
+      - name: Mirror reports
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "FIREBASE_SERVICE_ACCOUNT secret is missing" >&2
+            exit 1
+          fi
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/service-account.json"
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/service-account.json"
+          flag=""
+          if [ "$DRY_RUN" = "true" ]; then flag="--dry-run"; fi
+          python backend/firebase/mirror-reports.py $flag
+
+      - name: Remove the credential
+        if: always()
+        run: rm -f "$RUNNER_TEMP/service-account.json"

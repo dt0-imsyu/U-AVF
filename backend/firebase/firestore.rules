@@ -143,6 +143,14 @@ service cloud.firestore {
         && getAfter(receiptPath(owner, request.resource.data.run)).data.slot == slot;
       allow list, update, delete: if false;
     }
+    // Mirrored reports, written only by the GitHub Action through the Admin SDK,
+    // which bypasses these rules. The long source paths above stay authoritative;
+    // this copy exists so the console shows a run three levels deep instead of
+    // eight. Shipped clients never write here and never need to read here.
+    match /compatibility/{device}/tests/{run} {
+      allow read: if false;
+      allow write: if false;
+    }
     match /{document=**} { allow read, write: if false; }
   }
 }
