@@ -1414,7 +1414,11 @@ if __name__ == "__main__":
                     # XOpenDisplay reads XAUTHORITY from the child's own
                     # environment. Without the discovered session the isolated
                     # worker saw a black root and timed out on every request.
-                    isolated_capture = capture_supervisor("raw", env=env)
+                    # Mutter composites into the XComposite overlay window, so
+                    # the plain root is black even while GNOME is drawing.
+                    child_env = dict(env)
+                    child_env["UAVF_CAPTURE_COMPOSITE_OVERLAY"] = "1"
+                    isolated_capture = capture_supervisor("raw", env=child_env)
                 raw, _stamp = isolated_capture.next_frame(request=True)
                 if len(raw) < 8:
                     raise ValueError("CAPTURE_CHILD_RAW_HEADER")
