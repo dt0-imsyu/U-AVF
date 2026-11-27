@@ -52,7 +52,9 @@ class SoftwareLive(unittest.TestCase):
         """
         source = (builder.GUEST / "uavf-graphics-profile.py").read_text()
         code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
-        for forbidden in ("/run/systemd/system", "/etc/X11", "systemctl"):
+        # Reading unit state is fine; mutating protected paths or services is not.
+        for forbidden in ("/run/systemd/system", "/etc/X11", "daemon-reload",
+                          '"restart"', "systemctl restart"):
             self.assertNotIn(forbidden, code)
         self.assertIn("/dev/shm/uavf", code)
         self.assertIn("software-x11", code)
@@ -64,6 +66,19 @@ class SoftwareLive(unittest.TestCase):
         bridge = (builder.GUEST / "winavf-frame-bridge.py").read_text()
         self.assertIn('capture_supervisor("raw", env=child_env)', bridge)
         self.assertIn('child_env["UAVF_CAPTURE_COMPOSITE_OVERLAY"] = "1"', bridge)
+
+    def test_graphics_diagnostics_are_bounded_and_off_the_reply_path(self):
+        """A 3 s UCTL exchange must not wait for journalctl or xdpyinfo."""
+        source = (builder.GUEST / "uavf-graphics-profile.py").read_text()
+        for probe in ("journalctl", "xdpyinfo", "xwininfo", "GALLIUM_DRIVER",
+                      "LIBGL_ALWAYS_SOFTWARE", "llvmpipe_dri"):
+            self.assertIn(probe, source)
+        self.assertIn("daemon=True", source)
+        self.assertIn("UAVF_DIAG ", source)
+        # The reply path returns ok before diagnostics finish.
+        select = source.split("def select_software(", 1)[1].split("def handle(", 1)[0]
+        for blocking in ("journalctl", "xdpyinfo", "xwininfo"):
+            self.assertNotIn(blocking, select)
 
     def test_capture_recovery_never_tears_down_the_display_bridge(self):
         """A CPU-only session can need minutes before its first drawable."""
