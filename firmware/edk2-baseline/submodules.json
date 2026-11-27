@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "submodules": [
+    {
+      "path": "BaseTools/Source/C/BrotliCompress/brotli",
+      "gitlink": "f4153a09f87cbb9c826d8fc12c74642bb2d879ea",
+      "checkout": "f4153a09f87cbb9c826d8fc12c74642bb2d879ea",
+      "files": 141,
+      "treeSha256": "7168945e2d7642d11d1a3ff8e868c7f4a520ae5f8993fb9de8e352b794146b73",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "CryptoPkg/Library/MbedTlsLib/mbedtls",
+      "gitlink": "8c89224991adff88d53cd380f42a2baa36f91454",
+      "checkout": "8c89224991adff88d53cd380f42a2baa36f91454",
+      "files": 1460,
+      "treeSha256": "8f2d12eb9a1f143252300a6a36ec95849777368a21baacfafe2efd2c69d6ce2b",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "CryptoPkg/Library/OpensslLib/openssl",
+      "gitlink": "98acb6b02839c609ef5b837794e08d906d965335",
+      "checkout": "98acb6b02839c609ef5b837794e08d906d965335",
+      "files": 5395,
+      "treeSha256": "a98a052c90af103887b3a17c352750d39e70489d578dc5b40fa501a3c0c39b40",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli",
+      "gitlink": "f4153a09f87cbb9c826d8fc12c74642bb2d879ea",
+      "checkout": "f4153a09f87cbb9c826d8fc12c74642bb2d879ea",
+      "files": 141,
+      "treeSha256": "7168945e2d7642d11d1a3ff8e868c7f4a520ae5f8993fb9de8e352b794146b73",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "MdeModulePkg/Universal/RegularExpressionDxe/oniguruma",
+      "gitlink": "abfc8ff81df4067f309032467785e06975678f0d",
+      "checkout": "abfc8ff81df4067f309032467785e06975678f0d",
+      "files": 159,
+      "treeSha256": "7562b7a1d8a4c665ef1c3186ab8fe1876c25aead8ba016739f324a3231a2d995",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "MdePkg/Library/BaseFdtLib/libfdt",
+      "gitlink": "cfff805481bdea27f900c32698171286542b8d3c",
+      "checkout": "cfff805481bdea27f900c32698171286542b8d3c",
+      "files": 23,
+      "treeSha256": "aa6e1700cb9cd764b80f965fd581140471552002d64d4348c51f75020cf8d428",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "MdePkg/Library/MipiSysTLib/mipisyst",
+      "gitlink": "370b5944c046bab043dd8b133727b2135af7747a",
+      "checkout": "370b5944c046bab043dd8b133727b2135af7747a",
+      "files": 91,
+      "treeSha256": "32f3f66ae525cfa1abdb03a6bd0645f9c60eb2f99c15def1fe352aac26c67a37",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "RedfishPkg/Library/JsonLib/jansson",
+      "gitlink": "e9ebfa7e77a6bee77df44e096b100e7131044059",
+      "checkout": null,
+      "note": "not populated in the external tree"
+    },
+    {
+      "path": "SecurityPkg/DeviceSecurity/SpdmLib/libspdm",
+      "gitlink": "98ef964e1e9a0c39c7efb67143d3a13a819432e0",
+      "checkout": "98ef964e1e9a0c39c7efb67143d3a13a819432e0",
+      "files": 1673,
+      "treeSha256": "dbffb9085042ba020b8e0b8e971139abcef9ee2674abc5266f378ede3fc3b4b6",
+      "digestSource": "git archive of the recorded commit"
+    },
+    {
+      "path": "UnitTestFrameworkPkg/Library/CmockaLib/cmocka",
+      "gitlink": "1cc9cde3448cdd2e000886a26acf1caac2db7cf1",
+      "checkout": null,
+      "note": "not populated in the external tree"
+    },
+    {
+      "path": "UnitTestFrameworkPkg/Library/GoogleTestLib/googletest",
+      "gitlink": "86add13493e5c881d7e4ba77fb91c1f57752b3a4",
+      "checkout": null,
+      "note": "not populated in the external tree"
+    },
+    {
+      "path": "UnitTestFrameworkPkg/Library/SubhookLib/subhook",
+      "gitlink": "83d4e1ebef3588fae48b69a7352cc21801cb70bc",
+      "checkout": null,
+      "note": "not populated in the external tree"
+    }
+  ]
+}

@@ -1,0 +1,3043 @@
+diff --git a/ArmPkg/Library/PlatformBootManagerLib/PlatformBm.c b/ArmPkg/Library/PlatformBootManagerLib/PlatformBm.c
+index ea093bb..18fab83 100644
+--- a/ArmPkg/Library/PlatformBootManagerLib/PlatformBm.c
++++ b/ArmPkg/Library/PlatformBootManagerLib/PlatformBm.c
+@@ -11,32 +11,583 @@
+ 
+ **/
+ 
+-#include <IndustryStandard/Pci22.h>
++#include <IndustryStandard/Pci22.h>
++#include <IndustryStandard/Acpi63.h>
++#include <IndustryStandard/DebugPort2Table.h>
++#include <IndustryStandard/SerialPortConsoleRedirectionTable.h>
+ #include <Library/BootLogoLib.h>
+ #include <Library/CapsuleLib.h>
+ #include <Library/DevicePathLib.h>
+-#include <Library/HobLib.h>
++#include <Library/HobLib.h>
++#include <Library/SerialPortLib.h>
+ #include <Library/PcdLib.h>
+-#include <Library/UefiBootManagerLib.h>
++#include <Library/UefiBootManagerLib.h>
++#include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+-#include <Protocol/BootManagerPolicy.h>
++#include <Protocol/BootManagerPolicy.h>
++#include <Protocol/BlockIo.h>
+ #include <Protocol/DevicePath.h>
+ #include <Protocol/EsrtManagement.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/NonDiscoverableDevice.h>
+ #include <Protocol/PciIo.h>
+-#include <Protocol/PciRootBridgeIo.h>
+-#include <Protocol/PlatformBootManager.h>
+-#include <Guid/BootDiscoveryPolicy.h>
++#include <Protocol/PciRootBridgeIo.h>
++#include <Protocol/PlatformBootManager.h>
++#include <Protocol/SimpleFileSystem.h>
++#include <Guid/BootDiscoveryPolicy.h>
++#include <Guid/Acpi.h>
+ #include <Guid/EventGroup.h>
+ #include <Guid/NonDiscoverableDevice.h>
+ #include <Guid/TtyTerm.h>
+ #include <Guid/SerialPortLibVendor.h>
+ 
+-#include "PlatformBm.h"
+-
++#include "PlatformBm.h"
++
++#define AVF_FRAME_WIDTH   320
++#define AVF_FRAME_HEIGHT  200
++
++STATIC
++UINT32
++AvfFrameCrc32 (
++  IN CONST UINT8  *Data,
++  IN UINTN         Size
++  )
++{
++  UINT32  Crc;
++  UINTN   Index;
++  UINTN   Bit;
++
++  Crc = 0xFFFFFFFFU;
++  for (Index = 0; Index < Size; ++Index) {
++    Crc ^= Data[Index];
++    for (Bit = 0; Bit < 8; ++Bit) {
++      Crc = (Crc >> 1) ^ (0xEDB88320U & (-(INT32)(Crc & 1U)));
++    }
++  }
++  return ~Crc;
++}
++
++STATIC
++VOID
++AvfFramePutLe16 (OUT UINT8 *Target, IN UINT16 Value)
++{
++  Target[0] = (UINT8)Value;
++  Target[1] = (UINT8)(Value >> 8);
++}
++
++STATIC
++VOID
++AvfFramePutLe32 (OUT UINT8 *Target, IN UINT32 Value)
++{
++  Target[0] = (UINT8)Value;
++  Target[1] = (UINT8)(Value >> 8);
++  Target[2] = (UINT8)(Value >> 16);
++  Target[3] = (UINT8)(Value >> 24);
++}
++
++STATIC
++EFI_STATUS
++AvfEmitGopKeyframe (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *GraphicsOutput,
++  IN UINT32                        Sequence,
++  IN UINTN                         SourceX,
++  IN UINTN                         SourceY
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Pixels;
++  UINT8                          Header[28];
++  UINTN                          PixelCount;
++  UINTN                          Index;
++  EFI_STATUS                     Status;
++
++  if (GraphicsOutput == NULL || GraphicsOutput->Mode == NULL ||
++      GraphicsOutput->Mode->Info == NULL ||
++      GraphicsOutput->Mode->Info->HorizontalResolution < (SourceX + AVF_FRAME_WIDTH) ||
++      GraphicsOutput->Mode->Info->VerticalResolution < (SourceY + AVF_FRAME_HEIGHT)) {
++    return EFI_UNSUPPORTED;
++  }
++  PixelCount = AVF_FRAME_WIDTH * AVF_FRAME_HEIGHT;
++  Pixels = AllocatePool (PixelCount * sizeof (*Pixels));
++  if (Pixels == NULL) return EFI_OUT_OF_RESOURCES;
++  Status = GraphicsOutput->Blt (GraphicsOutput, Pixels, EfiBltVideoToBltBuffer,
++                                SourceX, SourceY, 0, 0, AVF_FRAME_WIDTH, AVF_FRAME_HEIGHT, 0);
++  if (EFI_ERROR (Status)) {
++    FreePool (Pixels);
++    return Status;
++  }
++  SetMem (Header, sizeof (Header), 0);
++  AvfFramePutLe32 (Header + 0, 0x46564157U);
++  Header[4] = 1;
++  Header[5] = 1;
++  AvfFramePutLe16 (Header + 8, AVF_FRAME_WIDTH);
++  AvfFramePutLe16 (Header + 10, AVF_FRAME_HEIGHT);
++  AvfFramePutLe32 (Header + 12, Sequence);
++  AvfFramePutLe32 (Header + 16, (UINT32)(PixelCount * 4));
++  for (Index = 0; Index < PixelCount; ++Index) Pixels[Index].Reserved = 0xFF;
++  AvfFramePutLe32 (Header + 20, AvfFrameCrc32 ((CONST UINT8 *)Pixels, PixelCount * 4));
++  SerialPortWrite (Header, sizeof (Header));
++  SerialPortWrite ((UINT8 *)Pixels, PixelCount * 4);
++  FreePool (Pixels);
++  return EFI_SUCCESS;
++}
++
++// Emit one deliberately non-black frame after the normal capture, then put the
++// original pixels back immediately.  This isolates capture timing without
++// changing the GOP mode or leaving diagnostic pixels on the firmware display.
++STATIC
++EFI_STATUS
++AvfEmitGopDiagnosticKeyframe (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *GraphicsOutput)
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Original;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Pixels;
++  UINT8                          Header[28];
++  UINTN                          PixelCount;
++  UINTN                          Index;
++  UINTN                          X;
++  UINTN                          Y;
++  EFI_STATUS                     Status;
++  EFI_STATUS                     RestoreStatus;
++
++  if ((GraphicsOutput == NULL) || (GraphicsOutput->Mode == NULL) ||
++      (GraphicsOutput->Mode->Info == NULL) ||
++      (GraphicsOutput->Mode->Info->HorizontalResolution < AVF_FRAME_WIDTH) ||
++      (GraphicsOutput->Mode->Info->VerticalResolution < AVF_FRAME_HEIGHT)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  PixelCount = AVF_FRAME_WIDTH * AVF_FRAME_HEIGHT;
++  Original   = AllocatePool (PixelCount * sizeof (*Original));
++  Pixels     = AllocatePool (PixelCount * sizeof (*Pixels));
++  if ((Original == NULL) || (Pixels == NULL)) {
++    if (Original != NULL) {
++      FreePool (Original);
++    }
++    if (Pixels != NULL) {
++      FreePool (Pixels);
++    }
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Status = GraphicsOutput->Blt (
++                             GraphicsOutput,
++                             Original,
++                             EfiBltVideoToBltBuffer,
++                             0, 0, 0, 0,
++                             AVF_FRAME_WIDTH,
++                             AVF_FRAME_HEIGHT,
++                             0
++                             );
++  if (!EFI_ERROR (Status)) {
++    for (Index = 0; Index < PixelCount; ++Index) {
++      X = Index % AVF_FRAME_WIDTH;
++      Y = Index / AVF_FRAME_WIDTH;
++      Pixels[Index].Blue     = (UINT8)((X * 255U) / (AVF_FRAME_WIDTH - 1));
++      Pixels[Index].Green    = (UINT8)((Y * 255U) / (AVF_FRAME_HEIGHT - 1));
++      Pixels[Index].Red      = 0x80;
++      Pixels[Index].Reserved = 0xFF;
++    }
++
++    Status = GraphicsOutput->Blt (
++                               GraphicsOutput,
++                               Pixels,
++                               EfiBltBufferToVideo,
++                               0, 0, 0, 0,
++                               AVF_FRAME_WIDTH,
++                               AVF_FRAME_HEIGHT,
++                               0
++                               );
++  }
++
++  if (!EFI_ERROR (Status)) {
++    SetMem (Header, sizeof (Header), 0);
++    AvfFramePutLe32 (Header + 0, 0x46564157U);
++    Header[4] = 1;
++    Header[5] = 1;
++    AvfFramePutLe16 (Header + 8, AVF_FRAME_WIDTH);
++    AvfFramePutLe16 (Header + 10, AVF_FRAME_HEIGHT);
++    AvfFramePutLe32 (Header + 12, 2);
++    AvfFramePutLe32 (Header + 16, (UINT32)(PixelCount * 4));
++    AvfFramePutLe32 (Header + 20, AvfFrameCrc32 ((CONST UINT8 *)Pixels, PixelCount * 4));
++    SerialPortWrite (Header, sizeof (Header));
++    SerialPortWrite ((UINT8 *)Pixels, PixelCount * 4);
++  }
++
++  RestoreStatus = EFI_SUCCESS;
++  if (!EFI_ERROR (Status)) {
++    RestoreStatus = GraphicsOutput->Blt (
++                                     GraphicsOutput,
++                                     Original,
++                                     EfiBltBufferToVideo,
++                                     0, 0, 0, 0,
++                                     AVF_FRAME_WIDTH,
++                                     AVF_FRAME_HEIGHT,
++                                     0
++                                     );
++  }
++  FreePool (Pixels);
++  FreePool (Original);
++  return EFI_ERROR (Status) ? Status : RestoreStatus;
++}
++
++STATIC
++BOOLEAN
++AcpiChecksumOk (IN VOID *Data, IN UINTN Size) {
++  UINT8 Sum = 0; UINT8 *Ptr = Data;
++  while (Size-- != 0) { Sum = (UINT8)(Sum + *Ptr++); }
++  return Sum == 0;
++}
++
++STATIC EFI_EXIT_BOOT_SERVICES  mAuditOriginalExitBootServices;
++STATIC EFI_IMAGE_LOAD          mAuditOriginalLoadImage;
++STATIC EFI_IMAGE_START         mAuditOriginalStartImage;
++
++STATIC EFI_GUID  mAvfPostEbsP1ProbeFileGuid = {
++  0x9a7b310c, 0x17dd, 0x4792, { 0x89, 0x41, 0x6e, 0x7f, 0x55, 0x1d, 0x8c, 0x82 }
++};
++
++STATIC
++VOID
++PlatformBootFvBootOption (
++  IN  CONST EFI_GUID  *FileGuid,
++  IN  CHAR16          *Description
++  );
++
++STATIC
++VOID
++RawEbsByte (
++  IN UINT8  Byte
++  )
++{
++  SerialPortWrite (&Byte, 1);
++}
++
++//
++// r10: compact pre-EBS capture of the *installed* ACPI serial contract.
++// This is deliberately raw UART only: it runs before BOOTAA64.EFI starts and
++// does not depend on DEBUG(), the text console, or any Windows component.
++//
++STATIC
++VOID
++RawAcpiText (
++  IN CONST CHAR8  *Text
++  )
++{
++  SerialPortWrite ((UINT8 *)Text, AsciiStrLen (Text));
++}
++
++STATIC
++VOID
++RawAcpiHex (
++  IN UINT64  Value,
++  IN UINTN   Digits
++  )
++{
++  STATIC CONST CHAR8  Hex[] = "0123456789ABCDEF";
++  CHAR8               Buffer[16];
++  UINTN               Index;
++
++  for (Index = 0; Index < Digits; ++Index) {
++    Buffer[Digits - 1 - Index] = Hex[Value & 0xF];
++    Value >>= 4;
++  }
++
++  SerialPortWrite ((UINT8 *)Buffer, Digits);
++}
++
++STATIC
++VOID
++RawAcpiName (
++  IN CONST CHAR8  *Name,
++  IN UINTN        Length
++  )
++{
++  UINTN  Index;
++  UINT8  Byte;
++
++  // A corrupt table must not turn this diagnostic into arbitrary raw output.
++  if (Length > 16) {
++    Length = 16;
++  }
++
++  for (Index = 0; Index < Length; ++Index) {
++    Byte = (UINT8)Name[Index];
++    RawEbsByte (((Byte >= 0x20) && (Byte <= 0x7E)) ? Byte : '?');
++  }
++}
++
++STATIC
++VOID
++DumpInstalledAcpiSerialContract (
++  VOID
++  )
++{
++  EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE  *Spcr;
++  EFI_ACPI_DEBUG_PORT_2_DESCRIPTION_TABLE         *Dbg2;
++  EFI_ACPI_DBG2_DEBUG_DEVICE_INFORMATION_STRUCT   *Info;
++  EFI_ACPI_6_3_GENERIC_ADDRESS_STRUCTURE           *Gas;
++  EFI_ACPI_6_3_ROOT_SYSTEM_DESCRIPTION_POINTER     *Rsdp;
++  EFI_ACPI_DESCRIPTION_HEADER                      *Xsdt;
++  EFI_ACPI_DESCRIPTION_HEADER                      *Table;
++  UINTN                                            Offset;
++  UINTN                                            InfoOffset;
++  UINTN                                            GasOffset;
++  UINTN                                            NameOffset;
++  BOOLEAN                                          XsdtHasSpcr;
++  BOOLEAN                                          XsdtHasDbg2;
++
++  RawAcpiText ("A0\n");
++
++  Spcr = (VOID *)EfiLocateFirstAcpiTable (
++                    EFI_ACPI_6_3_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_SIGNATURE
++                    );
++  if ((Spcr == NULL) ||
++      (Spcr->Header.Length < sizeof (EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE)))
++  {
++    RawAcpiText ("SP=NA\n");
++  } else {
++    RawAcpiText ("SP=");
++    RawAcpiHex (Spcr->BaseAddress.AddressSpaceId, 2);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->BaseAddress.RegisterBitWidth, 2);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->BaseAddress.RegisterBitOffset, 2);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->BaseAddress.AccessSize, 2);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->BaseAddress.Address, 16);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->InterruptType, 2);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->GlobalSystemInterrupt, 8);
++    RawAcpiText (",");
++    RawAcpiHex (Spcr->BaudRate, 2);
++    RawAcpiText ("\n");
++  }
++
++  Dbg2 = (VOID *)EfiLocateFirstAcpiTable (
++                    EFI_ACPI_6_3_DEBUG_PORT_2_TABLE_SIGNATURE
++                    );
++  if ((Dbg2 == NULL) ||
++      (Dbg2->Header.Length < sizeof (EFI_ACPI_DEBUG_PORT_2_DESCRIPTION_TABLE)) ||
++      (Dbg2->NumberDbgDeviceInfo == 0))
++  {
++    RawAcpiText ("DG=NA\n");
++  } else {
++    InfoOffset = Dbg2->OffsetDbgDeviceInfo;
++    if ((InfoOffset > Dbg2->Header.Length) ||
++        (Dbg2->Header.Length - InfoOffset < sizeof (*Info)))
++    {
++      RawAcpiText ("DG=BAD\n");
++    } else {
++      Info = (VOID *)((UINT8 *)Dbg2 + InfoOffset);
++      GasOffset = InfoOffset + Info->BaseAddressRegisterOffset;
++      NameOffset = InfoOffset + Info->NameSpaceStringOffset;
++      if ((Info->Length < sizeof (*Info)) ||
++          (InfoOffset + Info->Length > Dbg2->Header.Length) ||
++          (GasOffset > Dbg2->Header.Length) ||
++          (Dbg2->Header.Length - GasOffset < sizeof (*Gas)) ||
++          (NameOffset > Dbg2->Header.Length) ||
++          (Info->NameSpaceStringLength > Dbg2->Header.Length - NameOffset))
++      {
++        RawAcpiText ("DG=BAD\n");
++      } else {
++        Gas = (VOID *)((UINT8 *)Dbg2 + GasOffset);
++        RawAcpiText ("DG=");
++        RawAcpiHex (Info->PortType, 4);
++        RawAcpiText (",");
++        RawAcpiHex (Info->PortSubtype, 4);
++        RawAcpiText (",");
++        RawAcpiHex (Gas->AddressSpaceId, 2);
++        RawAcpiText (",");
++        RawAcpiHex (Gas->RegisterBitWidth, 2);
++        RawAcpiText (",");
++        RawAcpiHex (Gas->RegisterBitOffset, 2);
++        RawAcpiText (",");
++        RawAcpiHex (Gas->AccessSize, 2);
++        RawAcpiText (",");
++        RawAcpiHex (Gas->Address, 16);
++        RawAcpiText (",N=");
++        RawAcpiName ((CONST CHAR8 *)Dbg2 + NameOffset, Info->NameSpaceStringLength);
++        RawAcpiText ("\n");
++      }
++    }
++  }
++
++  Rsdp = NULL;
++  for (Offset = 0; Offset < gST->NumberOfTableEntries; ++Offset) {
++    if (CompareGuid (&gST->ConfigurationTable[Offset].VendorGuid, &gEfiAcpi20TableGuid)) {
++      Rsdp = gST->ConfigurationTable[Offset].VendorTable;
++      break;
++    }
++  }
++
++  XsdtHasSpcr = FALSE;
++  XsdtHasDbg2 = FALSE;
++  if ((Rsdp != NULL) && (Rsdp->XsdtAddress != 0)) {
++    Xsdt = (VOID *)(UINTN)Rsdp->XsdtAddress;
++    if (Xsdt->Length >= sizeof (*Xsdt)) {
++      for (Offset = sizeof (*Xsdt);
++           Offset + sizeof (UINT64) <= Xsdt->Length;
++           Offset += sizeof (UINT64))
++      {
++        Table = (VOID *)(UINTN)*(UINT64 *)((UINT8 *)Xsdt + Offset);
++        if (Table->Signature == EFI_ACPI_6_3_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_SIGNATURE) {
++          XsdtHasSpcr = TRUE;
++        } else if (Table->Signature == EFI_ACPI_6_3_DEBUG_PORT_2_TABLE_SIGNATURE) {
++          XsdtHasDbg2 = TRUE;
++        }
++      }
++      RawAcpiText ("XR=");
++      RawAcpiHex (Rsdp->Revision, 2);
++      RawAcpiText (",");
++      RawAcpiHex (XsdtHasSpcr, 1);
++      RawAcpiText (",");
++      RawAcpiHex (XsdtHasDbg2, 1);
++      RawAcpiText ("\n");
++      return;
++    }
++  }
++
++  RawAcpiText ("XR=NA\n");
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++AuditLoadImage (
++  IN BOOLEAN                    BootPolicy,
++  IN EFI_HANDLE                 ParentImageHandle,
++  IN EFI_DEVICE_PATH_PROTOCOL   *DevicePath OPTIONAL,
++  IN VOID                       *SourceBuffer OPTIONAL,
++  IN UINTN                      SourceSize,
++  OUT EFI_HANDLE                *ImageHandle
++  )
++{
++  EFI_STATUS                 Status;
++  EFI_LOADED_IMAGE_PROTOCOL  *Loaded;
++
++  DEBUG ((DEBUG_ERROR, "IMAGE_AUDIT load enter parent=%p path=%p buffer=%p size=%lx\n", ParentImageHandle, DevicePath, SourceBuffer, SourceSize));
++  Status = mAuditOriginalLoadImage (BootPolicy, ParentImageHandle, DevicePath, SourceBuffer, SourceSize, ImageHandle);
++  Loaded = NULL;
++  if (!EFI_ERROR (Status) && (ImageHandle != NULL)) {
++    gBS->HandleProtocol (*ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
++  }
++  DEBUG ((DEBUG_ERROR, "IMAGE_AUDIT load exit status=%r handle=%p base=%p size=%lx\n", Status, (ImageHandle == NULL) ? NULL : *ImageHandle, (Loaded == NULL) ? NULL : Loaded->ImageBase, (Loaded == NULL) ? 0 : Loaded->ImageSize));
++  return Status;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++AuditStartImage (
++  IN EFI_HANDLE  ImageHandle,
++  OUT UINTN       *ExitDataSize OPTIONAL,
++  OUT CHAR16      **ExitData OPTIONAL
++  )
++{
++  EFI_STATUS  Status;
++
++  DEBUG ((DEBUG_ERROR, "IMAGE_AUDIT start enter handle=%p\n", ImageHandle));
++  Status = mAuditOriginalStartImage (ImageHandle, ExitDataSize, ExitData);
++  DEBUG ((DEBUG_ERROR, "IMAGE_AUDIT start exit handle=%p status=%r\n", ImageHandle, Status));
++  return Status;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++AuditExitBootServices (
++  IN EFI_HANDLE  ImageHandle,
++  IN UINTN       MapKey
++  )
++{
++  EFI_STATUS  Status;
++
++  RawEbsByte ('B');
++  Status = mAuditOriginalExitBootServices (ImageHandle, MapKey);
++  if (!EFI_ERROR (Status)) {
++    RawEbsByte ('S');
++  } else if (Status == EFI_INVALID_PARAMETER) {
++    RawEbsByte ('I');
++  } else {
++    RawEbsByte ('F');
++  }
++  return Status;
++}
++
++STATIC
++VOID
++InstallImageAuditHooks (VOID)
++{
++  if (mAuditOriginalExitBootServices != NULL) return;
++  mAuditOriginalExitBootServices = gBS->ExitBootServices;
++  mAuditOriginalLoadImage        = gBS->LoadImage;
++  mAuditOriginalStartImage       = gBS->StartImage;
++  gBS->ExitBootServices = AuditExitBootServices;
++  gBS->LoadImage        = AuditLoadImage;
++  gBS->StartImage       = AuditStartImage;
++  gBS->Hdr.CRC32 = 0;
++  gBS->Hdr.CRC32 = CalculateCrc32 (gBS, gBS->Hdr.HeaderSize);
++  DEBUG ((DEBUG_ERROR, "IMAGE_AUDIT hooks installed crc=%08x\n", gBS->Hdr.CRC32));
++}
++
++STATIC
++VOID
++DumpWindowsAcpiContract (VOID) {
++  EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE *Fadt;
++  EFI_ACPI_COMMON_HEADER *Madt;
++  EFI_ACPI_COMMON_HEADER *Gtdt;
++  EFI_ACPI_6_3_ROOT_SYSTEM_DESCRIPTION_POINTER *Rsdp = NULL;
++  EFI_ACPI_DESCRIPTION_HEADER *Xsdt;
++  UINTN I, Offset, GiccIndex;
++  UINT8 MemoryMapBuffer[4096];
++  UINTN MemoryMapSize;
++  UINTN MapKey;
++  UINTN DescriptorSize;
++  UINT32 DescriptorVersion;
++  EFI_STATUS Status;
++  EFI_MEMORY_DESCRIPTOR *Descriptor;
++  UINT64 Target[2] = { 0x10000000, 0x00102000 };
++
++  DumpInstalledAcpiSerialContract ();
++  Fadt = (VOID *)EfiLocateFirstAcpiTable (EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE);
++  Madt = EfiLocateFirstAcpiTable (EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE);
++  Gtdt = EfiLocateFirstAcpiTable (EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE_SIGNATURE);
++  DEBUG ((DEBUG_ERROR, "ACPI_AUDIT FADT=%p flags=%08x armboot=%04x sum=%d\n", Fadt, Fadt ? Fadt->Flags : 0, Fadt ? Fadt->ArmBootArch : 0, Fadt ? AcpiChecksumOk (Fadt, Fadt->Header.Length) : 0));
++  DEBUG ((DEBUG_ERROR, "MEM_AUDIT pcd_dram base=%lx size=%lx fd=%lx\n", PcdGet64 (PcdSystemMemoryBase), PcdGet64 (PcdSystemMemorySize), PcdGet64 (PcdFdBaseAddress)));
++  MemoryMapSize = sizeof (MemoryMapBuffer);
++  Status = gBS->GetMemoryMap (&MemoryMapSize, (EFI_MEMORY_DESCRIPTOR *)MemoryMapBuffer, &MapKey, &DescriptorSize, &DescriptorVersion);
++  DEBUG ((DEBUG_ERROR, "MEM_AUDIT map status=%r size=%lx key=%lx dsz=%lx dver=%u\n", Status, MemoryMapSize, MapKey, DescriptorSize, DescriptorVersion));
++  if (!EFI_ERROR (Status)) {
++    for (Offset = 0; Offset + DescriptorSize <= MemoryMapSize; Offset += DescriptorSize) {
++      Descriptor = (EFI_MEMORY_DESCRIPTOR *)(MemoryMapBuffer + Offset);
++      DEBUG ((DEBUG_ERROR, "MEM_AUDIT desc[%u] type=%u base=%lx pages=%lx attr=%lx\n", Offset / DescriptorSize, Descriptor->Type, Descriptor->PhysicalStart, Descriptor->NumberOfPages, Descriptor->Attribute));
++    }
++    for (I = 0; I < ARRAY_SIZE (Target); I++) {
++      for (Offset = 0; Offset + DescriptorSize <= MemoryMapSize; Offset += DescriptorSize) {
++        Descriptor = (EFI_MEMORY_DESCRIPTOR *)(MemoryMapBuffer + Offset);
++        if (Target[I] >= Descriptor->PhysicalStart && Target[I] < Descriptor->PhysicalStart + LShiftU64 (Descriptor->NumberOfPages, EFI_PAGE_SHIFT)) {
++          DEBUG ((DEBUG_ERROR, "MEM_AUDIT target=%lx type=%u base=%lx pages=%lx attr=%lx\n", Target[I], Descriptor->Type, Descriptor->PhysicalStart, Descriptor->NumberOfPages, Descriptor->Attribute));
++          break;
++        }
++      }
++      if (Offset + DescriptorSize > MemoryMapSize) DEBUG ((DEBUG_ERROR, "MEM_AUDIT target=%lx absent\n", Target[I]));
++    }
++  }
++  DEBUG ((DEBUG_ERROR, "ACPI_AUDIT MADT=%p len=%u sum=%d GTDT=%p len=%u sum=%d\n", Madt, Madt ? Madt->Length : 0, Madt ? AcpiChecksumOk (Madt, Madt->Length) : 0, Gtdt, Gtdt ? Gtdt->Length : 0, Gtdt ? AcpiChecksumOk (Gtdt, Gtdt->Length) : 0));
++  for (I = 0; I < gST->NumberOfTableEntries; I++) if (CompareGuid (&gST->ConfigurationTable[I].VendorGuid, &gEfiAcpi20TableGuid)) Rsdp = gST->ConfigurationTable[I].VendorTable;
++  if (Rsdp != NULL) {
++    Xsdt = (VOID *)(UINTN)Rsdp->XsdtAddress;
++    DEBUG ((DEBUG_ERROR, "ACPI_AUDIT RSDP=%p rev=%u sum=%d extsum=%d XSDT=%p len=%u sum=%d\n", Rsdp, Rsdp->Revision, AcpiChecksumOk (Rsdp, 20), AcpiChecksumOk (Rsdp, Rsdp->Length), Xsdt, Xsdt->Length, AcpiChecksumOk (Xsdt, Xsdt->Length)));
++    for (Offset = sizeof (*Xsdt); Offset + sizeof (UINT64) <= Xsdt->Length; Offset += sizeof (UINT64)) { EFI_ACPI_DESCRIPTION_HEADER *T = (VOID *)(UINTN)*(UINT64 *)((UINT8 *)Xsdt + Offset); DEBUG ((DEBUG_ERROR, "ACPI_AUDIT XSDT[%u]=%p sig=%08x sum=%d\n", (Offset - sizeof (*Xsdt))/8, T, T->Signature, AcpiChecksumOk (T, T->Length))); }
++  }
++  GiccIndex = 0;
++  if (Madt != NULL) for (Offset = sizeof (EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER); Offset + 2 <= Madt->Length; Offset += ((UINT8 *)Madt)[Offset + 1]) { UINT8 *E = (UINT8 *)Madt + Offset; if (E[1] < 2) break; if (E[0] == EFI_ACPI_6_3_GIC) { EFI_ACPI_6_3_GIC_STRUCTURE *G = (VOID *)E; DEBUG ((DEBUG_ERROR, "ACPI_AUDIT GICC[%u] uid=%u mpidr=%lx flags=%08x gicr=%lx\n", GiccIndex++, G->AcpiProcessorUid, G->MPIDR, G->Flags, G->GICRBaseAddress)); } else if (E[0] == EFI_ACPI_6_3_GICD) { EFI_ACPI_6_3_GIC_DISTRIBUTOR_STRUCTURE *D = (VOID *)E; DEBUG ((DEBUG_ERROR, "ACPI_AUDIT GICD base=%lx ver=%u\n", D->PhysicalBaseAddress, D->GicVersion)); } else if (E[0] == EFI_ACPI_6_3_GICR) { EFI_ACPI_6_3_GICR_STRUCTURE *R = (VOID *)E; DEBUG ((DEBUG_ERROR, "ACPI_AUDIT GICR base=%lx range=%x\n", R->DiscoveryRangeBaseAddress, R->DiscoveryRangeLength)); } }
++  if (Gtdt != NULL) { EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE *T = (VOID *)Gtdt; DEBUG ((DEBUG_ERROR, "ACPI_AUDIT GTDT secure=%u/%08x ns=%u/%08x virt=%u/%08x hyp=%u/%08x\n", T->SecurePL1TimerGSIV, T->SecurePL1TimerFlags, T->NonSecurePL1TimerGSIV, T->NonSecurePL1TimerFlags, T->VirtualTimerGSIV, T->VirtualTimerFlags, T->NonSecurePL2TimerGSIV, T->NonSecurePL2TimerFlags)); }
++}
++
+ #define DP_NODE_LEN(Type)  { (UINT8)sizeof (Type), (UINT8)(sizeof (Type) >> 8) }
+ 
+ #pragma pack (1)
+@@ -98,7 +649,7 @@ typedef struct {
+ } PLATFORM_USB_KEYBOARD;
+ #pragma pack ()
+ 
+-STATIC PLATFORM_USB_KEYBOARD  mUsbKeyboard = {
++STATIC PLATFORM_USB_KEYBOARD  mUsbKeyboard = {
+   //
+   // USB_CLASS_DEVICE_PATH Keyboard
+   //
+@@ -121,7 +672,261 @@ STATIC PLATFORM_USB_KEYBOARD  mUsbKeyboard = {
+     END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE,
+     DP_NODE_LEN (EFI_DEVICE_PATH_PROTOCOL)
+   }
+-};
++};
++
++//
++// The AVF test VM deliberately has no writable UEFI variable store.  This is
++// a one-shot development path, not a replacement for normal BDS policy: find
++// the first filesystem which really contains the standard removable-media
++// loader and start it with a complete device path.
++//
++STATIC
++EFI_STATUS
++AvfConnectBootMediaChildren (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Index;
++
++  Handles = NULL;
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiBlockIoProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  Print (L"AVF_BDS_BLOCK_SCAN status=%r count=%u\n", Status, HandleCount);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  for (Index = 0; Index < HandleCount; ++Index) {
++    Status = gBS->ConnectController (Handles[Index], NULL, NULL, FALSE);
++    Print (L"AVF_BDS_CONNECT_BLOCK[%u]=%r\n", Index, Status);
++  }
++
++  FreePool (Handles);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++AvfConnectVirtioBlockControllers (
++  VOID
++  )
++{
++  EFI_STATUS           Status;
++  EFI_HANDLE           *Handles;
++  UINTN                HandleCount;
++  UINTN                Index;
++  EFI_PCI_IO_PROTOCOL  *PciIo;
++  UINT32               Id;
++
++  Handles = NULL;
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiPciIoProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  Print (L"AVF_BDS_PCI_SCAN status=%r count=%u\n", Status, HandleCount);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  for (Index = 0; Index < HandleCount; ++Index) {
++    Status = gBS->HandleProtocol (
++                    Handles[Index],
++                    &gEfiPciIoProtocolGuid,
++                    (VOID **)&PciIo
++                    );
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    Status = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 1, &Id);
++    if (!EFI_ERROR (Status) && Id == 0x10421AF4) {
++      Status = gBS->ConnectController (Handles[Index], NULL, NULL, FALSE);
++      Print (L"AVF_BDS_CONNECT_VBLK[%u]=%r\n", Index, Status);
++      break;
++    }
++  }
++
++  FreePool (Handles);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++AvfBootRemovableMedia (
++  VOID
++  )
++{
++  EFI_STATUS                        Status;
++  EFI_HANDLE                        *Handles;
++  UINTN                             HandleCount;
++  UINTN                             Index;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL   *SimpleFs;
++  EFI_FILE_PROTOCOL                 *Root;
++  EFI_FILE_PROTOCOL                 *File;
++  EFI_DEVICE_PATH_PROTOCOL          *Path;
++  EFI_BOOT_MANAGER_LOAD_OPTION      Option;
++
++  Handles = NULL;
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiSimpleFileSystemProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  Print (L"AVF_BDS_FS_SCAN status=%r count=%u\n", Status, HandleCount);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  for (Index = 0; Index < HandleCount; ++Index) {
++    Status = gBS->HandleProtocol (
++                    Handles[Index],
++                    &gEfiSimpleFileSystemProtocolGuid,
++                    (VOID **)&SimpleFs
++                    );
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++
++    Status = SimpleFs->OpenVolume (SimpleFs, &Root);
++    if (EFI_ERROR (Status)) {
++      Print (L"AVF_BDS_FS[%u]_OPEN_VOLUME=%r\n", Index, Status);
++      continue;
++    }
++    Status = Root->Open (
++                     Root,
++                     &File,
++                     EFI_REMOVABLE_MEDIA_FILE_NAME,
++                     EFI_FILE_MODE_READ,
++                     0
++                     );
++    Root->Close (Root);
++    if (EFI_ERROR (Status)) {
++      Print (L"AVF_BDS_FS[%u]_NO_BOOTAA64=%r\n", Index, Status);
++      continue;
++    }
++    File->Close (File);
++
++    Path = FileDevicePath (Handles[Index], EFI_REMOVABLE_MEDIA_FILE_NAME);
++    if (Path == NULL) {
++      Status = EFI_OUT_OF_RESOURCES;
++      break;
++    }
++    Status = EfiBootManagerInitializeLoadOption (
++               &Option,
++               LoadOptionNumberUnassigned,
++               LoadOptionTypeBoot,
++               LOAD_OPTION_ACTIVE,
++               L"AVF one-shot Windows boot",
++               Path,
++               NULL,
++               0
++               );
++    FreePool (Path);
++    if (!EFI_ERROR (Status)) {
++      DumpWindowsAcpiContract ();
++      InstallImageAuditHooks ();
++      Print (L"AVF_BDS_START_IMAGE \\EFI\\BOOT\\BOOTAA64.EFI fs=%u\n", Index);
++      EfiBootManagerBoot (&Option);
++      Print (L"AVF_BDS_START_IMAGE_RETURN status=%r\n", Option.Status);
++      Status = Option.Status;
++      EfiBootManagerFreeLoadOption (&Option);
++    }
++    break;
++  }
++
++  FreePool (Handles);
++  return Status;
++}
++
++/**
++  Poll the existing serial SimpleTextIn provider for a short product-facing
++  input window.  The AVF no-varstore path directly starts removable media, so
++  it otherwise bypasses the generic BDS hotkey wait loop.  ESC has one visible
++  result only: a captured GOP confirmation frame.  The normal one-shot boot
++  then continues unchanged.
++**/
++STATIC
++BOOLEAN
++AvfWaitForSerialEscape (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *GraphicsOutput
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  Black;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  White;
++  EFI_INPUT_KEY                        Key;
++  EFI_STATUS                           Status;
++  UINTN                                Tick;
++
++  // Console output can reach the host after a bounded transport delay. Keep
++  // this diagnostic-only window open long enough for its opening marker to
++  // trigger the one-byte host-to-guest reply on the same ttyS0 endpoint.
++  Print (L"AVF_UEFI_INPUT_WINDOW seconds=30\\n");
++  for (Tick = 0; Tick < 300; ++Tick) {
++    Status = gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
++    if (!EFI_ERROR (Status) && Key.ScanCode == SCAN_ESC) {
++      Print (L"AVF_UEFI_ESC_RECEIVED\\n");
++      if (GraphicsOutput != NULL) {
++        Black.Raw = 0x00000000;
++        White.Raw = 0x00FFFFFF;
++        Status = BootLogoUpdateProgress (
++                   White.Pixel,
++                   Black.Pixel,
++                   L"Input received",
++                   White.Pixel,
++                   100,
++                   0
++                   );
++        Print (L"AVF_UEFI_ESC_DRAW status=%r\\n", Status);
++        Status = AvfEmitGopKeyframe (
++                   GraphicsOutput,
++                   6,
++                   (GraphicsOutput->Mode->Info->HorizontalResolution - AVF_FRAME_WIDTH) / 2,
++                   GraphicsOutput->Mode->Info->VerticalResolution - AVF_FRAME_HEIGHT
++                   );
++        Print (L"AVF_UEFI_ESC_FRAME status=%r\\n", Status);
++      }
++      gBS->Stall (1500000);
++      return TRUE;
++    }
++    gBS->Stall (100000);
++  }
++
++  Print (L"AVF_UEFI_INPUT_TIMEOUT\\n");
++  return FALSE;
++}
++
++STATIC
++VOID
++AvfRunPostEbsP1Probe (
++  VOID
++  )
++{
++  // This diagnostic replaces the Windows handoff for one disposable run.
++  // Its EBS call is still observed through the proven B/S wrapper.
++  Print (L"AVF_POST_EBS_P1_START\n");
++  InstallImageAuditHooks ();
++  PlatformBootFvBootOption (
++    &mAvfPostEbsP1ProbeFileGuid,
++    L"AVF post-EBS P1 GIC/timer probe"
++    );
++
++  // A clean probe calls ResetSystem. Never fall through to Windows if it
++  // instead returns before a successful reset.
++  Print (L"AVF_POST_EBS_P1_RETURN\n");
++  CpuDeadLoop ();
++}
+ 
+ /**
+   Check if the handle satisfies a particular condition.
+@@ -998,10 +1803,14 @@ PlatformBootManagerAfterConsole (
+ {
+   EFI_STATUS                    Status;
+   EFI_GRAPHICS_OUTPUT_PROTOCOL  *GraphicsOutput;
+-  UINTN                         FirmwareVerLength;
+-  UINTN                         PosX;
+-  UINTN                         PosY;
+-  EFI_INPUT_KEY                 Key;
++  UINTN                         FirmwareVerLength;
++  UINTN                         PosX;
++  UINTN                         PosY;
++  UINTN                         ProgressIndex;
++  EFI_INPUT_KEY                 Key;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  Black;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  White;
++  STATIC CONST UINTN            AvfProgressValues[] = { 0, 50, 100 };
+ 
+   FirmwareVerLength = StrLen (PcdGetPtr (PcdFirmwareVersionString));
+ 
+@@ -1018,7 +1827,7 @@ PlatformBootManagerAfterConsole (
+     }
+ 
+     Print (L"Press ESCAPE for boot options ");
+-  } else if (FirmwareVerLength > 0) {
++  } else if (FirmwareVerLength > 0) {
+     Status = gBS->HandleProtocol (
+                     gST->ConsoleOutHandle,
+                     &gEfiGraphicsOutputProtocolGuid,
+@@ -1037,15 +1846,68 @@ PlatformBootManagerAfterConsole (
+         NULL,
+         VERSION_STRING_PREFIX L"%s",
+         PcdGetPtr (PcdFirmwareVersionString)
+-        );
+-    }
+-  }
+-
+-  //
+-  // Connect device specified by BootDiscoverPolicy variable and
+-  // refresh Boot order for newly discovered boot devices
+-  //
+-  BootDiscoveryPolicyHandler ();
++      );
++    }
++  }
++
++  Status = gBS->HandleProtocol (
++                  gST->ConsoleOutHandle,
++                  &gEfiGraphicsOutputProtocolGuid,
++                  (VOID **)&GraphicsOutput
++                  );
++  if (!EFI_ERROR (Status)) {
++    Status = AvfEmitGopKeyframe (GraphicsOutput, 1, 0, 0);
++    Print (L"AVF_GOP_FRAME status=%r size=%ux%u\n", Status, AVF_FRAME_WIDTH, AVF_FRAME_HEIGHT);
++    Status = AvfEmitGopDiagnosticKeyframe (GraphicsOutput);
++    Print (L"AVF_GOP_DIAG_FRAME status=%r size=%ux%u\n", Status, AVF_FRAME_WIDTH, AVF_FRAME_HEIGHT);
++
++    // KvmTool has a zero BDS timeout, so do not invoke the timer callback.
++    // Draw standard BDS progress updates directly. Capture the bottom center:
++    // BootLogoUpdateProgress() places its bar at 48/50 of screen height.
++    Black.Raw = 0x00000000;
++    White.Raw = 0x00FFFFFF;
++    for (ProgressIndex = 0; ProgressIndex < ARRAY_SIZE (AvfProgressValues); ++ProgressIndex) {
++      Status = BootLogoUpdateProgress (
++                 White.Pixel,
++                 Black.Pixel,
++                 L"Press ESCAPE for boot options",
++                 White.Pixel,
++                 AvfProgressValues[ProgressIndex],
++                 0
++                 );
++      Print (L"AVF_BDS_PROGRESS_DRAW[%u] status=%r\n", AvfProgressValues[ProgressIndex], Status);
++      Status = AvfEmitGopKeyframe (
++                 GraphicsOutput,
++                 (UINT32)(3 + ProgressIndex),
++                 (GraphicsOutput->Mode->Info->HorizontalResolution - AVF_FRAME_WIDTH) / 2,
++                 GraphicsOutput->Mode->Info->VerticalResolution - AVF_FRAME_HEIGHT
++                 );
++      Print (L"AVF_GOP_BDS_BOTTOM_FRAME seq=%u status=%r size=%ux%u\n", 3 + ProgressIndex, Status, AVF_FRAME_WIDTH, AVF_FRAME_HEIGHT);
++      gBS->Stall (250000);
++    }
++  } else {
++    Print (L"AVF_GOP_FRAME status=%r\n", Status);
++  }
++
++  //
++  // The AVF image has no variable store and the generic global connection
++  // blocks after the PCI rescan.  Try the already-enumerated filesystem
++  // handles first, before entering that policy.
++  //
++  AvfConnectVirtioBlockControllers ();
++  AvfConnectBootMediaChildren ();
++  AvfWaitForSerialEscape (GraphicsOutput);
++  // Keep the older synthetic post-EBS probe linked, but never execute it in
++  // this pre-EBS input-only firmware build.
++  if (FALSE) {
++    AvfRunPostEbsP1Probe ();
++  }
++  AvfBootRemovableMedia ();
++  // Keep the normal policy helper linked for the stock path; it is deliberately
++  // not executed by this no-variable-store AVF test configuration.
++  if (FALSE) {
++    BootDiscoveryPolicyHandler ();
++  }
+ 
+   //
+   // On ARM, there is currently no reason to use the phased capsule
+@@ -1061,8 +1923,9 @@ PlatformBootManagerAfterConsole (
+   //
+   Key.ScanCode    = SCAN_NULL;
+   Key.UnicodeChar = L's';
+-  PlatformRegisterFvBootOption (&gUefiShellFileGuid, L"UEFI Shell", 0, &Key);
+-}
++  PlatformRegisterFvBootOption (&gUefiShellFileGuid, L"UEFI Shell", 0, &Key);
++
++}
+ 
+ /**
+   This function is called each second during the boot manager waits the
+@@ -1108,12 +1971,12 @@ PlatformBootManagerWaitCallback (
+ **/
+ VOID
+ EFIAPI
+-PlatformBootManagerUnableToBoot (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                    Status;
+-  EFI_BOOT_MANAGER_LOAD_OPTION  BootManagerMenu;
++PlatformBootManagerUnableToBoot (
++  VOID
++  )
++{
++  EFI_STATUS                    Status;
++  EFI_BOOT_MANAGER_LOAD_OPTION  BootManagerMenu;
+   EFI_BOOT_MANAGER_LOAD_OPTION  *BootOptions;
+   UINTN                         OldBootOptionCount;
+   UINTN                         NewBootOptionCount;
+@@ -1130,8 +1993,10 @@ PlatformBootManagerUnableToBoot (
+   //
+   // Connect all devices, and regenerate all boot options
+   //
+-  EfiBootManagerConnectAll ();
+-  EfiBootManagerRefreshAllBootOption ();
++  EfiBootManagerConnectAll ();
++  EfiBootManagerRefreshAllBootOption ();
++
++  AvfBootRemovableMedia ();
+ 
+   //
+   // Boot the 'UEFI Shell'. If the Pcd is not set, the UEFI Shell is not
+diff --git a/ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index bc029be..8041a7b 100644
+--- a/ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -64,8 +64,11 @@
+   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultStopBits
+   gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType
+ 
+-[Pcd]
+-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
++[Pcd]
++  gArmTokenSpaceGuid.PcdSystemMemoryBase
++  gArmTokenSpaceGuid.PcdSystemMemorySize
++  gArmTokenSpaceGuid.PcdFdBaseAddress
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+   gEfiMdeModulePkgTokenSpaceGuid.PcdBootDiscoveryPolicy
+   gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable
+ 
+diff --git a/ArmVirtPkg/ArmVirtKvmTool.dsc b/ArmVirtPkg/ArmVirtKvmTool.dsc
+index 2714593..ab6fe93 100644
+--- a/ArmVirtPkg/ArmVirtKvmTool.dsc
++++ b/ArmVirtPkg/ArmVirtKvmTool.dsc
+@@ -40,7 +40,8 @@
+ 
+ !include MdePkg/MdeLibs.dsc.inc
+ 
+-[LibraryClasses.common]
++[LibraryClasses.common]
++  RealTimeClockLib|EmbeddedPkg/Library/VirtualRealTimeClockLib/VirtualRealTimeClockLib.inf
+   ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf
+   ArmMmuLib|ArmPkg/Library/ArmMmuLib/ArmMmuBaseLib.inf
+ 
+@@ -86,8 +87,9 @@
+   HwInfoParserLib|DynamicTablesPkg/Library/FdtHwInfoParserLib/FdtHwInfoParserLib.inf
+   DynamicPlatRepoLib|DynamicTablesPkg/Library/Common/DynamicPlatRepoLib/DynamicPlatRepoLib.inf
+ 
+-  ArmMonitorLib|ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.inf
+-  ArmTrngLib|ArmPkg/Library/ArmTrngLib/ArmTrngLib.inf
++  ArmMonitorLib|ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.inf
++  ArmTrngLib|ArmPkg/Library/ArmTrngLib/ArmTrngLib.inf
++  QemuFwCfgLib|OvmfPkg/Library/QemuFwCfgLib/QemuFwCfgLibNull.inf
+ 
+ [LibraryClasses.common.SEC, LibraryClasses.common.PEI_CORE, LibraryClasses.common.PEIM]
+   PciExpressLib|MdePkg/Library/BasePciExpressLib/BasePciExpressLib.inf
+@@ -105,8 +107,9 @@
+ [LibraryClasses.common.UEFI_DRIVER]
+   UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf
+ 
+-[BuildOptions]
+-  *_*_*_CC_FLAGS = -D DISABLE_NEW_DEPRECATED_INTERFACES
++[BuildOptions]
++  GCC:*_*_*_CC_FLAGS = -fno-stack-protector
++  *_*_*_CC_FLAGS = -D DISABLE_NEW_DEPRECATED_INTERFACES
+   #
+   # We need to avoid jump tables in SEC and BASE modules, so that the PE/COFF
+   # self-relocation code itself is guaranteed to be position independent.
+@@ -125,11 +128,8 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdConOutGopSupport|TRUE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdConOutUgaSupport|FALSE
+ 
+-  # Use MMIO for accessing RTC controller registers.
+-  gPcAtChipsetPkgTokenSpaceGuid.PcdRtcUseMmio|TRUE
+-
+ [PcdsFixedAtBuild.common]
+-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x8000000F
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
+ 
+   gArmPlatformTokenSpaceGuid.PcdCoreCount|1
+ 
+@@ -182,7 +182,7 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x0
+ 
+ [PcdsDynamicHii]
+-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|L"Timeout"|gEfiGlobalVariableGuid|0x0|5
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|L"Timeout"|gEfiGlobalVariableGuid|0x0|0
+ 
+ [PcdsDynamicDefault.common]
+   gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum|0x0
+@@ -207,7 +207,11 @@
+   # PCD and PcdPciDisableBusEnumeration above have not been assigned yet
+   gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress|0xFFFFFFFFFFFFFFFF
+ 
+-  gEfiMdePkgTokenSpaceGuid.PcdPciIoTranslation|0x0
++  gEfiMdePkgTokenSpaceGuid.PcdPciIoTranslation|0x0
++
++  # SMBIOS 3.0 entry point used by the standard SmbiosDxe producer.
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosVersion|0x0300
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosDocRev|0x0
+ 
+   #
+   # Set video resolution for boot options and for text setup.
+@@ -231,8 +235,6 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|FALSE
+ 
+   ## RTC Register address in MMIO space.
+-  gPcAtChipsetPkgTokenSpaceGuid.PcdRtcIndexRegister64|0x0
+-  gPcAtChipsetPkgTokenSpaceGuid.PcdRtcTargetRegister64|0x0
+ 
+ ################################################################################
+ #
+@@ -287,12 +289,8 @@
+ 
+   MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+   MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+-  MdeModulePkg/Universal/Metronome/Metronome.inf
+-  PcAtChipsetPkg/PcatRealTimeClockRuntimeDxe/PcatRealTimeClockRuntimeDxe.inf {
+-    <LibraryClasses>
+-      NULL|ArmVirtPkg/Library/KvmtoolRtcFdtClientLib/KvmtoolRtcFdtClientLib.inf
+-  }
+-
++  MdeModulePkg/Universal/Metronome/Metronome.inf
++  EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+   MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+   MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+   MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+@@ -330,8 +328,9 @@
+   OvmfPkg/Fdt/HighMemDxe/HighMemDxe.inf
+   OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+-  OvmfPkg/VirtioNetDxe/VirtioNet.inf
+-  OvmfPkg/VirtioRngDxe/VirtioRng.inf
++  OvmfPkg/VirtioNetDxe/VirtioNet.inf
++  OvmfPkg/VirtioRngDxe/VirtioRng.inf
++  OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+ 
+   #
+   # FAT filesystem + GPT/MBR partitioning + UDF filesystem
+@@ -353,9 +352,13 @@
+   MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+   MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+   MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
+-  MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-  MdeModulePkg/Logo/LogoDxe.inf
+-  MdeModulePkg/Application/UiApp/UiApp.inf {
++  MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
++  MdeModulePkg/Logo/LogoDxe.inf
++  ArmPkg/Application/AvfPostEbsP1Probe/AvfPostEbsP1Probe.inf
++  ArmPkg/Application/AvfLinuxEfiStubProbe/AvfLinuxEfiStubProbe.inf
++  ArmPkg/Application/AvfUbuntuEfiStubProbe/AvfUbuntuEfiStubProbe.inf
++  ArmPkg/Application/QemuContractProbe/QemuContractProbe.inf
++  MdeModulePkg/Application/UiApp/UiApp.inf {
+     <LibraryClasses>
+       NULL|MdeModulePkg/Library/DeviceManagerUiLib/DeviceManagerUiLib.inf
+       NULL|MdeModulePkg/Library/BootManagerUiLib/BootManagerUiLib.inf
+@@ -395,7 +398,15 @@
+ 
+ !if $(ARCH) == AARCH64
+   #
+-  # ACPI Support
+-  #
+-  ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
+-!endif
++  # ACPI Support
++  #
++  ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
++
++  # Windows on Arm requires an SMBIOS entry point in the EFI configuration
++  # table.  KvmTool previously omitted the standard EDK2 producer entirely.
++  MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf {
++    <LibraryClasses>
++      NULL|OvmfPkg/Library/SmbiosVersionLib/DetectSmbiosVersionLib.inf
++  }
++  OvmfPkg/SmbiosPlatformDxe/SmbiosPlatformDxe.inf
++!endif
+diff --git a/ArmVirtPkg/ArmVirtKvmTool.fdf b/ArmVirtPkg/ArmVirtKvmTool.fdf
+index b20ef9c..793ce96 100644
+--- a/ArmVirtPkg/ArmVirtKvmTool.fdf
++++ b/ArmVirtPkg/ArmVirtKvmTool.fdf
+@@ -137,8 +137,8 @@ READ_LOCK_STATUS   = TRUE
+   INF MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+   INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+ 
+-  INF  MdeModulePkg/Universal/Metronome/Metronome.inf
+-  INF  PcAtChipsetPkg/PcatRealTimeClockRuntimeDxe/PcatRealTimeClockRuntimeDxe.inf
++  INF  MdeModulePkg/Universal/Metronome/Metronome.inf
++  INF  EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+ 
+   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+ 
+@@ -171,7 +171,8 @@ READ_LOCK_STATUS   = TRUE
+   INF OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   INF OvmfPkg/VirtioNetDxe/VirtioNet.inf
+   INF OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+-  INF OvmfPkg/VirtioRngDxe/VirtioRng.inf
++  INF OvmfPkg/VirtioRngDxe/VirtioRng.inf
++  INF OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+ 
+ !include OvmfPkg/Include/Fdf/ShellDxe.fdf.inc
+ 
+@@ -182,8 +183,9 @@ READ_LOCK_STATUS   = TRUE
+   INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+   INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+   INF MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
+-  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-  INF MdeModulePkg/Application/UiApp/UiApp.inf
++  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
++  INF MdeModulePkg/Application/UiApp/UiApp.inf
++  INF ArmPkg/Application/AvfPostEbsP1Probe/AvfPostEbsP1Probe.inf
+ 
+   #
+   # SCSI Bus and Disk Driver
+@@ -210,8 +212,10 @@ READ_LOCK_STATUS   = TRUE
+   #
+   !include DynamicTablesPkg/DynamicTables.fdf.inc
+ 
+-  INF ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
+-!endif
++  INF ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
++  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
++  INF OvmfPkg/SmbiosPlatformDxe/SmbiosPlatformDxe.inf
++!endif
+ 
+   #
+   # TianoCore logo (splash screen)
+@@ -254,4 +258,4 @@ READ_LOCK_STATUS   = TRUE
+     }
+   }
+ 
+-!include ArmVirtRules.fdf.inc
++!include ArmVirtRules.fdf.inc
+diff --git a/ArmVirtPkg/ArmVirtQemu.dsc b/ArmVirtPkg/ArmVirtQemu.dsc
+index 6193a4b..a384610 100644
+--- a/ArmVirtPkg/ArmVirtQemu.dsc
++++ b/ArmVirtPkg/ArmVirtQemu.dsc
+@@ -594,8 +594,9 @@
+   # ACPI Support
+   #
+   OvmfPkg/PlatformHasAcpiDtDxe/PlatformHasAcpiDtDxe.inf
+-[Components.AARCH64]
+-  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
++[Components.AARCH64]
++  ArmPkg/Application/QemuContractProbe/QemuContractProbe.inf
++  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+   OvmfPkg/AcpiPlatformDxe/AcpiPlatformDxe.inf {
+     <LibraryClasses>
+       NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+diff --git a/ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManager.c b/ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManager.c
+index 96fbea3..5ca3ab4 100644
+--- a/ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManager.c
++++ b/ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManager.c
+@@ -31,8 +31,8 @@
+ //
+ // The platform configuration repository information.
+ //
+-STATIC
+-EDKII_PLATFORM_REPOSITORY_INFO  mKvmtoolPlatRepositoryInfo = {
++STATIC
++EDKII_PLATFORM_REPOSITORY_INFO  mKvmtoolPlatRepositoryInfo = {
+   //
+   // Configuration Manager information
+   //
+@@ -237,7 +237,19 @@ EDKII_PLATFORM_REPOSITORY_INFO  mKvmtoolPlatRepositoryInfo = {
+       0
+     },
+   },
+-};
++};
++
++//
++// The platform exposes the serial console on 0x3f8 and a second, output-only
++// diagnostic port on 0x2f8.  Windows consumes SerialDebugPortInfo for DBG2
++// and the COM0 AML fixup, so describe the actual bidirectional console there.
++// Keep this Kvmtool-specific: the generic FDT serial parser remains unchanged.
++//
++STATIC
++CM_ARCH_COMMON_SERIAL_PORT_INFO  mConsoleSerialPortInfo;
++
++STATIC
++BOOLEAN  mConsoleSerialPortInfoValid;
+ 
+ /**
+   A helper function for returning the Configuration Manager Objects.
+@@ -443,15 +455,17 @@ GetDeviceIdMappingArray (
+ STATIC
+ EFI_STATUS
+ EFIAPI
+-HwInfoAdd (
++HwInfoAdd (
+   IN        HW_INFO_PARSER_HANDLE  ParserHandle,
+   IN        VOID                   *Context,
+   IN  CONST CM_OBJ_DESCRIPTOR      *CmObjDesc,
+   OUT       CM_OBJECT_TOKEN        *Token OPTIONAL
+   )
+-{
+-  EFI_STATUS                      Status;
+-  EDKII_PLATFORM_REPOSITORY_INFO  *PlatformRepo;
++{
++  EFI_STATUS                      Status;
++  EDKII_PLATFORM_REPOSITORY_INFO  *PlatformRepo;
++  CM_OBJ_DESCRIPTOR               ReplacementCmObjDesc;
++  CONST CM_OBJ_DESCRIPTOR         *CmObjToAdd;
+ 
+   if ((ParserHandle == NULL)  ||
+       (Context == NULL)       ||
+@@ -463,18 +477,47 @@ HwInfoAdd (
+     return EFI_INVALID_PARAMETER;
+   }
+ 
+-  PlatformRepo = (EDKII_PLATFORM_REPOSITORY_INFO *)Context;
++  PlatformRepo = (EDKII_PLATFORM_REPOSITORY_INFO *)Context;
++
++  CmObjToAdd = CmObjDesc;
++
++  if (CmObjDesc->ObjectId ==
++      CREATE_CM_ARCH_COMMON_OBJECT_ID (EArchCommonObjConsolePortInfo))
++  {
++    if ((CmObjDesc->Count != 1) ||
++        (CmObjDesc->Size != sizeof (mConsoleSerialPortInfo)))
++    {
++      ASSERT (FALSE);
++      return EFI_COMPROMISED_DATA;
++    }
++
++    CopyMem (&mConsoleSerialPortInfo, CmObjDesc->Data, sizeof (mConsoleSerialPortInfo));
++    mConsoleSerialPortInfoValid = TRUE;
++  } else if (CmObjDesc->ObjectId ==
++             CREATE_CM_ARCH_COMMON_OBJECT_ID (EArchCommonObjSerialDebugPortInfo))
++  {
++    if (!mConsoleSerialPortInfoValid) {
++      ASSERT (FALSE);
++      return EFI_NOT_READY;
++    }
++
++    CopyMem (&ReplacementCmObjDesc, CmObjDesc, sizeof (ReplacementCmObjDesc));
++    ReplacementCmObjDesc.Data  = &mConsoleSerialPortInfo;
++    ReplacementCmObjDesc.Size  = sizeof (mConsoleSerialPortInfo);
++    ReplacementCmObjDesc.Count = 1;
++    CmObjToAdd                 = &ReplacementCmObjDesc;
++  }
+ 
+   DEBUG_CODE_BEGIN ();
+   //
+   // Print the received objects.
+   //
+-  ParseCmObjDesc (CmObjDesc);
++  ParseCmObjDesc (CmObjToAdd);
+   DEBUG_CODE_END ();
+ 
+   Status = DynPlatRepoAddObject (
+              PlatformRepo->DynamicPlatformRepo,
+-             CmObjDesc,
++             CmObjToAdd,
+              Token
+              );
+   if (EFI_ERROR (Status)) {
+diff --git a/ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c b/ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c
+index bf6fc1f..9efb8ba 100644
+--- a/ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c
++++ b/ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c
+@@ -13,8 +13,16 @@
+ #include <Guid/VariableFormat.h>
+ #include <Library/BaseLib.h>
+ #include <Library/DebugLib.h>
+-#include <Library/UefiBootServicesTableLib.h>
+-#include <Protocol/FdtClient.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/FdtClient.h>
++
++//
++// Ubuntu/FDT diagnostic build only.  Select the normal Device-Tree handoff
++// during DXE so FdtClientDxe publishes the PEI HOB FDT through gFdtTableGuid.
++// This is intentionally a firmware-only A/B and is never applied to the
++// Windows product baseline.
++//
++#define KVMTOOL_UBUNTU_DIAGNOSTIC_FORCE_DEVICE_TREE  TRUE
+ 
+ /** Decide if the firmware should expose ACPI tables or Device Tree and
+     install the appropriate protocol interface.
+@@ -36,7 +44,7 @@ PlatformHasAcpiDt (
+   IN EFI_HANDLE  ImageHandle
+   )
+ {
+-  if (!PcdGetBool (PcdForceNoAcpi)) {
++  if (!KVMTOOL_UBUNTU_DIAGNOSTIC_FORCE_DEVICE_TREE && !PcdGetBool (PcdForceNoAcpi)) {
+     // Expose ACPI tables
+     return gBS->InstallProtocolInterface (
+                   &ImageHandle,
+diff --git a/ArmVirtPkg/Library/ArmVirtGicArchLib/ArmVirtGicArchLib.c b/ArmVirtPkg/Library/ArmVirtGicArchLib/ArmVirtGicArchLib.c
+index b41f266..9a9ca18 100644
+--- a/ArmVirtPkg/Library/ArmVirtGicArchLib/ArmVirtGicArchLib.c
++++ b/ArmVirtPkg/Library/ArmVirtGicArchLib/ArmVirtGicArchLib.c
+@@ -61,8 +61,9 @@ ArmVirtGicArchLibConstructor (
+                                );
+   }
+ 
+-  if (EFI_ERROR (Status)) {
+-    return Status;
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "AVF_GIC_FDT: GIC node unavailable: %r\n", Status));
++    return Status;
+   }
+ 
+   switch (GicRevision) {
+@@ -95,8 +96,8 @@ ArmVirtGicArchLibConstructor (
+       ASSERT_RETURN_ERROR (PcdStatus);
+ 
+       DEBUG ((
+-        DEBUG_INFO,
+-        "Found GIC v3 (re)distributor @ 0x%Lx (0x%Lx)\n",
++        DEBUG_ERROR,
++        "AVF_GIC_FDT: v3 distributor @ 0x%Lx redistributor @ 0x%Lx\n",
+         DistBase,
+         RedistBase
+         ));
+@@ -121,7 +122,7 @@ ArmVirtGicArchLibConstructor (
+       PcdStatus = PcdSet64S (PcdGicInterruptInterfaceBase, CpuBase);
+       ASSERT_RETURN_ERROR (PcdStatus);
+ 
+-      DEBUG ((DEBUG_INFO, "Found GIC @ 0x%Lx/0x%Lx\n", DistBase, CpuBase));
++      DEBUG ((DEBUG_ERROR, "AVF_GIC_FDT: v2 distributor @ 0x%Lx cpu @ 0x%Lx\n", DistBase, CpuBase));
+ 
+       break;
+ 
+diff --git a/ArmVirtPkg/Library/ArmVirtMemoryInitPeiLib/ArmVirtMemoryInitPeiLib.c b/ArmVirtPkg/Library/ArmVirtMemoryInitPeiLib/ArmVirtMemoryInitPeiLib.c
+index 72e5c65..fe0a68c 100644
+--- a/ArmVirtPkg/Library/ArmVirtMemoryInitPeiLib/ArmVirtMemoryInitPeiLib.c
++++ b/ArmVirtPkg/Library/ArmVirtMemoryInitPeiLib/ArmVirtMemoryInitPeiLib.c
+@@ -75,7 +75,19 @@ MemoryPeim (
+                         EFI_RESOURCE_ATTRIBUTE_TESTED
+                         );
+ 
+-  SystemMemoryTop = PcdGet64 (PcdSystemMemoryBase) + SystemMemorySize;
++  SystemMemoryTop = PcdGet64 (PcdSystemMemoryBase) + SystemMemorySize;
++
++  DEBUG ((
++    DEBUG_ERROR,
++    "MEM_AUDIT fdt_dram base=%lx size=%lx top=%lx uefi_base=%lx uefi_size=%lx fd_base=%lx fd_size=%x\n",
++    PcdGet64 (PcdSystemMemoryBase),
++    SystemMemorySize,
++    SystemMemoryTop,
++    UefiMemoryBase,
++    UefiMemorySize,
++    PcdGet64 (PcdFdBaseAddress),
++    FixedPcdGet32 (PcdFdSize)
++    ));
+ 
+   if (SystemMemoryTop - 1 > MAX_ALLOC_ADDRESS) {
+     BuildResourceDescriptorHob (
+diff --git a/ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.c b/ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.c
+index 15171ef..82d091f 100644
+--- a/ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.c
++++ b/ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.c
+@@ -55,10 +55,12 @@ ArmVirtMonitorLibConstructor (
+     return Status;
+   }
+ 
+-  if (AsciiStrnCmp (Prop, "hvc", 3) == 0) {
+-    mArmSmcccMethod = 1;
+-  } else if (AsciiStrnCmp (Prop, "smc", 3) == 0) {
+-    mArmSmcccMethod = 2;
++  if (AsciiStrnCmp (Prop, "hvc", 3) == 0) {
++    mArmSmcccMethod = 1;
++    DEBUG ((DEBUG_ERROR, "PSCI_AUDIT DXE FDT method=hvc conduit=HVC\n"));
++  } else if (AsciiStrnCmp (Prop, "smc", 3) == 0) {
++    mArmSmcccMethod = 2;
++    DEBUG ((DEBUG_ERROR, "PSCI_AUDIT DXE FDT method=smc conduit=SMC\n"));
+   } else {
+     DEBUG ((
+       DEBUG_ERROR,
+diff --git a/ArmVirtPkg/Library/ArmVirtMonitorPeiLib/ArmVirtMonitorPeiLib.c b/ArmVirtPkg/Library/ArmVirtMonitorPeiLib/ArmVirtMonitorPeiLib.c
+index 7b0ba62..7c1e741 100644
+--- a/ArmVirtPkg/Library/ArmVirtMonitorPeiLib/ArmVirtMonitorPeiLib.c
++++ b/ArmVirtPkg/Library/ArmVirtMonitorPeiLib/ArmVirtMonitorPeiLib.c
+@@ -80,10 +80,12 @@ DiscoverSmcccConduit (
+         return SmcccConduitUnknown;
+       }
+ 
+-      if (AsciiStrnCmp (Prop->Data, "hvc", 3) == 0) {
+-        return SmcccConduitHvc;
+-      } else if (AsciiStrnCmp (Prop->Data, "smc", 3) == 0) {
+-        return SmcccConduitSmc;
++      if (AsciiStrnCmp (Prop->Data, "hvc", 3) == 0) {
++        DEBUG ((DEBUG_ERROR, "PSCI_AUDIT FDT method=hvc\n"));
++        return SmcccConduitHvc;
++      } else if (AsciiStrnCmp (Prop->Data, "smc", 3) == 0) {
++        DEBUG ((DEBUG_ERROR, "PSCI_AUDIT FDT method=smc\n"));
++        return SmcccConduitSmc;
+       } else {
+         DEBUG ((
+           DEBUG_ERROR,
+diff --git a/ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.c b/ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.c
+index c7732a2..74f606e 100644
+--- a/ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.c
++++ b/ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.c
+@@ -62,9 +62,10 @@ ArmVirtTimerFdtClientLibConstructor (
+                           );
+   }
+ 
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "AVF_TIMER_FDT: timer interrupts unavailable: %r\n", Status));
++    return Status;
++  }
+ 
+   //
+   // - interrupts : Interrupt list for secure, non-secure, virtual,
+@@ -83,9 +84,9 @@ ArmVirtTimerFdtClientLibConstructor (
+   HypVirtIntrNum = PropSize < 60 ? 0 : SwapBytes32 (InterruptProp[4].Number)
+                    + (InterruptProp[4].Type ? 16 : 0);
+ 
+-  DEBUG ((
+-    DEBUG_INFO,
+-    "Found Timer interrupts %d, %d, %d, %d\n",
++  DEBUG ((
++    DEBUG_ERROR,
++    "AVF_TIMER_FDT: interrupts %d, %d, %d, %d\n",
+     SecIntrNum,
+     IntrNum,
+     VirtIntrNum,
+diff --git a/EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.c b/EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.c
+index 42d9281..6f8d259 100644
+--- a/EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.c
++++ b/EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.c
+@@ -130,10 +130,23 @@ FindNextCompatibleNode (
+       continue;
+     }
+ 
+-    Type = fdt_getprop (mDeviceTreeBase, Next, "compatible", &Len);
+-    if (Type == NULL) {
+-      continue;
+-    }
++    Type = fdt_getprop (mDeviceTreeBase, Next, "compatible", &Len);
++    if (Type == NULL) {
++      continue;
++    }
++
++    // Android's crosvm emits its generic PCI host as the top-level "pci"
++    // node.  Accept that node for the generic CAM consumer even when the
++    // vendor FDT's compatible encoding is not accepted by the legacy loop.
++    if (AsciiStrCmp (CompatibleString, "pci-host-cam-generic") == 0) {
++      CONST CHAR8  *Name;
++
++      Name = fdt_get_name (mDeviceTreeBase, Next, NULL);
++      if ((Name != NULL) && (AsciiStrCmp (Name, "pci") == 0)) {
++        *Node = Next;
++        return EFI_SUCCESS;
++      }
++    }
+ 
+     //
+     // A 'compatible' node may contain a sequence of NUL terminated
+diff --git a/EmbeddedPkg/Library/VirtualRealTimeClockLib/VirtualRealTimeClockLib.inf b/EmbeddedPkg/Library/VirtualRealTimeClockLib/VirtualRealTimeClockLib.inf
+index 285e880..2174d6b 100644
+--- a/EmbeddedPkg/Library/VirtualRealTimeClockLib/VirtualRealTimeClockLib.inf
++++ b/EmbeddedPkg/Library/VirtualRealTimeClockLib/VirtualRealTimeClockLib.inf
+@@ -32,6 +32,5 @@
+   TimeBaseLib
+   UefiRuntimeLib
+ 
+-# Current usage of this library expects GCC in a UNIX-like shell environment with the date command
+-[BuildOptions]
+-  GCC:*_*_*_CC_FLAGS = -DBUILD_EPOCH=`printenv SOURCE_DATE_EPOCH || date +%s`
++[BuildOptions]
++  GCC:*_*_*_CC_FLAGS = -DBUILD_EPOCH=1787572800
+diff --git a/MdeModulePkg/Bus/Pci/PciBusDxe/PciBus.c b/MdeModulePkg/Bus/Pci/PciBusDxe/PciBus.c
+index 337b209..242b096 100644
+--- a/MdeModulePkg/Bus/Pci/PciBusDxe/PciBus.c
++++ b/MdeModulePkg/Bus/Pci/PciBusDxe/PciBus.c
+@@ -60,13 +60,15 @@ GLOBAL_REMOVE_IF_UNREFERENCED EFI_PCI_HOTPLUG_REQUEST_PROTOCOL  mPciHotPlugReque
+ **/
+ EFI_STATUS
+ EFIAPI
+-PciBusEntryPoint (
++PciBusEntryPoint (
+   IN EFI_HANDLE        ImageHandle,
+   IN EFI_SYSTEM_TABLE  *SystemTable
+   )
+-{
+-  EFI_STATUS  Status;
+-  EFI_HANDLE  Handle;
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  Handle;
++
++  DEBUG ((DEBUG_ERROR, "PCI:ENUM_DRIVER_LOADED\n"));
+ 
+   //
+   // Initializes PCI devices pool
+@@ -229,15 +231,17 @@ PciBusDriverBindingSupported (
+ **/
+ EFI_STATUS
+ EFIAPI
+-PciBusDriverBindingStart (
++PciBusDriverBindingStart (
+   IN EFI_DRIVER_BINDING_PROTOCOL  *This,
+   IN EFI_HANDLE                   Controller,
+   IN EFI_DEVICE_PATH_PROTOCOL     *RemainingDevicePath
+   )
+-{
+-  EFI_STATUS                       Status;
+-  EFI_DEVICE_PATH_PROTOCOL         *ParentDevicePath;
+-  EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL  *PciRootBridgeIo;
++{
++  EFI_STATUS                       Status;
++  EFI_DEVICE_PATH_PROTOCOL         *ParentDevicePath;
++  EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL  *PciRootBridgeIo;
++
++  DEBUG ((DEBUG_ERROR, "PCI:ENUM_START\n"));
+ 
+   //
+   // Initialize PciRootBridgeIo to suppress incorrect compiler warning.
+@@ -359,14 +363,16 @@ PciBusDriverBindingStart (
+     Status = PciEnumeratorLight (Controller);
+   }
+ 
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "PCI:ENUM_FAIL=%r\n", Status));
++    return Status;
++  }
+ 
+   //
+   // Start all the devices under the entire host bridge.
+   //
+-  StartPciDevices (Controller);
++  StartPciDevices (Controller);
++  DEBUG ((DEBUG_ERROR, "PCI:ENUM_DONE\n"));
+ 
+   if (gFullEnumeration) {
+     gFullEnumeration = FALSE;
+diff --git a/MdeModulePkg/Bus/Pci/PciBusDxe/PciEnumeratorSupport.c b/MdeModulePkg/Bus/Pci/PciBusDxe/PciEnumeratorSupport.c
+index 6594b8e..7289cf6 100644
+--- a/MdeModulePkg/Bus/Pci/PciBusDxe/PciEnumeratorSupport.c
++++ b/MdeModulePkg/Bus/Pci/PciBusDxe/PciEnumeratorSupport.c
+@@ -63,15 +63,19 @@ PciDevicePresent (
+     //
+     // Read the entire config header for the device
+     //
+-    Status = PciRootBridgeIo->Pci.Read (
++    Status = PciRootBridgeIo->Pci.Read (
+                                     PciRootBridgeIo,
+                                     EfiPciWidthUint32,
+                                     Address,
+                                     sizeof (PCI_TYPE00) / sizeof (UINT32),
+-                                    Pci
+-                                    );
+-
+-    return EFI_SUCCESS;
++                                    Pci
++                                    );
++
++    if (!EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "PCI:DEVICE=%02x:%02x.%x %04x:%04x\n", Bus, Device, Func, Pci->Hdr.VendorId, Pci->Hdr.DeviceId));
++    }
++
++    return Status;
+   }
+ 
+   return EFI_NOT_FOUND;
+diff --git a/MdeModulePkg/Core/Dxe/Mem/Page.c b/MdeModulePkg/Core/Dxe/Mem/Page.c
+index e4daa74..55ee61a 100644
+--- a/MdeModulePkg/Core/Dxe/Mem/Page.c
++++ b/MdeModulePkg/Core/Dxe/Mem/Page.c
+@@ -876,9 +876,9 @@ CoreConvertPagesEx (
+       }
+     }
+ 
+-    if (Link == &gMemoryMap) {
+-      DEBUG ((DEBUG_ERROR | DEBUG_PAGE, "ConvertPages: failed to find range %lx - %lx\n", Start, End));
+-      return EFI_NOT_FOUND;
++    if (Link == &gMemoryMap) {
++      DEBUG ((DEBUG_ERROR | DEBUG_PAGE, "CONVERT_AUDIT miss caller=%p start=%lx end=%lx pages=%lx changing_type=%u new_type=%u changing_attr=%u attr=%lx status=%r\n", RETURN_ADDRESS (0), Start, End, NumberOfPages, ChangingType, NewType, ChangingAttributes, NewAttributes, EFI_NOT_FOUND));
++      return EFI_NOT_FOUND;
+     }
+ 
+     //
+@@ -1077,13 +1077,20 @@ CoreConvertPagesEx (
+ 
+ **/
+ EFI_STATUS
+-CoreConvertPages (
++CoreConvertPages (
+   IN UINT64           Start,
+   IN UINT64           NumberOfPages,
+   IN EFI_MEMORY_TYPE  NewType
+   )
+-{
+-  return CoreConvertPagesEx (Start, NumberOfPages, TRUE, NewType, FALSE, 0);
++{
++  EFI_STATUS  Status;
++
++  Status = CoreConvertPagesEx (Start, NumberOfPages, TRUE, NewType, FALSE, 0);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR | DEBUG_PAGE, "CONVERT_AUDIT request caller=%p start=%lx pages=%lx new_type=%u status=%r\n", RETURN_ADDRESS (0), Start, NumberOfPages, NewType, Status));
++  }
++
++  return Status;
+ }
+ 
+ /**
+@@ -1734,7 +1741,7 @@ Done:
+ **/
+ EFI_STATUS
+ EFIAPI
+-CoreFreePages (
++CoreFreePages (
+   IN EFI_PHYSICAL_ADDRESS  Memory,
+   IN UINTN                 NumberOfPages
+   )
+@@ -2241,9 +2248,14 @@ CoreFreePoolPages (
+   IN EFI_PHYSICAL_ADDRESS  Memory,
+   IN UINTN                 NumberOfPages
+   )
+-{
+-  CoreConvertPages (Memory, NumberOfPages, EfiConventionalMemory);
+-}
++{
++  EFI_STATUS  Status;
++
++  Status = CoreConvertPages (Memory, NumberOfPages, EfiConventionalMemory);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR | DEBUG_PAGE, "CONVERT_AUDIT free caller=%p base=%lx pages=%lx status=%r\n", RETURN_ADDRESS (0), Memory, NumberOfPages, Status));
++  }
++}
+ 
+ /**
+   Make sure the memory map is following all the construction rules,
+diff --git a/MdeModulePkg/Core/RuntimeDxe/Runtime.c b/MdeModulePkg/Core/RuntimeDxe/Runtime.c
+index c66ed71..54b78fc 100644
+--- a/MdeModulePkg/Core/RuntimeDxe/Runtime.c
++++ b/MdeModulePkg/Core/RuntimeDxe/Runtime.c
+@@ -40,7 +40,9 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ **/
+ 
+-#include "Runtime.h"
++#include "Runtime.h"
++
++#include <Guid/EventGroup.h>
+ 
+ //
+ // Global Variables
+@@ -53,7 +55,80 @@ VOID                   *mMyImageBase;
+ //
+ // The handle onto which the Runtime Architectural Protocol instance is installed
+ //
+-EFI_HANDLE  mRuntimeHandle = NULL;
++EFI_HANDLE  mRuntimeHandle = NULL;
++
++//
++// WinAVF runtime-transition audit.  This is deliberately independent of
++// DEBUG(), consoles and Boot Services: callbacks run after ExitBootServices.
++// The platform's FDT-selected serial port is the 16550-compatible UART at
++// physical 0x3f8.  RuntimeDxe itself continues in physical mode during the
++// handoff, so a bounded volatile MMIO write is safe at these audit points.
++//
++#define WINAVF_AUDIT_UART_BASE  0x3f8
++#define WINAVF_AUDIT_UART_THR   0
++#define WINAVF_AUDIT_UART_LSR   5
++#define WINAVF_AUDIT_UART_TXRDY BIT5
++
++EFI_EVENT  mWinAvfAuditExitBootServicesEvent;
++EFI_EVENT  mWinAvfAuditVirtualAddressChangeEvent;
++
++STATIC
++VOID
++WinAvfAuditPutc (
++  IN UINT8  Character
++  )
++{
++  volatile UINT8  *Uart;
++  UINTN           Index;
++
++  Uart = (volatile UINT8 *)(UINTN)WINAVF_AUDIT_UART_BASE;
++  for (Index = 0; Index < 4096; Index++) {
++    if ((Uart[WINAVF_AUDIT_UART_LSR] & WINAVF_AUDIT_UART_TXRDY) != 0) {
++      Uart[WINAVF_AUDIT_UART_THR] = Character;
++      return;
++    }
++  }
++}
++
++//
++// Emits the r9 SetVirtualAddressMap boundary markers using the same direct,
++// bounded UART path as the established EBS audit.  It does not reference any
++// runtime-converted pointer, protocol, console, or Boot Service.
++//
++STATIC
++VOID
++WinAvfAuditVaMarker (
++  IN UINT8  Stage
++  )
++{
++  WinAvfAuditPutc ('V');
++  WinAvfAuditPutc ('A');
++  WinAvfAuditPutc (Stage);
++}
++
++STATIC
++VOID
++EFIAPI
++WinAvfAuditExitBootServices (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  WinAvfAuditPutc ('E');
++}
++
++STATIC
++VOID
++EFIAPI
++WinAvfAuditVirtualAddressChange (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  // This callback is synchronously signalled before RuntimeDxe relocates
++  // runtime images or converts the Runtime/System table pointers.
++  WinAvfAuditVaMarker ('1');
++}
+ 
+ //
+ // The Runtime Architectural Protocol instance produced by this driver
+@@ -248,27 +323,35 @@ RuntimeDriverSetVirtualAddressMap (
+ {
+   EFI_STATUS               Status;
+   EFI_RUNTIME_EVENT_ENTRY  *RuntimeEvent;
+-  EFI_RUNTIME_IMAGE_ENTRY  *RuntimeImage;
+-  LIST_ENTRY               *Link;
+-  EFI_PHYSICAL_ADDRESS     VirtImageBase;
+-
+-  //
+-  // Can only switch to virtual addresses once the memory map is locked down,
+-  // and can only set it once
+-  //
+-  if (!mRuntime.AtRuntime || mRuntime.VirtualMode) {
+-    return EFI_UNSUPPORTED;
+-  }
+-
+-  //
+-  // Only understand the original descriptor format
+-  //
+-  if ((DescriptorVersion != EFI_MEMORY_DESCRIPTOR_VERSION) || (DescriptorSize < sizeof (EFI_MEMORY_DESCRIPTOR))) {
+-    return EFI_INVALID_PARAMETER;
+-  }
+-
+-  //
+-  // We are now committed to go to virtual mode, so lets get to it!
++  EFI_RUNTIME_IMAGE_ENTRY  *RuntimeImage;
++  LIST_ENTRY               *Link;
++  EFI_PHYSICAL_ADDRESS     VirtImageBase;
++
++  // r9: first executable instruction in SetVirtualAddressMap(), before input
++  // validation, mRuntime.VirtualMode, virtual-map globals, and any conversion.
++  WinAvfAuditVaMarker ('0');
++
++  //
++  // Can only switch to virtual addresses once the memory map is locked down,
++  // and can only set it once
++  //
++  if (!mRuntime.AtRuntime || mRuntime.VirtualMode) {
++    WinAvfAuditPutc ('F');
++    WinAvfAuditPutc ('1');
++    return EFI_UNSUPPORTED;
++  }
++
++  //
++  // Only understand the original descriptor format
++  //
++  if ((DescriptorVersion != EFI_MEMORY_DESCRIPTOR_VERSION) || (DescriptorSize < sizeof (EFI_MEMORY_DESCRIPTOR))) {
++    WinAvfAuditPutc ('F');
++    WinAvfAuditPutc ('2');
++    return EFI_INVALID_PARAMETER;
++  }
++
++  //
++  // We are now committed to go to virtual mode, so lets get to it!
+   //
+   mRuntime.VirtualMode = TRUE;
+ 
+@@ -373,11 +456,13 @@ RuntimeDriverSetVirtualAddressMap (
+   //
+   // mVirtualMap is only valid during SetVirtualAddressMap() call
+   //
+-  mVirtualMap         = NULL;
+-  mVirtualMapMaxIndex = 0;
+-
+-  return EFI_SUCCESS;
+-}
++  mVirtualMap         = NULL;
++  mVirtualMapMaxIndex = 0;
++
++  // Deliberately no post-conversion UART marker: serial mapping has not been
++  // independently proven after the runtime virtual-address transition.
++  return EFI_SUCCESS;
++}
+ 
+ /**
+   Entry Point for Runtime driver.
+@@ -418,8 +503,30 @@ RuntimeDriverInitialize (
+   // Fill in the entries of the EFI Boot Services and EFI Runtime Services Tables
+   //
+   gBS->CalculateCrc32       = RuntimeDriverCalculateCrc32;
+-  gRT->SetVirtualAddressMap = RuntimeDriverSetVirtualAddressMap;
+-  gRT->ConvertPointer       = RuntimeDriverConvertPointer;
++  gRT->SetVirtualAddressMap = RuntimeDriverSetVirtualAddressMap;
++  gRT->ConvertPointer       = RuntimeDriverConvertPointer;
++
++  // These callbacks are runtime events and merely emit the raw audit markers.
++  // Failure to register is a DXE initialization failure, not a runtime result.
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  WinAvfAuditExitBootServices,
++                  NULL,
++                  &gEfiEventExitBootServicesGuid,
++                  &mWinAvfAuditExitBootServicesEvent
++                  );
++  ASSERT_EFI_ERROR (Status);
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  WinAvfAuditVirtualAddressChange,
++                  NULL,
++                  &gEfiEventVirtualAddressChangeGuid,
++                  &mWinAvfAuditVirtualAddressChangeEvent
++                  );
++  ASSERT_EFI_ERROR (Status);
+ 
+   //
+   // Install the Runtime Architectural Protocol onto a new handle
+diff --git a/MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf b/MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+index 694c769..5f9d1bf 100644
+--- a/MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
++++ b/MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+@@ -49,11 +49,15 @@
+   UefiDriverEntryPoint
+   BaseLib
+ 
+-[Protocols]
+-  gEfiRuntimeArchProtocolGuid                   ## PRODUCES
+-  gEfiLoadedImageProtocolGuid                   ## CONSUMES
+-
+-[depex]
++[Protocols]
++  gEfiRuntimeArchProtocolGuid                   ## PRODUCES
++  gEfiLoadedImageProtocolGuid                   ## CONSUMES
++
++[Guids]
++  gEfiEventExitBootServicesGuid                 ## CONSUMES
++  gEfiEventVirtualAddressChangeGuid             ## CONSUMES
++
++[depex]
+   TRUE
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+index 8d62b0c..d9d4996 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+@@ -2053,7 +2053,7 @@ EfiBootManagerBoot (
+   //
+   // Before calling the image, enable the Watchdog Timer for 5 minutes period
+   //
+-  gBS->SetWatchdogTimer (5 * 60, 0x0000, 0x00, NULL);
++  gBS->SetWatchdogTimer (5 * 60, 0x0000, 0x00, NULL);
+ 
+   //
+   // Write boot to OS performance data for UEFI boot
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmLoadOption.c b/MdeModulePkg/Library/UefiBootManagerLib/BmLoadOption.c
+index 83a2f89..5f3f94c 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/BmLoadOption.c
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmLoadOption.c
+@@ -1485,7 +1485,7 @@ EfiBootManagerProcessLoadOption (
+       //
+       // Before calling the image, enable the Watchdog Timer for the 5-minute period
+       //
+-      gBS->SetWatchdogTimer (5 * 60, 0, 0, NULL);
++      gBS->SetWatchdogTimer (5 * 60, 0, 0, NULL);
+ 
+       LoadOption->Status = gBS->StartImage (ImageHandle, &LoadOption->ExitDataSize, &LoadOption->ExitData);
+       DEBUG ((
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmMisc.c b/MdeModulePkg/Library/UefiBootManagerLib/BmMisc.c
+index a5e32eb..203c707 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/BmMisc.c
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmMisc.c
+@@ -511,7 +511,7 @@ EfiBootManagerDispatchDeferredImages (
+         // Before calling the image, enable the Watchdog Timer for
+         // a 5 Minute period
+         //
+-        gBS->SetWatchdogTimer (5 * 60, 0x0000, 0x00, NULL);
++        gBS->SetWatchdogTimer (5 * 60, 0x0000, 0x00, NULL);
+         gBS->StartImage (ImageHandle, NULL, NULL);
+ 
+         //
+diff --git a/OvmfPkg/Fdt/FdtPciHostBridgeLib/FdtPciHostBridgeLib.c b/OvmfPkg/Fdt/FdtPciHostBridgeLib/FdtPciHostBridgeLib.c
+index 0d116f6..8dcf99c 100644
+--- a/OvmfPkg/Fdt/FdtPciHostBridgeLib/FdtPciHostBridgeLib.c
++++ b/OvmfPkg/Fdt/FdtPciHostBridgeLib/FdtPciHostBridgeLib.c
+@@ -89,8 +89,10 @@ ProcessPciHost (
+   OUT  UINT64  *IoSize,
+   OUT  UINT64  *Mmio32Base,
+   OUT  UINT64  *Mmio32Size,
+-  OUT  UINT64  *Mmio64Base,
+-  OUT  UINT64  *Mmio64Size,
++  OUT  UINT64  *Mmio64Base,
++  OUT  UINT64  *Mmio64Size,
++  OUT  UINT64  *PMmio64Base,
++  OUT  UINT64  *PMmio64Size,
+   OUT  UINT32  *BusMin,
+   OUT  UINT32  *BusMax
+   )
+@@ -111,9 +113,10 @@ ProcessPciHost (
+   // order to suppress '-Werror=maybe-uninitialized' warnings
+   // *incorrectly* emitted by some gcc versions.
+   //
+-  *IoBase     = 0;
+-  *Mmio32Base = 0;
+-  *Mmio64Base = MAX_UINT64;
++  *IoBase     = 0;
++  *Mmio32Base = 0;
++  *Mmio64Base = MAX_UINT64;
++  *PMmio64Base = MAX_UINT64;
+   *BusMin     = 0;
+   *BusMax     = 0;
+ 
+@@ -123,8 +126,9 @@ ProcessPciHost (
+   // reported above, they are initialized early.
+   //
+   *IoSize       = 0;
+-  *Mmio32Size   = 0;
+-  *Mmio64Size   = 0;
++  *Mmio32Size   = 0;
++  *Mmio64Size   = 0;
++  *PMmio64Size  = 0;
+   IoTranslation = 0;
+ 
+   Status = gBS->LocateProtocol (
+@@ -134,19 +138,22 @@ ProcessPciHost (
+                   );
+   ASSERT_EFI_ERROR (Status);
+ 
+-  Status = FdtClient->FindCompatibleNode (
+-                        FdtClient,
+-                        "pci-host-ecam-generic",
+-                        &Node
+-                        );
+-  if (EFI_ERROR (Status)) {
++  Status = FdtClient->FindCompatibleNode (
++                        FdtClient,
++                        "pci-host-cam-generic",
++                        &Node
++                        );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "PCI:FDT_NO_COMPAT status=%r\n", Status));
+     DEBUG ((
+       DEBUG_INFO,
+       "%a: No 'pci-host-ecam-generic' compatible DT node found\n",
+       __func__
+       ));
+-    return EFI_NOT_FOUND;
+-  }
++    return EFI_NOT_FOUND;
++  }
++
++  DEBUG ((DEBUG_ERROR, "PCI:FDT_FOUND node=%d\n", Node));
+ 
+   DEBUG_CODE (
+     INT32 Tmp;
+@@ -157,7 +164,7 @@ ProcessPciHost (
+     //
+     Status = FdtClient->FindNextCompatibleNode (
+                           FdtClient,
+-                          "pci-host-ecam-generic",
++                          "pci-host-cam-generic",
+                           Node,
+                           &Tmp
+                           );
+@@ -165,7 +172,8 @@ ProcessPciHost (
+     );
+ 
+   Status = FdtClient->GetNodeProperty (FdtClient, Node, "reg", &Prop, &Len);
+-  if (EFI_ERROR (Status) || (Len != 2 * sizeof (UINT64))) {
++  if (EFI_ERROR (Status) || (Len != 2 * sizeof (UINT64))) {
++    DEBUG ((DEBUG_ERROR, "PCI:REG_INVALID status=%r len=%u\n", Status, Len));
+     DEBUG ((
+       DEBUG_ERROR,
+       "%a: 'reg' property not found or invalid\n",
+@@ -177,8 +185,9 @@ ProcessPciHost (
+   //
+   // Fetch the ECAM window.
+   //
+-  ConfigBase = SwapBytes64 (((CONST UINT64 *)Prop)[0]);
+-  ConfigSize = SwapBytes64 (((CONST UINT64 *)Prop)[1]);
++  ConfigBase = SwapBytes64 (((CONST UINT64 *)Prop)[0]);
++  ConfigSize = SwapBytes64 (((CONST UINT64 *)Prop)[1]);
++  DEBUG ((DEBUG_ERROR, "PCI:ECAM=%Lx,%Lx\n", ConfigBase, ConfigSize));
+ 
+   //
+   // Fetch the bus range (note: inclusive).
+@@ -190,7 +199,8 @@ ProcessPciHost (
+                         &Prop,
+                         &Len
+                         );
+-  if (EFI_ERROR (Status) || (Len != 2 * sizeof (UINT32))) {
++  if (EFI_ERROR (Status) || (Len != 2 * sizeof (UINT32))) {
++    DEBUG ((DEBUG_ERROR, "PCI:BUS_INVALID status=%r len=%u\n", Status, Len));
+     DEBUG ((
+       DEBUG_ERROR,
+       "%a: 'bus-range' not found or invalid\n",
+@@ -199,16 +209,18 @@ ProcessPciHost (
+     return EFI_PROTOCOL_ERROR;
+   }
+ 
+-  *BusMin = SwapBytes32 (((CONST UINT32 *)Prop)[0]);
+-  *BusMax = SwapBytes32 (((CONST UINT32 *)Prop)[1]);
++  *BusMin = SwapBytes32 (((CONST UINT32 *)Prop)[0]);
++  *BusMax = SwapBytes32 (((CONST UINT32 *)Prop)[1]);
++  DEBUG ((DEBUG_ERROR, "PCI:BUS=%x,%x\n", *BusMin, *BusMax));
+ 
+   //
+   // Sanity check: the config space must accommodate all 4K register bytes of
+   // all 8 functions of all 32 devices of all buses.
+   //
+-  if ((*BusMax < *BusMin) || (*BusMax - *BusMin == MAX_UINT32) ||
+-      (DivU64x32 (ConfigSize, SIZE_4KB * 8 * 32) < *BusMax - *BusMin + 1))
+-  {
++  if ((*BusMax < *BusMin) || (*BusMax - *BusMin == MAX_UINT32) ||
++      (DivU64x32 (ConfigSize, SIZE_4KB * 8 * 32) < *BusMax - *BusMin + 1))
++  {
++    DEBUG ((DEBUG_ERROR, "PCI:ECAM_BUS_INVALID\n"));
+     DEBUG ((
+       DEBUG_ERROR,
+       "%a: invalid 'bus-range' and/or 'reg'\n",
+@@ -221,9 +233,10 @@ ProcessPciHost (
+   // Iterate over "ranges".
+   //
+   Status = FdtClient->GetNodeProperty (FdtClient, Node, "ranges", &Prop, &Len);
+-  if (EFI_ERROR (Status) || (Len == 0) ||
+-      (Len % sizeof (DTB_PCI_HOST_RANGE_RECORD) != 0))
+-  {
++  if (EFI_ERROR (Status) || (Len == 0) ||
++      (Len % sizeof (DTB_PCI_HOST_RANGE_RECORD) != 0))
++  {
++    DEBUG ((DEBUG_ERROR, "PCI:RANGES_INVALID status=%r len=%u record=%u\n", Status, Len, (UINT32)sizeof (DTB_PCI_HOST_RANGE_RECORD)));
+     DEBUG ((DEBUG_ERROR, "%a: 'ranges' not found or invalid\n", __func__));
+     return EFI_PROTOCOL_ERROR;
+   }
+@@ -233,7 +246,8 @@ ProcessPciHost (
+   {
+     CONST DTB_PCI_HOST_RANGE_RECORD  *Record;
+ 
+-    Record = (CONST DTB_PCI_HOST_RANGE_RECORD *)Prop + RecordIdx;
++    Record = (CONST DTB_PCI_HOST_RANGE_RECORD *)Prop + RecordIdx;
++    DEBUG ((DEBUG_ERROR, "PCI:RANGE[%u]=%08x,%Lx,%Lx,%Lx\n", RecordIdx, SwapBytes32 (Record->Type), SwapBytes64 (Record->ChildBase), SwapBytes64 (Record->CpuBase), SwapBytes64 (Record->Size)));
+     switch (SwapBytes32 (Record->Type) & DTB_PCI_HOST_RANGE_TYPEMASK) {
+       case DTB_PCI_HOST_RANGE_IO:
+         *IoBase       = SwapBytes64 (Record->ChildBase);
+@@ -257,51 +271,46 @@ ProcessPciHost (
+ 
+         ASSERT (PcdGet64 (PcdPciMmio32Translation) == Mmio32Translation);
+ 
+-        if (Mmio32Translation != 0) {
+-          DEBUG ((
+-            DEBUG_ERROR,
+-            "%a: unsupported nonzero MMIO32 translation "
+-            "0x%Lx\n",
+-            __func__,
+-            Mmio32Translation
+-            ));
+-          return EFI_UNSUPPORTED;
+-        }
+-
+-        break;
++        break;
+ 
+-      case DTB_PCI_HOST_RANGE_MMIO64:
++      case DTB_PCI_HOST_RANGE_MMIO64:
+         *Mmio64Base       = SwapBytes64 (Record->ChildBase);
+         *Mmio64Size       = SwapBytes64 (Record->Size);
+         Mmio64Translation = SwapBytes64 (Record->CpuBase) - *Mmio64Base;
+ 
+         ASSERT (PcdGet64 (PcdPciMmio64Translation) == Mmio64Translation);
+ 
+-        if (Mmio64Translation != 0) {
+-          DEBUG ((
+-            DEBUG_ERROR,
+-            "%a: unsupported nonzero MMIO64 translation "
+-            "0x%Lx\n",
+-            __func__,
+-            Mmio64Translation
+-            ));
+-          return EFI_UNSUPPORTED;
+-        }
+-
+-        break;
++        break;
++
++      case (DTB_PCI_HOST_RANGE_PREFETCHABLE | DTB_PCI_HOST_RANGE_MMIO64):
++        *PMmio64Base      = SwapBytes64 (Record->ChildBase);
++        *PMmio64Size      = SwapBytes64 (Record->Size);
++        Mmio64Translation = SwapBytes64 (Record->CpuBase) - *PMmio64Base;
++
++        ASSERT (PcdGet64 (PcdPciMmio64Translation) == Mmio64Translation);
++        break;
+     }
+   }
+ 
+-  if (*Mmio32Size == 0) {
++  if (*Mmio32Size == 0) {
++    DEBUG ((DEBUG_ERROR, "PCI:MMIO32_EMPTY\n"));
+     DEBUG ((DEBUG_ERROR, "%a: MMIO32 space empty\n", __func__));
+     return EFI_PROTOCOL_ERROR;
+   }
+ 
+   //
+-  // The dynamic PCD PcdPciExpressBaseAddress should have already been set,
+-  // and should match the value we found in the DT node.
+-  //
+-  ASSERT (PcdGet64 (PcdPciExpressBaseAddress) == ConfigBase);
++  // The dynamic PCD PcdPciExpressBaseAddress should have already been set,
++  // and should match the value we found in the DT node.
++  //
++  if (PcdGet64 (PcdPciExpressBaseAddress) == 0) {
++    Status = PcdSet64S (PcdPciExpressBaseAddress, ConfigBase);
++    DEBUG ((DEBUG_ERROR, "PCI:PCD_ECAM_REPAIRED=%Lx status=%r\n", ConfigBase, Status));
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++  }
++
++  ASSERT (PcdGet64 (PcdPciExpressBaseAddress) == ConfigBase);
+ 
+   DEBUG ((
+     DEBUG_INFO,
+@@ -322,9 +331,10 @@ ProcessPciHost (
+     ));
+ 
+   // Map the ECAM space in the GCD memory map
+-  Status = MapGcdMmioSpace (ConfigBase, ConfigSize);
++  Status = MapGcdMmioSpace (ConfigBase, ConfigSize);
+   ASSERT_EFI_ERROR (Status);
+-  if (EFI_ERROR (Status)) {
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "PCI:ECAM_GCD_FAIL status=%r\n", Status));
+     return Status;
+   }
+ 
+@@ -358,7 +368,8 @@ PciHostBridgeGetRootBridges (
+ {
+   UINT64                    IoBase, IoSize;
+   UINT64                    Mmio32Base, Mmio32Size;
+-  UINT64                    Mmio64Base, Mmio64Size;
++  UINT64                    Mmio64Base, Mmio64Size;
++  UINT64                    PMmio64Base, PMmio64Size;
+   UINT32                    BusMin, BusMax;
+   EFI_STATUS                Status;
+   UINT64                    Attributes;
+@@ -369,24 +380,27 @@ PciHostBridgeGetRootBridges (
+   PCI_ROOT_BRIDGE_APERTURE  PMem;
+   PCI_ROOT_BRIDGE_APERTURE  PMemAbove4G;
+ 
+-  if (PcdGet64 (PcdPciExpressBaseAddress) == 0) {
+-    DEBUG ((DEBUG_INFO, "%a: PCI host bridge not present\n", __func__));
+-
+-    *Count = 0;
+-    return NULL;
+-  }
++  // crosvm's FDT is handed to DXE after an early PCD consumer may have
++  // recorded zero.  Parse the authoritative FDT here instead of treating
++  // that transient value as proof that no PCI host exists.
++  if (PcdGet64 (PcdPciExpressBaseAddress) == 0) {
++    DEBUG ((DEBUG_ERROR, "PCI:PCD_ECAM_ZERO_REPARSE_FDT\n"));
++  }
+ 
+   Status = ProcessPciHost (
+              &IoBase,
+              &IoSize,
+              &Mmio32Base,
+              &Mmio32Size,
+-             &Mmio64Base,
+-             &Mmio64Size,
++             &Mmio64Base,
++             &Mmio64Size,
++             &PMmio64Base,
++             &PMmio64Size,
+              &BusMin,
+              &BusMax
+              );
+-  if (EFI_ERROR (Status)) {
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "PCI:ROOT_BRIDGE_FAIL status=%r\n", Status));
+     DEBUG ((
+       DEBUG_ERROR,
+       "%a: failed to discover PCI host bridge: %r\n",
+@@ -395,7 +409,9 @@ PciHostBridgeGetRootBridges (
+       ));
+     *Count = 0;
+     return NULL;
+-  }
++  }
++
++  DEBUG ((DEBUG_ERROR, "PCI:ROOT_BRIDGE_CREATED count=1\n"));
+ 
+   ZeroMem (&Io, sizeof (Io));
+   ZeroMem (&Mem, sizeof (Mem));
+@@ -408,7 +424,9 @@ PciHostBridgeGetRootBridges (
+                EFI_PCI_ATTRIBUTE_VGA_IO_16  |
+                EFI_PCI_ATTRIBUTE_VGA_PALETTE_IO_16;
+ 
+-  AllocationAttributes = EFI_PCI_HOST_BRIDGE_COMBINE_MEM_PMEM;
++  // crosvm's FDT supplies a dedicated prefetchable 64-bit aperture.  Keep it
++  // separate so PCI bus enumeration can submit virtio-GPU's prefetchable BAR.
++  AllocationAttributes = 0;
+ 
+   if (IoSize != 0) {
+     Io.Base  = IoBase;
+@@ -436,13 +454,16 @@ PciHostBridgeGetRootBridges (
+     MemAbove4G.Limit = 0;
+   }
+ 
+-  //
+-  // No separate ranges for prefetchable and non-prefetchable BARs
+-  //
+-  PMem.Base         = MAX_UINT64;
+-  PMem.Limit        = 0;
+-  PMemAbove4G.Base  = MAX_UINT64;
+-  PMemAbove4G.Limit = 0;
++  PMem.Base         = MAX_UINT64;
++  PMem.Limit        = 0;
++  if ((sizeof (UINTN) == sizeof (UINT64)) && (PMmio64Size != 0)) {
++    PMemAbove4G.Base       = PMmio64Base;
++    PMemAbove4G.Limit      = PMmio64Base + PMmio64Size - 1;
++    AllocationAttributes  |= EFI_PCI_HOST_BRIDGE_MEM64_DECODE;
++  } else {
++    PMemAbove4G.Base  = MAX_UINT64;
++    PMemAbove4G.Limit = 0;
++  }
+ 
+   return PciHostBridgeUtilityGetRootBridges (
+            Count,
+diff --git a/OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.c b/OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.c
+index a3b09e5..ad88c3e 100644
+--- a/OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.c
++++ b/OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.c
+@@ -117,23 +117,28 @@ FdtPciPcdProducerLibConstructor (
+   ASSERT_EFI_ERROR (Status);
+ 
+   PciExpressBaseAddress = 0;
+-  Status                = FdtClient->FindCompatibleNode (
+-                                       FdtClient,
+-                                       "pci-host-ecam-generic",
+-                                       &Node
+-                                       );
+-
+-  if (!EFI_ERROR (Status)) {
++  Status                = FdtClient->FindCompatibleNode (
++                                       FdtClient,
++                                       "pci-host-cam-generic",
++                                       &Node
++                                       );
++
++  DEBUG ((DEBUG_ERROR, "PCI:PCD_FIND_ECAM status=%r node=%d\n", Status, Node));
++
++  if (!EFI_ERROR (Status)) {
+     Status = FdtClient->GetNodeProperty (
+                           FdtClient,
+                           Node,
+                           "reg",
+                           (CONST VOID **)&Reg,
+-                          &RegSize
+-                          );
++                          &RegSize
++                          );
++
++    DEBUG ((DEBUG_ERROR, "PCI:PCD_REG status=%r len=%u\n", Status, RegSize));
+ 
+     if (!EFI_ERROR (Status) && (RegSize == 2 * sizeof (UINT64))) {
+-      PciExpressBaseAddress = SwapBytes64 (*Reg);
++      PciExpressBaseAddress = SwapBytes64 (*Reg);
++      DEBUG ((DEBUG_ERROR, "PCI:PCD_ECAM=%Lx\n", PciExpressBaseAddress));
+ 
+       PcdStatus = PcdSetBoolS (PcdPciDisableBusEnumeration, FALSE);
+       ASSERT_RETURN_ERROR (PcdStatus);
+@@ -158,8 +163,9 @@ FdtPciPcdProducerLibConstructor (
+     }
+   }
+ 
+-  PcdStatus = PcdSet64S (PcdPciExpressBaseAddress, PciExpressBaseAddress);
+-  ASSERT_RETURN_ERROR (PcdStatus);
++  PcdStatus = PcdSet64S (PcdPciExpressBaseAddress, PciExpressBaseAddress);
++  ASSERT_RETURN_ERROR (PcdStatus);
++  DEBUG ((DEBUG_ERROR, "PCI:PCD_FINAL=%Lx\n", PciExpressBaseAddress));
+ 
+   return RETURN_SUCCESS;
+ }
+diff --git a/OvmfPkg/Include/IndustryStandard/VirtioGpu.h b/OvmfPkg/Include/IndustryStandard/VirtioGpu.h
+index 13f719d..5904690 100644
+--- a/OvmfPkg/Include/IndustryStandard/VirtioGpu.h
++++ b/OvmfPkg/Include/IndustryStandard/VirtioGpu.h
+@@ -26,7 +26,8 @@
+ //
+ // Queue number for sending control commands.
+ //
+-#define VIRTIO_GPU_CONTROL_QUEUE  0
++#define VIRTIO_GPU_CONTROL_QUEUE  0
++#define VIRTIO_GPU_CURSOR_QUEUE   1
+ 
+ //
+ // Command and response types.
+diff --git a/OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c b/OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c
+index 2474128..af82156 100644
+--- a/OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c
++++ b/OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c
+@@ -60,7 +60,26 @@ PciExpressRegisterForRuntimeAccess (
+   return RETURN_UNSUPPORTED;
+ }
+ 
+-STATIC UINT64  mPciExpressBaseAddress;
++STATIC UINT64  mPciExpressBaseAddress;
++
++/**
++  Translate EDK2's ECAM-style PCI address encoding to the conventional PCI
++  configuration access mechanism (CAM) used by Android Virtualization
++  Framework's crosvm.  The AVF FDT advertises this host bridge as
++  "pci-host-cam-generic": bus, device and function select 64 KiB, 2 KiB and
++  256-byte regions respectively, while the PCI register is limited to 256
++  bytes.
++**/
++STATIC
++UINTN
++GetAvfPciCamAddress (
++  IN UINTN  Address
++  )
++{
++  ASSERT ((Address & 0xF00) == 0);
++
++  return (UINTN)mPciExpressBaseAddress + ((Address & 0x0FFFF000) >> 4) + (Address & 0xFF);
++}
+ 
+ RETURN_STATUS
+ EFIAPI
+@@ -108,7 +127,7 @@ PciExpressRead8 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioRead8 ((UINTN)GetPciExpressBaseAddress () + Address);
++  return MmioRead8 (GetAvfPciCamAddress (Address));
+ }
+ 
+ /**
+@@ -135,7 +154,7 @@ PciExpressWrite8 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioWrite8 ((UINTN)GetPciExpressBaseAddress () + Address, Value);
++  return MmioWrite8 (GetAvfPciCamAddress (Address), Value);
+ }
+ 
+ /**
+@@ -166,7 +185,7 @@ PciExpressOr8 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioOr8 ((UINTN)GetPciExpressBaseAddress () + Address, OrData);
++  return MmioOr8 (GetAvfPciCamAddress (Address), OrData);
+ }
+ 
+ /**
+@@ -197,7 +216,7 @@ PciExpressAnd8 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioAnd8 ((UINTN)GetPciExpressBaseAddress () + Address, AndData);
++  return MmioAnd8 (GetAvfPciCamAddress (Address), AndData);
+ }
+ 
+ /**
+@@ -232,7 +251,7 @@ PciExpressAndThenOr8 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAndThenOr8 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            AndData,
+            OrData
+            );
+@@ -269,7 +288,7 @@ PciExpressBitFieldRead8 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldRead8 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit
+            );
+@@ -310,7 +329,7 @@ PciExpressBitFieldWrite8 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldWrite8 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            Value
+@@ -355,7 +374,7 @@ PciExpressBitFieldOr8 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldOr8 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            OrData
+@@ -400,7 +419,7 @@ PciExpressBitFieldAnd8 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAnd8 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            AndData
+@@ -450,7 +469,7 @@ PciExpressBitFieldAndThenOr8 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAndThenOr8 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            AndData,
+@@ -481,7 +500,7 @@ PciExpressRead16 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioRead16 ((UINTN)GetPciExpressBaseAddress () + Address);
++  return MmioRead16 (GetAvfPciCamAddress (Address));
+ }
+ 
+ /**
+@@ -509,7 +528,7 @@ PciExpressWrite16 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioWrite16 ((UINTN)GetPciExpressBaseAddress () + Address, Value);
++  return MmioWrite16 (GetAvfPciCamAddress (Address), Value);
+ }
+ 
+ /**
+@@ -541,7 +560,7 @@ PciExpressOr16 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioOr16 ((UINTN)GetPciExpressBaseAddress () + Address, OrData);
++  return MmioOr16 (GetAvfPciCamAddress (Address), OrData);
+ }
+ 
+ /**
+@@ -573,7 +592,7 @@ PciExpressAnd16 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioAnd16 ((UINTN)GetPciExpressBaseAddress () + Address, AndData);
++  return MmioAnd16 (GetAvfPciCamAddress (Address), AndData);
+ }
+ 
+ /**
+@@ -609,7 +628,7 @@ PciExpressAndThenOr16 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAndThenOr16 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            AndData,
+            OrData
+            );
+@@ -647,7 +666,7 @@ PciExpressBitFieldRead16 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldRead16 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit
+            );
+@@ -689,7 +708,7 @@ PciExpressBitFieldWrite16 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldWrite16 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            Value
+@@ -735,7 +754,7 @@ PciExpressBitFieldOr16 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldOr16 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            OrData
+@@ -781,7 +800,7 @@ PciExpressBitFieldAnd16 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAnd16 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            AndData
+@@ -832,7 +851,7 @@ PciExpressBitFieldAndThenOr16 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAndThenOr16 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            AndData,
+@@ -863,7 +882,7 @@ PciExpressRead32 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioRead32 ((UINTN)GetPciExpressBaseAddress () + Address);
++  return MmioRead32 (GetAvfPciCamAddress (Address));
+ }
+ 
+ /**
+@@ -891,7 +910,7 @@ PciExpressWrite32 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioWrite32 ((UINTN)GetPciExpressBaseAddress () + Address, Value);
++  return MmioWrite32 (GetAvfPciCamAddress (Address), Value);
+ }
+ 
+ /**
+@@ -923,7 +942,7 @@ PciExpressOr32 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioOr32 ((UINTN)GetPciExpressBaseAddress () + Address, OrData);
++  return MmioOr32 (GetAvfPciCamAddress (Address), OrData);
+ }
+ 
+ /**
+@@ -955,7 +974,7 @@ PciExpressAnd32 (
+   )
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+-  return MmioAnd32 ((UINTN)GetPciExpressBaseAddress () + Address, AndData);
++  return MmioAnd32 (GetAvfPciCamAddress (Address), AndData);
+ }
+ 
+ /**
+@@ -991,7 +1010,7 @@ PciExpressAndThenOr32 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAndThenOr32 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            AndData,
+            OrData
+            );
+@@ -1029,7 +1048,7 @@ PciExpressBitFieldRead32 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldRead32 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit
+            );
+@@ -1071,7 +1090,7 @@ PciExpressBitFieldWrite32 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldWrite32 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            Value
+@@ -1117,7 +1136,7 @@ PciExpressBitFieldOr32 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldOr32 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            OrData
+@@ -1163,7 +1182,7 @@ PciExpressBitFieldAnd32 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAnd32 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            AndData
+@@ -1214,7 +1233,7 @@ PciExpressBitFieldAndThenOr32 (
+ {
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAndThenOr32 (
+-           (UINTN)GetPciExpressBaseAddress () + Address,
++           GetAvfPciCamAddress (Address),
+            StartBit,
+            EndBit,
+            AndData,
+diff --git a/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c b/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c
+index e55d135..c5f3081 100644
+--- a/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c
++++ b/OvmfPkg/SmbiosPlatformDxe/EntryPoint.c
+@@ -27,8 +27,9 @@ SmbiosTablePublishEntry (
+   )
+ {
+   EFI_STATUS  Status;
+-  UINT8       *SmbiosTables;
+-  UINT16      HostBridgeDevId;
++  UINT8       *SmbiosTables;
++  UINT16      HostBridgeDevId;
++  STATIC CONST UINT8  EndOfTable[] = { 127, 4, 0, 0, 0, 0 };
+ 
+   Status = EFI_NOT_FOUND;
+   //
+@@ -46,7 +47,14 @@ SmbiosTablePublishEntry (
+       Status = InstallAllStructures (SmbiosTables);
+       FreePool (SmbiosTables);
+     }
+-  }
+-
+-  return Status;
+-}
++  }
++
++  // KvmTool has no QEMU fw_cfg source.  Feed the standard installer an
++  // explicit end marker so InstallAllStructures publishes its default
++  // firmware Type 0 record.
++  if (Status == EFI_NOT_FOUND) {
++    Status = InstallAllStructures ((UINT8 *)EndOfTable);
++  }
++
++  return Status;
++}
+diff --git a/OvmfPkg/VirtioGpuDxe/Commands.c b/OvmfPkg/VirtioGpuDxe/Commands.c
+index df79a5f..d4a7d2c 100644
+--- a/OvmfPkg/VirtioGpuDxe/Commands.c
++++ b/OvmfPkg/VirtioGpuDxe/Commands.c
+@@ -9,7 +9,8 @@
+ 
+ **/
+ 
+-#include <Library/VirtioLib.h>
++#include <Library/VirtioLib.h>
++#include <Library/UefiBootServicesTableLib.h>
+ 
+ #include "VirtioGpu.h"
+ 
+@@ -149,14 +150,53 @@ VirtioGpuInit (
+   //
+   // If anything fails from here on, we have to unmap the ring.
+   //
+-  Status = VgpuDev->VirtIo->SetQueueAddress (
+-                              VgpuDev->VirtIo,
+-                              &VgpuDev->Ring,
+-                              RingBaseShift
+-                              );
+-  if (EFI_ERROR (Status)) {
+-    goto UnmapQueue;
+-  }
++  Status = VgpuDev->VirtIo->SetQueueAddress (
++                              VgpuDev->VirtIo,
++                              &VgpuDev->Ring,
++                              RingBaseShift
++                              );
++  if (EFI_ERROR (Status)) {
++    goto UnmapQueue;
++  }
++
++  // The cursor queue is unused by the firmware GOP, but crosvm's Android
++  // display backend will not activate a virtio-GPU with only queue 0 set up.
++  Status = VgpuDev->VirtIo->SetQueueSel (VgpuDev->VirtIo, VIRTIO_GPU_CURSOR_QUEUE);
++  if (EFI_ERROR (Status)) {
++    goto UnmapQueue;
++  }
++
++  Status = VgpuDev->VirtIo->GetQueueNumMax (VgpuDev->VirtIo, &QueueSize);
++  if (EFI_ERROR (Status) || (QueueSize == 0)) {
++    if (!EFI_ERROR (Status)) {
++      Status = EFI_UNSUPPORTED;
++    }
++    goto UnmapQueue;
++  }
++
++  Status = VirtioRingInit (VgpuDev->VirtIo, QueueSize, &VgpuDev->CursorRing);
++  if (EFI_ERROR (Status)) {
++    goto UnmapQueue;
++  }
++
++  Status = VirtioRingMap (
++             VgpuDev->VirtIo,
++             &VgpuDev->CursorRing,
++             &RingBaseShift,
++             &VgpuDev->CursorRingMap
++             );
++  if (EFI_ERROR (Status)) {
++    goto ReleaseCursorQueue;
++  }
++
++  Status = VgpuDev->VirtIo->SetQueueAddress (
++                              VgpuDev->VirtIo,
++                              &VgpuDev->CursorRing,
++                              RingBaseShift
++                              );
++  if (EFI_ERROR (Status)) {
++    goto UnmapCursorQueue;
++  }
+ 
+   //
+   // 8. Set the DRIVER_OK status bit.
+@@ -169,11 +209,20 @@ VirtioGpuInit (
+ 
+   return EFI_SUCCESS;
+ 
+-UnmapQueue:
+-  VgpuDev->VirtIo->UnmapSharedBuffer (VgpuDev->VirtIo, VgpuDev->RingMap);
+-
+-ReleaseQueue:
+-  VirtioRingUninit (VgpuDev->VirtIo, &VgpuDev->Ring);
++UnmapQueue:
++  VgpuDev->VirtIo->UnmapSharedBuffer (VgpuDev->VirtIo, VgpuDev->RingMap);
++
++ReleaseQueue:
++  VirtioRingUninit (VgpuDev->VirtIo, &VgpuDev->Ring);
++
++  goto Failed;
++
++UnmapCursorQueue:
++  VgpuDev->VirtIo->UnmapSharedBuffer (VgpuDev->VirtIo, VgpuDev->CursorRingMap);
++
++ReleaseCursorQueue:
++  VirtioRingUninit (VgpuDev->VirtIo, &VgpuDev->CursorRing);
++  goto UnmapQueue;
+ 
+ Failed:
+   //
+@@ -207,8 +256,10 @@ VirtioGpuUninit (
+   // Resetting the VirtIo device makes it release its resources and forget its
+   // configuration.
+   //
+-  VgpuDev->VirtIo->SetDeviceStatus (VgpuDev->VirtIo, 0);
+-  VgpuDev->VirtIo->UnmapSharedBuffer (VgpuDev->VirtIo, VgpuDev->RingMap);
++  VgpuDev->VirtIo->SetDeviceStatus (VgpuDev->VirtIo, 0);
++  VgpuDev->VirtIo->UnmapSharedBuffer (VgpuDev->VirtIo, VgpuDev->CursorRingMap);
++  VirtioRingUninit (VgpuDev->VirtIo, &VgpuDev->CursorRing);
++  VgpuDev->VirtIo->UnmapSharedBuffer (VgpuDev->VirtIo, VgpuDev->RingMap);
+   VirtioRingUninit (VgpuDev->VirtIo, &VgpuDev->Ring);
+ }
+ 
+@@ -249,17 +300,27 @@ VirtioGpuAllocateZeroAndMapBackingStore (
+   OUT VOID                  **Mapping
+   )
+ {
+-  EFI_STATUS  Status;
+-  VOID        *NewHostAddress;
+-
+-  Status = VgpuDev->VirtIo->AllocateSharedPages (
+-                              VgpuDev->VirtIo,
+-                              NumberOfPages,
+-                              &NewHostAddress
+-                              );
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
++  EFI_STATUS            Status;
++  EFI_PHYSICAL_ADDRESS  NewHostAddressPhysical;
++  VOID                  *NewHostAddress;
++
++  //
++  // GOP exposes this backing store to the OS as a linear framebuffer.  It
++  // must therefore remain reserved after ExitBootServices, rather than being
++  // returned to the OS as ordinary Boot Services memory.
++  //
++  NewHostAddressPhysical = 0;
++  Status = gBS->AllocatePages (
++                  AllocateAnyPages,
++                  EfiReservedMemoryType,
++                  NumberOfPages,
++                  &NewHostAddressPhysical
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  NewHostAddress = (VOID *)(UINTN)NewHostAddressPhysical;
+ 
+   //
+   // Avoid exposing stale data to the device even temporarily: zero the area
+@@ -276,18 +337,14 @@ VirtioGpuAllocateZeroAndMapBackingStore (
+              Mapping                               // Mapping
+              );
+   if (EFI_ERROR (Status)) {
+-    goto FreeSharedPages;
++    goto FreeReservedPages;
+   }
+ 
+   *HostAddress = NewHostAddress;
+   return EFI_SUCCESS;
+ 
+-FreeSharedPages:
+-  VgpuDev->VirtIo->FreeSharedPages (
+-                     VgpuDev->VirtIo,
+-                     NumberOfPages,
+-                     NewHostAddress
+-                     );
++FreeReservedPages:
++  gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)NewHostAddress, NumberOfPages);
+   return Status;
+ }
+ 
+@@ -325,12 +382,8 @@ VirtioGpuUnmapAndFreeBackingStore (
+                      VgpuDev->VirtIo,
+                      Mapping
+                      );
+-  VgpuDev->VirtIo->FreeSharedPages (
+-                     VgpuDev->VirtIo,
+-                     NumberOfPages,
+-                     HostAddress
+-                     );
+-}
++  gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress, NumberOfPages);
++}
+ 
+ /**
+   EFI_EVENT_NOTIFY function for the VGPU_DEV.ExitBoot event. It resets the
+@@ -354,9 +407,14 @@ VirtioGpuExitBoot (
+ {
+   VGPU_DEV  *VgpuDev;
+ 
+-  DEBUG ((DEBUG_VERBOSE, "%a: Context=0x%p\n", __func__, Context));
+-  VgpuDev = Context;
+-  VgpuDev->VirtIo->SetDeviceStatus (VgpuDev->VirtIo, 0);
++  DEBUG ((DEBUG_VERBOSE, "%a: Context=0x%p\n", __func__, Context));
++  VgpuDev = Context;
++  // Keep the active scanout alive across ExitBootServices().  Android's
++  // gfxstream display service owns the host-side surface and tears it down
++  // when a virtio reset is observed.  Windows Boot Manager still relies on
++  // the UEFI GOP framebuffer at this point, before any Windows GPU driver
++  // can take ownership of the device.
++  DEBUG ((DEBUG_INFO, "VirtioGpu: preserving scanout across ExitBootServices\n"));
+ }
+ 
+ /**
+diff --git a/OvmfPkg/VirtioGpuDxe/Gop.c b/OvmfPkg/VirtioGpuDxe/Gop.c
+index 4282b8d..41419d7 100644
+--- a/OvmfPkg/VirtioGpuDxe/Gop.c
++++ b/OvmfPkg/VirtioGpuDxe/Gop.c
+@@ -251,7 +251,7 @@ GopInitialize (
+   // Set up the Gop -> GopMode -> GopModeInfo pointer chain, and the other
+   // (nonzero) constant fields.
+   //
+-  // No direct framebuffer access is supported, only Blt() is.
++  // The backing store is guest RAM and is exposed as a linear framebuffer.
+   //
+   VgpuGop->Gop.Mode = &VgpuGop->GopMode;
+ 
+@@ -259,7 +259,7 @@ GopInitialize (
+   VgpuGop->GopMode.Info       = &VgpuGop->GopModeInfo;
+   VgpuGop->GopMode.SizeOfInfo = sizeof VgpuGop->GopModeInfo;
+ 
+-  VgpuGop->GopModeInfo.PixelFormat = PixelBltOnly;
++  VgpuGop->GopModeInfo.PixelFormat = PixelBlueGreenRedReserved8BitPerColor;
+ 
+   //
+   // query host for display resolution
+@@ -334,7 +334,7 @@ GopQueryMode (
+     GopModeInfo->VerticalResolution   = VgpuGop->NativeYRes;
+   }
+ 
+-  GopModeInfo->PixelFormat       = PixelBltOnly;
++  GopModeInfo->PixelFormat       = PixelBlueGreenRedReserved8BitPerColor;
+   GopModeInfo->PixelsPerScanLine = GopModeInfo->HorizontalResolution;
+ 
+   *SizeOfInfo = sizeof *GopModeInfo;
+@@ -516,8 +516,10 @@ GopSetMode (
+   //
+   // Populate Mode and ModeInfo (mutable fields only).
+   //
+-  VgpuGop->GopMode.Mode = ModeNumber;
+-  CopyMem (&VgpuGop->GopModeInfo, GopModeInfo, sizeof VgpuGop->GopModeInfo);
++  VgpuGop->GopMode.Mode = ModeNumber;
++  VgpuGop->GopMode.FrameBufferBase = (EFI_PHYSICAL_ADDRESS)(UINTN)NewBackingStore;
++  VgpuGop->GopMode.FrameBufferSize = NewNumberOfBytes;
++  CopyMem (&VgpuGop->GopModeInfo, GopModeInfo, sizeof VgpuGop->GopModeInfo);
+   FreePool (GopModeInfo);
+   return EFI_SUCCESS;
+ 
+diff --git a/OvmfPkg/VirtioGpuDxe/VirtioGpu.h b/OvmfPkg/VirtioGpuDxe/VirtioGpu.h
+index 45da564..61d9ca3 100644
+--- a/OvmfPkg/VirtioGpuDxe/VirtioGpu.h
++++ b/OvmfPkg/VirtioGpuDxe/VirtioGpu.h
+@@ -48,13 +48,21 @@ typedef struct {
+   //
+   // VirtIo ring used for VirtIo communication.
+   //
+-  VRING                       Ring;
++  VRING                       Ring;
+ 
+   //
+   // Token associated with Ring's mapping for bus master common buffer
+   // operation, from VirtioRingMap().
+   //
+-  VOID                        *RingMap;
++  VOID                        *RingMap;
++
++  //
++  // crosvm's Android display backend requires both the control and cursor
++  // virtqueues to be configured before it activates the device.  Firmware
++  // rendering only sends commands on Ring, but CursorRing must remain live.
++  //
++  VRING                       CursorRing;
++  VOID                        *CursorRingMap;
+ 
+   //
+   // Event to be signaled at ExitBootServices().

@@ -1,0 +1,457 @@
+--- a/OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c
++++ b/OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c
+@@ -10,13 +10,15 @@
+ 
+ **/
+ 
+-#include <Base.h>
++#include <Uefi.h>
+ 
+ #include <Library/BaseLib.h>
+ #include <Library/PciExpressLib.h>
+ #include <Library/IoLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/PcdLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/Compat125Fdt.h>
+ 
+ /**
+   Assert the validity of a PCI address. A valid PCI address should contain 1's
+@@ -60,34 +62,46 @@
+   return RETURN_UNSUPPORTED;
+ }
+ 
+-STATIC UINT64  mPciExpressBaseAddress;
+-
+-/**
+-  Translate EDK2's ECAM-style PCI address encoding to the conventional PCI
+-  configuration access mechanism (CAM) used by Android Virtualization
+-  Framework's crosvm.  The AVF FDT advertises this host bridge as
+-  "pci-host-cam-generic": bus, device and function select 64 KiB, 2 KiB and
+-  256-byte regions respectively, while the PCI register is limited to 256
+-  bytes.
+-**/
+-STATIC
+-UINTN
+-GetAvfPciCamAddress (
+-  IN UINTN  Address
+-  )
+-{
+-  ASSERT ((Address & 0xF00) == 0);
+-
+-  return (UINTN)mPciExpressBaseAddress + ((Address & 0x0FFFF000) >> 4) + (Address & 0xFF);
+-}
+-
+-RETURN_STATUS
+-EFIAPI
+-PciExpressLibInitialize (
+-  VOID
+-  )
+-{
+-  mPciExpressBaseAddress = PcdGet64 (PcdPciExpressBaseAddress);
++STATIC C125_CONFIG mConfig;
++STATIC BOOLEAN mConfigValid;
++
++STATIC BOOLEAN
++C125AccessValid (UINTN Address, UINT32 Width)
++{
++  C125_U64 Physical;
++  return mConfigValid && (Address & ~(UINTN)0x0fffffff) == 0 &&
++    C125ConfigAddress (&mConfig, (UINT32)(Address >> 20),
++      (UINT32)((Address >> 15) & 31), (UINT32)((Address >> 12) & 7),
++      (UINT32)(Address & 0xfff), Width, &Physical);
++}
++
++STATIC UINTN
++GetAvfPciCamAddress (UINTN Address)
++{
++  C125_U64 Physical = 0;
++  C125ConfigAddress (&mConfig, (UINT32)(Address >> 20),
++    (UINT32)((Address >> 15) & 31), (UINT32)((Address >> 12) & 7),
++    (UINT32)(Address & 0xfff), 1, &Physical);
++  return (UINTN)Physical;
++}
++
++RETURN_STATUS EFIAPI
++PciExpressLibInitialize (VOID)
++{
++  FDT_CLIENT_PROTOCOL *Fdt;
++  C125_MAP Map;
++  EFI_STATUS Status;
++  mConfigValid = FALSE;
++  Status = gBS->LocateProtocol (&gFdtClientProtocolGuid, NULL, (VOID **)&Fdt);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  Status = C125ReadHost (Fdt, &mConfig, &Map);
++  if (EFI_ERROR (Status) ||
++      PcdGet64 (PcdPciExpressBaseAddress) != mConfig.Base) {
++    return EFI_PROTOCOL_ERROR;
++  }
++  mConfigValid = TRUE;
+   return RETURN_SUCCESS;
+ }
+ 
+@@ -102,7 +116,7 @@
+   VOID
+   )
+ {
+-  return (VOID *)(UINTN)mPciExpressBaseAddress;
++  return (VOID *)(UINTN)mConfig.Base;
+ }
+ 
+ /**
+@@ -126,6 +140,10 @@
+   IN      UINTN  Address
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioRead8 (GetAvfPciCamAddress (Address));
+ }
+@@ -153,6 +171,10 @@
+   IN      UINT8  Value
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioWrite8 (GetAvfPciCamAddress (Address), Value);
+ }
+@@ -184,6 +206,10 @@
+   IN      UINT8  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioOr8 (GetAvfPciCamAddress (Address), OrData);
+ }
+@@ -215,6 +241,10 @@
+   IN      UINT8  AndData
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAnd8 (GetAvfPciCamAddress (Address), AndData);
+ }
+@@ -249,6 +279,10 @@
+   IN      UINT8  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAndThenOr8 (
+            GetAvfPciCamAddress (Address),
+@@ -286,6 +320,10 @@
+   IN      UINTN  EndBit
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldRead8 (
+            GetAvfPciCamAddress (Address),
+@@ -327,6 +365,10 @@
+   IN      UINT8  Value
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldWrite8 (
+            GetAvfPciCamAddress (Address),
+@@ -372,6 +414,10 @@
+   IN      UINT8  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldOr8 (
+            GetAvfPciCamAddress (Address),
+@@ -417,6 +463,10 @@
+   IN      UINT8  AndData
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAnd8 (
+            GetAvfPciCamAddress (Address),
+@@ -467,6 +517,10 @@
+   IN      UINT8  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 1)) {
++    return (UINT8)MAX_UINT8;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAndThenOr8 (
+            GetAvfPciCamAddress (Address),
+@@ -499,6 +553,10 @@
+   IN      UINTN  Address
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioRead16 (GetAvfPciCamAddress (Address));
+ }
+@@ -527,6 +585,10 @@
+   IN      UINT16  Value
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioWrite16 (GetAvfPciCamAddress (Address), Value);
+ }
+@@ -559,6 +621,10 @@
+   IN      UINT16  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioOr16 (GetAvfPciCamAddress (Address), OrData);
+ }
+@@ -591,6 +657,10 @@
+   IN      UINT16  AndData
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAnd16 (GetAvfPciCamAddress (Address), AndData);
+ }
+@@ -626,6 +696,10 @@
+   IN      UINT16  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAndThenOr16 (
+            GetAvfPciCamAddress (Address),
+@@ -664,6 +738,10 @@
+   IN      UINTN  EndBit
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldRead16 (
+            GetAvfPciCamAddress (Address),
+@@ -706,6 +784,10 @@
+   IN      UINT16  Value
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldWrite16 (
+            GetAvfPciCamAddress (Address),
+@@ -752,6 +834,10 @@
+   IN      UINT16  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldOr16 (
+            GetAvfPciCamAddress (Address),
+@@ -798,6 +884,10 @@
+   IN      UINT16  AndData
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAnd16 (
+            GetAvfPciCamAddress (Address),
+@@ -849,6 +939,10 @@
+   IN      UINT16  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 2)) {
++    return (UINT16)MAX_UINT16;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAndThenOr16 (
+            GetAvfPciCamAddress (Address),
+@@ -881,6 +975,10 @@
+   IN      UINTN  Address
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioRead32 (GetAvfPciCamAddress (Address));
+ }
+@@ -909,6 +1007,10 @@
+   IN      UINT32  Value
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioWrite32 (GetAvfPciCamAddress (Address), Value);
+ }
+@@ -941,6 +1043,10 @@
+   IN      UINT32  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioOr32 (GetAvfPciCamAddress (Address), OrData);
+ }
+@@ -973,6 +1079,10 @@
+   IN      UINT32  AndData
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAnd32 (GetAvfPciCamAddress (Address), AndData);
+ }
+@@ -1008,6 +1118,10 @@
+   IN      UINT32  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioAndThenOr32 (
+            GetAvfPciCamAddress (Address),
+@@ -1046,6 +1160,10 @@
+   IN      UINTN  EndBit
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldRead32 (
+            GetAvfPciCamAddress (Address),
+@@ -1088,6 +1206,10 @@
+   IN      UINT32  Value
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldWrite32 (
+            GetAvfPciCamAddress (Address),
+@@ -1134,6 +1256,10 @@
+   IN      UINT32  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldOr32 (
+            GetAvfPciCamAddress (Address),
+@@ -1180,6 +1306,10 @@
+   IN      UINT32  AndData
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAnd32 (
+            GetAvfPciCamAddress (Address),
+@@ -1231,6 +1361,10 @@
+   IN      UINT32  OrData
+   )
+ {
++  if (!C125AccessValid (Address, 4)) {
++    return (UINT32)MAX_UINT32;
++  }
++
+   ASSERT_INVALID_PCI_ADDRESS (Address);
+   return MmioBitFieldAndThenOr32 (
+            GetAvfPciCamAddress (Address),
+@@ -1274,6 +1408,11 @@
+ {
+   UINTN  ReturnValue;
+ 
++  if (!C125AccessValid (StartAddress, 1) ||
++      Size > (mConfig.Kind == C125_CAM ? 256U : 4096U) -
++             (StartAddress & 0xfff)) {
++    return 0;
++  }
+   ASSERT_INVALID_PCI_ADDRESS (StartAddress);
+   ASSERT (((StartAddress & 0xFFF) + Size) <= 0x1000);
+ 
+@@ -1374,6 +1513,11 @@
+ {
+   UINTN  ReturnValue;
+ 
++  if (!C125AccessValid (StartAddress, 1) ||
++      Size > (mConfig.Kind == C125_CAM ? 256U : 4096U) -
++             (StartAddress & 0xfff)) {
++    return 0;
++  }
+   ASSERT_INVALID_PCI_ADDRESS (StartAddress);
+   ASSERT (((StartAddress & 0xFFF) + Size) <= 0x1000);
+ 

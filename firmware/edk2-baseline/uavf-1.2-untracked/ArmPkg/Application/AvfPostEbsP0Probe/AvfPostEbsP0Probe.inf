@@ -1,0 +1,29 @@
+## @file
+# Firmware-only post-ExitBootServices execution probe for the AVF platform.
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = AvfPostEbsP0Probe
+  FILE_GUID                      = 31E5D16A-8E35-46EB-93AD-2F463C910A10
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  AvfPostEbsP0Probe.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  MemoryAllocationLib
+  SerialPortLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib

@@ -1,0 +1,18 @@
+--- a/DynamicTablesPkg/DynamicTables.dsc.inc
++++ b/DynamicTablesPkg/DynamicTables.dsc.inc
+@@ -12,7 +12,9 @@
+ [Defines]
+ 
+ [BuildOptions]
+-  RELEASE_*_*_CC_FLAGS     = -DMDEPKG_NDEBUG
++  # U-AVF 1.2.5: keep DEBUG() in RELEASE so the UART stage markers the shipped
++  # 1.2 firmware prints survive. See ArmVirtPkg/ArmVirt.dsc.inc for details.
++  # RELEASE_*_*_CC_FLAGS     = -DMDEPKG_NDEBUG
+ 
+ [LibraryClasses.common]
+   AcpiHelperLib|DynamicTablesPkg/Library/Common/AcpiHelperLib/AcpiHelperLib.inf
+@@ -129,4 +131,3 @@
+       NULL|DynamicTablesPkg/Library/Acpi/Common/AcpiSsdtCpuTopologyLib/SsdtCpuTopologyLib.inf
+       NULL|DynamicTablesPkg/Library/Acpi/Common/AcpiSsdtPcieLib/SsdtPcieLib.inf
+   }
+-

@@ -1,0 +1,42 @@
+## @file
+# Firmware-only GICv3 / virtual-timer post-EBS probe for the AVF platform.
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = AvfPostEbsP1Probe
+  FILE_GUID                      = 9A7B310C-17DD-4792-8941-6E7F551D8C82
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  AvfPostEbsP1Probe.c
+  ProbeAsm.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+  SerialPortLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+
+[Pcd]
+gArmTokenSpaceGuid.PcdArmArchTimerIntrNum
+gArmTokenSpaceGuid.PcdArmArchTimerVirtIntrNum
+gArmTokenSpaceGuid.PcdGicDistributorBase
+gArmTokenSpaceGuid.PcdGicRedistributorsBase
+
+[Protocols]
+gHardwareInterruptProtocolGuid

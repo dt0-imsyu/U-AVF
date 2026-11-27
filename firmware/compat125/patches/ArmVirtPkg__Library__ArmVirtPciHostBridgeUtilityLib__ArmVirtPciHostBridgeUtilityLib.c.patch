@@ -1,0 +1,25 @@
+--- a/ArmVirtPkg/Library/ArmVirtPciHostBridgeUtilityLib/ArmVirtPciHostBridgeUtilityLib.c
++++ b/ArmVirtPkg/Library/ArmVirtPciHostBridgeUtilityLib/ArmVirtPciHostBridgeUtilityLib.c
+@@ -121,16 +121,12 @@
+ 
+   mRootBridge.Bus.Base          = BusMin;
+   mRootBridge.Bus.Limit         = BusMax;
+-  mRootBridge.Io.Base           = Io->Base;
+-  mRootBridge.Io.Limit          = Io->Limit;
+-  mRootBridge.Mem.Base          = Mem->Base;
+-  mRootBridge.Mem.Limit         = Mem->Limit;
+-  mRootBridge.MemAbove4G.Base   = MemAbove4G->Base;
+-  mRootBridge.MemAbove4G.Limit  = MemAbove4G->Limit;
+-  mRootBridge.PMem.Base         = PMem->Base;
+-  mRootBridge.PMem.Limit        = PMem->Limit;
+-  mRootBridge.PMemAbove4G.Base  = PMemAbove4G->Base;
+-  mRootBridge.PMemAbove4G.Limit = PMemAbove4G->Limit;
++  mRootBridge.Bus.Translation = 0;
++  mRootBridge.Io = *Io;
++  mRootBridge.Mem = *Mem;
++  mRootBridge.MemAbove4G = *MemAbove4G;
++  mRootBridge.PMem = *PMem;
++  mRootBridge.PMemAbove4G = *PMemAbove4G;
+ 
+   mRootBridge.DevicePath =
+     (EFI_DEVICE_PATH_PROTOCOL *)&mEfiPciRootBridgeDevicePath;

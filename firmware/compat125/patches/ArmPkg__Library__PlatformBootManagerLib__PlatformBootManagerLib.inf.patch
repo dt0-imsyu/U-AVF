@@ -1,0 +1,10 @@
+--- a/ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -47,6 +47,7 @@
+   MemoryAllocationLib
+   PcdLib
+   PrintLib
++  SerialPortLib
+   UefiBootManagerLib
+   UefiBootServicesTableLib
+   UefiLib

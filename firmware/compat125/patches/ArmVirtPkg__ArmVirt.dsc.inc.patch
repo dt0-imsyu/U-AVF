@@ -1,0 +1,34 @@
+--- a/ArmVirtPkg/ArmVirt.dsc.inc
++++ b/ArmVirtPkg/ArmVirt.dsc.inc
+@@ -284,7 +284,14 @@
+   DxeCoreEntryPoint|MdePkg/Library/DxeCoreEntryPoint/DxeCoreEntryPoint.inf
+ 
+ [BuildOptions]
+-  GCC:RELEASE_*_*_CC_FLAGS  = -DMDEPKG_NDEBUG
++  # U-AVF 1.2.5: keep DEBUG() in RELEASE. The shipped 1.2 firmware prints
++  # DEBUG_ERROR stage markers (MEM_AUDIT, PCI:, PSCI_AUDIT) over the serial
++  # console, and the platform sets PcdDebugPrintErrorLevel = DEBUG_ERROR for
++  # RELEASE. Defining MDEPKG_NDEBUG would compile every DEBUG() call away and
++  # make a boot that stops inside PrePi or DXE completely silent, which is not
++  # diagnosable on a device without a debugger.
++  #
++  # GCC:RELEASE_*_*_CC_FLAGS  = -DMDEPKG_NDEBUG
+ 
+   #
+   # Disable deprecated APIs.
+@@ -328,7 +335,14 @@
+   # ASSERT_BREAKPOINT_ENABLED  0x10
+   # ASSERT_DEADLOOP_ENABLED    0x20
+ !if $(TARGET) == RELEASE
+-  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x21
++  # U-AVF 1.2.5: DEBUG_PRINT_ENABLED (0x02) is required for DEBUG() to reach
++  # the UART at all; DebugPrintEnabled() reads this bit. Upstream cleared it in
++  # RELEASE (0x21), which silently drops every DEBUG() call even when the macro
++  # survives compilation. The shipped 1.2 firmware prints DEBUG_ERROR stage
++  # markers (MEM_AUDIT, PCI:, PSCI_AUDIT), so the bit must be set. The print
++  # level stays DEBUG_ERROR (see PcdDebugPrintErrorLevel), so this does not
++  # enable verbose logging.
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x23
+ !else
+   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x2f
+ !endif

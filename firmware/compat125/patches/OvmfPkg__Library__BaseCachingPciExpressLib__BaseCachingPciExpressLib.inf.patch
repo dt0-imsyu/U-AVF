@@ -1,0 +1,23 @@
+--- a/OvmfPkg/Library/BaseCachingPciExpressLib/BaseCachingPciExpressLib.inf
++++ b/OvmfPkg/Library/BaseCachingPciExpressLib/BaseCachingPciExpressLib.inf
+@@ -29,14 +29,20 @@
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  EmbeddedPkg/EmbeddedPkg.dec
++  OvmfPkg/OvmfPkg.dec
+ 
+ [LibraryClasses]
+   BaseLib
+   PcdLib
+   DebugLib
+   IoLib
++  UefiBootServicesTableLib
+   PciPcdProducerLib
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress  ## CONSUMES
+ 
++
++[Protocols]
++  gFdtClientProtocolGuid

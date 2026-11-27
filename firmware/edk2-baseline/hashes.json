@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "files": {
+    "baseline.json": {
+      "sha256": "3c567897e0e3d0d0632cdf99e89cb93d04e742bba903a145fb02fe1a67fb82e4",
+      "bytes": 1005
+    },
+    "uavf-1.2-tracked.patch": {
+      "sha256": "388b899942750df8beada118ab18c0d663efa0ea7116db9e6408719e8d9f2ea6",
+      "bytes": 106253
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfLinuxEfiStubProbe/AvfLinuxEfiStubProbe.c": {
+      "sha256": "8e35fed180bc0ebba43d83fe850436b269ed42800bcaf1c3c6c90fee7c07213f",
+      "bytes": 2890
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfLinuxEfiStubProbe/AvfLinuxEfiStubProbe.inf": {
+      "sha256": "1c0e68dc02c1c04c03a582e42756d573471ea8489c335dfc4538bf57b70b2489",
+      "bytes": 743
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfPostEbsP0Probe/AvfPostEbsP0Probe.c": {
+      "sha256": "bdbe716b2dc022612334a4434b77d65b755a215279f1649e17acf5c6e3a285ae",
+      "bytes": 2754
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfPostEbsP0Probe/AvfPostEbsP0Probe.inf": {
+      "sha256": "7b86b3844d61e051d892144c0242069173853c07c61e0e39a4ade831c8dcef0f",
+      "bytes": 699
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfPostEbsP1Probe/AvfPostEbsP1Probe.c": {
+      "sha256": "45b3b4f2787edfbeddd29c1f483442b8f0426d1a5481a44e45fdf3575089eb1f",
+      "bytes": 17237
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfPostEbsP1Probe/AvfPostEbsP1Probe.inf": {
+      "sha256": "313628b2caa112ee51f64a9ec053f4a49cf4d7c9a64ed1ad075f2fcc775382cf",
+      "bytes": 982
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfPostEbsP1Probe/ProbeAsm.S": {
+      "sha256": "3af192ba4801999aa5c91b0a7372c437f76266af5cc1cb587b7a22200bdb7acf",
+      "bytes": 1609
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfUbuntuEfiStubProbe/AvfUbuntuEfiStubProbe.c": {
+      "sha256": "12f8a77b88176645b7208d8beae6a02f1ac05ebf72cd88346771b0bdf4bf835b",
+      "bytes": 4127
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/AvfUbuntuEfiStubProbe/AvfUbuntuEfiStubProbe.inf": {
+      "sha256": "2df09ee3ae5c3f4b607d5420f834586a93f02761891ca3ff62866743e916cb81",
+      "bytes": 1027
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/QemuContractProbe/QemuContractProbe.c": {
+      "sha256": "44d327018dbdd71c8adbee321e3bfe842b50acdf0ce01426a290c2ee1187c6f1",
+      "bytes": 8260
+    },
+    "uavf-1.2-untracked/ArmPkg/Application/QemuContractProbe/QemuContractProbe.inf": {
+      "sha256": "a99b051852cbe4e272587b302978c99bfa9ecfd4d8ad4661e553fb99387e1a51",
+      "bytes": 640
+    },
+    "uavf-1.2-untracked/ArmVirtPkg/ArmVirtKvmToolLinuxFirstGpu.fdf": {
+      "sha256": "66f1229e0bddd8cfa2334d8e10a99c93354152ef07615ce5aea31400c8d14a57",
+      "bytes": 9293
+    }
+  }
+}

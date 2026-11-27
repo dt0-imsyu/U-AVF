@@ -1,0 +1,36 @@
+--- a/ArmVirtPkg/ArmVirtKvmTool.dsc
++++ b/ArmVirtPkg/ArmVirtKvmTool.dsc
+@@ -80,10 +80,12 @@
+   PciExpressLib|MdePkg/Library/BasePciExpressLib/BasePciExpressLib.inf
+   PlatformHookLib|ArmVirtPkg/Library/Fdt16550SerialPortHookLib/Fdt16550SerialPortHookLib.inf
+   SerialPortLib|MdeModulePkg/Library/BaseSerialPortLib16550/BaseSerialPortLib16550.inf
+-!if $(TARGET) != RELEASE
++  # U-AVF 1.2.5: DebugLib must be bound in RELEASE too. Without this line the
++  # library class falls back to DebugLibNull, which compiles every DEBUG() call
++  # into nothing, so a boot that stops inside PrePi or DXE is silent on UART.
++  # The shipped 1.2 firmware prints DEBUG_ERROR stage markers, and the print
++  # level stays DEBUG_ERROR, so this does not add verbose logging.
+   DebugLib|MdePkg/Library/BaseDebugLibSerialPort/BaseDebugLibSerialPort.inf
+-!endif
+-
+   HwInfoParserLib|DynamicTablesPkg/Library/FdtHwInfoParserLib/FdtHwInfoParserLib.inf
+   DynamicPlatRepoLib|DynamicTablesPkg/Library/Common/DynamicPlatRepoLib/DynamicPlatRepoLib.inf
+ 
+@@ -95,14 +97,13 @@
+   PciExpressLib|MdePkg/Library/BasePciExpressLib/BasePciExpressLib.inf
+   PlatformHookLib|ArmVirtPkg/Library/Fdt16550SerialPortHookLib/EarlyFdt16550SerialPortHookLib.inf
+   SerialPortLib|MdeModulePkg/Library/BaseSerialPortLib16550/BaseSerialPortLib16550.inf
+-!if $(TARGET) != RELEASE
++  # Required in RELEASE as well: see the note in the DXE_DRIVER scope above.
+   DebugLib|MdePkg/Library/BaseDebugLibSerialPort/BaseDebugLibSerialPort.inf
+-!endif
+ 
+ [LibraryClasses.common.DXE_RUNTIME_DRIVER]
+-!if $(TARGET) != RELEASE
++  # Runtime drivers must use the runtime-safe flavour, but they still need a
++  # working implementation in RELEASE instead of DebugLibNull.
+   DebugLib|MdePkg/Library/DxeRuntimeDebugLibSerialPort/DxeRuntimeDebugLibSerialPort.inf
+-!endif
+ 
+ [LibraryClasses.common.UEFI_DRIVER]
+   UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf

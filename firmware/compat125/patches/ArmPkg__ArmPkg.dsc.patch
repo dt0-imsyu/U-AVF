@@ -1,0 +1,14 @@
+--- a/ArmPkg/ArmPkg.dsc
++++ b/ArmPkg/ArmPkg.dsc
+@@ -27,7 +27,10 @@
+   SKUID_IDENTIFIER               = DEFAULT
+ 
+ [BuildOptions]
+-  RELEASE_*_*_CC_FLAGS  = -DMDEPKG_NDEBUG
++  # U-AVF 1.2.5: keep DEBUG() in RELEASE so the UART stage markers the shipped
++  # 1.2 firmware prints (MEM_AUDIT, PCI:, PSCI_AUDIT) survive. See
++  # ArmVirtPkg/ArmVirt.dsc.inc for the full rationale.
++  # RELEASE_*_*_CC_FLAGS  = -DMDEPKG_NDEBUG
+   *_*_*_CC_FLAGS  = -DDISABLE_NEW_DEPRECATED_INTERFACES
+ 
+ [PcdsFixedAtBuild]

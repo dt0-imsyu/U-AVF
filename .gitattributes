@@ -1,0 +1,4 @@
+# These files are SHA-256-pinned inputs. Preserve their exact bytes on Windows.
+firmware/** -text whitespace=cr-at-eol
+# Unified-diff context lines legitimately consist of a single space.
+*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof

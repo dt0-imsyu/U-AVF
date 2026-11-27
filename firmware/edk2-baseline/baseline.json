@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "description": "Reproducible U-AVF EDK2 baseline input for the 1.2.5 firmware candidate.",
+  "baseCommit": "fbe0805b2091393406952e84724188f8c1941837",
+  "trackedPatch": "uavf-1.2-tracked.patch",
+  "untrackedRoot": "uavf-1.2-untracked",
+  "excludedUntracked": {
+    "artifacts/": "Prior local build output (.fd files). Never a source input.",
+    "tab-input-gpu.png": "Local screenshot, unrelated to firmware source."
+  },
+  "provenance": "Captured from the external firmware-work/edk2 working tree on 2026-11-26 (30 modified tracked files + 12 source untracked files). The external tree is not proven to reproduce the shipped release FD; this baseline only makes the staged candidate reproducible.",
+  "notes": [
+    "The patch applies to the recorded base commit and changes exactly 30 tracked files.",
+    "Untracked source files add diagnostic EFI applications and the Linux-first FDF.",
+    "Binary artifacts and screenshots are excluded and must never be treated as inputs."
+  ]
+}

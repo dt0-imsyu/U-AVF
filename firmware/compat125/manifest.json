@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "baseline_apk_sha256": "a2d177f49a91b8ba767445ebfc2de8d905c848dc657593b8c0894fe0cabe6c63",
+  "architecture": "AARCH64",
+  "files": {
+    "EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.c": {
+      "baseline_sha256": "2801845e972cc835b69c0ed13ca2a54a6b0e9fc74903bf6ca5ea672d57911ec2",
+      "candidate_sha256": "3c263eb4ae983f1fb01ce4f7b30649bd402f1f7e8e994973df0f80c34f0ba1e2"
+    },
+    "OvmfPkg/Library/BaseCachingPciExpressLib/PciExpressLib.c": {
+      "baseline_sha256": "8b0f9236a4fe5544ce0b476433b5b8da95f88ba5ff16232a1204cec7b669ea2c",
+      "candidate_sha256": "c02b525e84450a7a216455c8120a52493fb2e28e9d45cca2a5a4f5c10403e58d"
+    },
+    "OvmfPkg/Library/BaseCachingPciExpressLib/BaseCachingPciExpressLib.inf": {
+      "baseline_sha256": "9758a3a1ced0051872c8d823dc87e3edcfc57885488e0f8a4bc38b1801e94f26",
+      "candidate_sha256": "8c85b363f850bcc59cb620b52341f6ba89ca43a9b827d6b144f2c4f224c54e89"
+    },
+    "OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf": {
+      "baseline_sha256": "a62b1b67cbef562105df7e98793ab700b1c4066ce6a21c8f8c636e93d9c4b837",
+      "candidate_sha256": "a4f1346113a79f8e41f87268431acadfda5982334f5d55bccee9c9fff20bcb42"
+    },
+    "ArmVirtPkg/Library/ArmVirtPciHostBridgeUtilityLib/ArmVirtPciHostBridgeUtilityLib.c": {
+      "baseline_sha256": "7efe0e890d66daafb27cfedb6095f869a849d9705c7fb435336554761296b57d",
+      "candidate_sha256": "f13ff731b211206c5e3c31cd792c7c0ba5c0d3db5ce464dce02ad3c783d199c5"
+    },
+    "ArmPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf": {
+      "baseline_sha256": "e6b9cf68633dbbcddba71da620011b77e6b6cdc461d35dea64f83fe5232ead7c",
+      "candidate_sha256": "fda3611cf9b742fb0a8fb73a93134f288db22a578787b3662c57c6eccc4ad19a"
+    },
+    "ArmVirtPkg/PrePi/FdtParser.c": {
+      "baseline_sha256": "ba7ffcc4e60c7ed1bd3e90dad2137b6abc66656bcb60c4082406c4dc8852c198",
+      "candidate_sha256": "56ff65ed3316e2a3fe2b643af58bfe0c23a2b5765525f57f3d729181f254559c"
+    },
+    "OvmfPkg/Fdt/FdtPciHostBridgeLib/FdtPciHostBridgeLib.c": {
+      "baseline_sha256": "223b052821c4f0d798243adcbc570f81c78c25826024266b62d0de47a322be3b",
+      "candidate_sha256": "7f2b169c1e057b5206ad55c2d9a8ef3cf2bc3705e0d6daca4686658856c3be82"
+    },
+    "OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.c": {
+      "baseline_sha256": "a4873421962801c77ee7e42c1bd00fdaf3990d4b90d1997f97fc617433ea28d4",
+      "candidate_sha256": "261516369b99e8f7fce270a7ffc3fcb12bf38363303ade49a045f5ca3793f6bc"
+    },
+    "OvmfPkg/Include/Library/Compat125.h": {
+      "baseline_sha256": null,
+      "candidate_sha256": "712f3c0a8d7ec80c5cb963033df824ac16fbe7f77104d19547c4e1d0d8ed1784"
+    },
+    "OvmfPkg/Include/Library/Compat125Fdt.h": {
+      "baseline_sha256": null,
+      "candidate_sha256": "cb85188f3e2acf709d0352402ac4b960e897d0305cdd566db5f3876aeeb04fdd"
+    },
+    "ArmVirtPkg/ArmVirt.dsc.inc": {
+      "baseline_sha256": "4150ffe7aab1315205669570b1e4376777a49f7a1bdbb3249a9e44ea55f99757",
+      "candidate_sha256": "69f96662131af6d408f0193c5bec6dadd86ce561151128094c053aed938949bf"
+    },
+    "ArmPkg/ArmPkg.dsc": {
+      "baseline_sha256": "a821aaea995107bce687f01d57e235930e26ec29b0568e1498176842d7299b71",
+      "candidate_sha256": "adcf6b25cdd2d68c2d72a4fe48acf6119f8ddcb30d68b3a98010e3b7d25aa838"
+    },
+    "DynamicTablesPkg/DynamicTables.dsc.inc": {
+      "baseline_sha256": "7bc10f9536063e6020b35322cea2a06eb89a79edb6564d085362b1d325eb45f2",
+      "candidate_sha256": "f96e5350bb84deb59c29271df2e535865d86a5df3652d5e9bb86e91617520176"
+    },
+    "ArmVirtPkg/ArmVirtKvmTool.dsc": {
+      "baseline_sha256": "6df19a47c0a23fbb030f9024830b57287d907eee0aad907312d5dc76671e0353",
+      "candidate_sha256": "de1ea1e7cf8d1975f256fdd0d4ed325bc05acd699dcf4279a01ec98262e2b924"
+    }
+  }
+}
