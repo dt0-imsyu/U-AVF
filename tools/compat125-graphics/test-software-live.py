@@ -67,17 +67,22 @@ class SoftwareLive(unittest.TestCase):
         self.assertIn('capture_supervisor("raw", env=child_env)', bridge)
         self.assertIn('child_env["UAVF_CAPTURE_COMPOSITE_OVERLAY"] = "1"', bridge)
 
+    def test_diagnostics_run_in_the_resident_bridge_not_the_socket_unit(self):
+        """uavf-control@ is Accept=yes: its process exits right after the reply."""
+        helper = (builder.GUEST / "uavf-graphics-profile.py").read_text()
+        self.assertNotIn("def diagnose(", helper)
+        bridge = (builder.GUEST / "winavf-frame-bridge.py").read_text()
+        self.assertIn("def graphics_diagnostics(", bridge)
+        self.assertIn("UAVF_DIAG ", bridge)
+        for probe in ("xdpyinfo", "xwininfo", "journalctl", "GALLIUM_DRIVER", "llvmpipe_dri"):
+            self.assertIn(probe, bridge)
+
     def test_graphics_diagnostics_are_bounded_and_off_the_reply_path(self):
         """A 3 s UCTL exchange must not wait for journalctl or xdpyinfo."""
         source = (builder.GUEST / "uavf-graphics-profile.py").read_text()
-        for probe in ("journalctl", "xdpyinfo", "xwininfo", "GALLIUM_DRIVER",
-                      "LIBGL_ALWAYS_SOFTWARE", "llvmpipe_dri"):
-            self.assertIn(probe, source)
-        self.assertIn("daemon=True", source)
-        self.assertIn("UAVF_DIAG ", source)
-        # The reply path returns ok before diagnostics finish.
+        # The helper must answer UCTL without running any diagnostic command.
         select = source.split("def select_software(", 1)[1].split("def handle(", 1)[0]
-        for blocking in ("journalctl", "xdpyinfo", "xwininfo"):
+        for blocking in ("journalctl", "xdpyinfo", "xwininfo", "subprocess"):
             self.assertNotIn(blocking, select)
 
     def test_capture_recovery_never_tears_down_the_display_bridge(self):

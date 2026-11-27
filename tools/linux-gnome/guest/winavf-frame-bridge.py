@@ -18,6 +18,60 @@ from pathlib import Path
 _CAPTURE_BACKEND_LOGGED = set()
 
 
+def _diag_run(argv, timeout=6):
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout, errors="replace")
+        return (done.stdout or done.stderr or "").strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        return "ERROR:" + type(error).__name__
+
+
+def _diag_log(line):
+    print("UAVF_DIAG " + line, file=os.sys.stderr, flush=True)
+
+
+def graphics_diagnostics(env):
+    """One bounded report about why the X11 surface may be empty.
+
+    Runs inside the resident bridge rather than the socket-activated control
+    unit, whose process exits as soon as the UCTL reply is written.
+    """
+    try:
+        _diag_log("DISPLAY=%s XAUTHORITY_PRESENT=%s" % (
+            env.get("DISPLAY", ""), os.path.isfile(env.get("XAUTHORITY", ""))))
+        _diag_log("SESSION_TYPE=%s WAYLAND=%s" % (
+            env.get("XDG_SESSION_TYPE", "<unset>"),
+            env.get("WAYLAND_DISPLAY", "<unset>")))
+        for key in ("LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE"):
+            _diag_log("ENV_%s=%s" % (key, env.get(key, "<unset>")))
+        _diag_log("GDM_ENV=" + _diag_run(
+            ["systemctl", "show", "-p", "Environment", "--value", "gdm.service"])[:300])
+        _diag_log("DROPIN=%s" % os.path.isfile(
+            "/etc/systemd/system/gdm.service.d/90-uavf-software.conf"))
+        _diag_log("DRI_LLVMPIPE=%s SWRAST=%s" % (
+            os.path.isfile("/usr/lib/aarch64-linux-gnu/dri/llvmpipe_dri.so"),
+            os.path.isfile("/usr/lib/aarch64-linux-gnu/dri/swrast_dri.so")))
+        _diag_log("MESA_LIBS=" + _diag_run(
+            ["sh", "-c", "ls /usr/lib/aarch64-linux-gnu/libEGL*.so* "
+                         "2>/dev/null | head -4 | tr '\\n' ','"])[:200])
+        _diag_log("XWAYLAND=" + (_diag_run(["pgrep", "-a", "Xwayland"])[:160] or "none"))
+        _diag_log("GNOME_SHELL_CMDLINE=" + _diag_run(
+            ["sh", "-c", "ps -o args= -p $(pgrep -n gnome-shell) 2>/dev/null"])[:240])
+        display = env.get("DISPLAY", ":0")
+        _diag_log("XDPYINFO=" + _diag_run(["xdpyinfo", "-display", display])[:400].replace("\n", " | "))
+        _diag_log("XWININFO=" + _diag_run(
+            ["xwininfo", "-display", display, "-root", "-tree"])[:700].replace("\n", " | "))
+        _diag_log("JOURNAL_SHELL=" + _diag_run(
+            ["journalctl", "-b", "_COMM=gnome-shell", "--no-pager", "-n", "25"],
+            timeout=8).replace("\n", " | ")[:800])
+        _diag_log("JOURNAL_GDM=" + _diag_run(
+            ["journalctl", "-b", "-u", "gdm.service", "--no-pager", "-n", "25"],
+            timeout=8).replace("\n", " | ")[:600])
+    except Exception as error:
+        _diag_log("DIAG_FAILED=%s:%s" % (type(error).__name__, error))
+
+
 def software_profile_selected():
     # /run is preferred; the control unit may only be able to publish to /dev/shm.
     for directory in ("/run/uavf", "/dev/shm/uavf"):
@@ -1367,6 +1421,7 @@ if __name__ == "__main__":
     motion_pattern = None
     direct_encoder = DeltaEncoder()
     isolated_capture = None
+    diagnostics_done = False
     damage_capture = None
     overlay_capture = (os.environ.get("UAVF_XDAMAGE_SOURCE", "ROOT_TREE") ==
                        "COMPOSITE_OVERLAY")
@@ -1410,6 +1465,9 @@ if __name__ == "__main__":
                                      name="uavf-frame-benchmark-motion").start()
                     print("FRAME_BENCHMARK_MOTION=ENABLED",
                           file=os.sys.stderr, flush=True)
+                if not diagnostics_done:
+                    diagnostics_done = True
+                    graphics_diagnostics(env)
                 if isolated_capture is None:
                     # XOpenDisplay reads XAUTHORITY from the child's own
                     # environment. Without the discovered session the isolated
