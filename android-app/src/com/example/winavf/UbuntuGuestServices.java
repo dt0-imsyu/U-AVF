@@ -35,6 +35,7 @@ final class UbuntuGuestServices implements AutoCloseable {
    private final UbuntuAudioBridge ubuntuAudio = new UbuntuAudioBridge();
    private volatile GuestControl guestControl;
    private volatile Object controlVm;
+   private volatile Object softwareProfileVm;
    private volatile String guestControlStatus = "Unavailable / not connected";
    private volatile boolean disposed;
    private GuestClipboard guestClipboard;
@@ -120,8 +121,38 @@ final class UbuntuGuestServices implements AutoCloseable {
          growth.apply();
       }
       if (guestReady) prefs.edit().putString("runtime_verified_build", Build.FINGERPRINT).apply();
+      if (guestReady) selectSoftwareProfile(vm);
       this.transition.guestReady(session.optBoolean("sessions_available"), SystemClock.elapsedRealtime());
       host.refreshTransition();
+   }
+
+   /**
+    * Applies the CPU-only X11 profile once the guest control service is actually up.
+    * Temporary Live boots only; installed media is still rejected by GraphicsProfile.
+    * A rejection here is reported but never fails the already-running VM.
+    */
+   private void selectSoftwareProfile(Object vm) {
+      if (GraphicsProfile.requested(activity.getPreferences(0)) != GraphicsProfile.Mode.SOFTWARE_X11) return;
+      if (!activity.getPreferences(0).getBoolean("linux_current_boot_temporary", false)) return;
+      if (this.softwareProfileVm == vm) return;
+      GuestControl control = this.guestControl;
+      if (control == null || !control.connected()) return;
+      this.softwareProfileVm = vm;
+      Thread worker = new Thread(() -> {
+         try {
+            var response = control.exchange("GRAPHICS_SOFTWARE_X11");
+            if (!response.optBoolean("ok")
+                  || !"software-x11".equals(response.optString("graphics_profile"))) {
+               throw new java.io.IOException(response.optString("error", "profile rejected"));
+            }
+            Log.i("UAVF-graphics", "Guest software X11 profile selected");
+         } catch (Exception error) {
+            Log.w("UAVF-graphics", "Guest software X11 profile unavailable: " + rootMessage(error));
+            this.softwareProfileVm = null;
+         }
+      }, "U-AVF-software-x11");
+      worker.setDaemon(true);
+      worker.start();
    }
 
    void syncClipboard() {
@@ -143,6 +174,7 @@ final class UbuntuGuestServices implements AutoCloseable {
       GuestControl control = this.guestControl;
       this.guestControl = null;
       this.controlVm = null;
+      this.softwareProfileVm = null;
       if (control != null) control.close();
       this.guestControlStatus = status;
    }

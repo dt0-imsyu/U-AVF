@@ -35,6 +35,10 @@ final class UbuntuDisplaySession {
     private static final long ENCODED_READY_MS = 25_000;
     private static final long ENCODED_HANDOFF_MS = 10_000;
     private static final long RAW_READY_MS = 35_000;
+    // A CPU-only guest boots U-Boot, EDK2 and Linux before the X11 bridge exists.
+    // Reaching the first frame there routinely takes well over a minute, so the
+    // GPU-profile budget must not abort a healthy software session.
+    private static final long SOFTWARE_RAW_READY_MS = 180_000;
     private final Activity activity;
     private final Handler ui;
     private final SharedPreferences preferences;
@@ -233,7 +237,9 @@ final class UbuntuDisplaySession {
     }
 
     private void openRaw(Object vm, int epoch) {
-        long deadline = SystemClock.elapsedRealtime() + RAW_READY_MS;
+        long budget = GraphicsProfile.requested(preferences) == GraphicsProfile.Mode.SOFTWARE_X11
+                ? SOFTWARE_RAW_READY_MS : RAW_READY_MS;
+        long deadline = SystemClock.elapsedRealtime() + budget;
         var ready = new java.util.concurrent.atomic.AtomicBoolean();
         connectRaw(vm, epoch, deadline, ready);
         ui.postDelayed(() -> {
@@ -241,7 +247,7 @@ final class UbuntuDisplaySession {
             connection.begin();
             transition.failure("Ubuntu produced no frame on the fallback display.",
                     SystemClock.elapsedRealtime());
-        }, RAW_READY_MS);
+        }, budget);
     }
 
     private void connectRaw(Object vm, int epoch, long deadline,

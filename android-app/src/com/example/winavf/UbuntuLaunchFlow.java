@@ -46,6 +46,9 @@ final class UbuntuLaunchFlow {
     private final Host host;
     private final DisplaySettings displaySettings;
     private volatile int guestRevision;
+    private volatile long launchStartedElapsed;
+    private volatile String launchSession = "none";
+    private volatile GraphicsProfile.Effective graphics;
 
     UbuntuLaunchFlow(Activity activity, VmLifecycle lifecycle, RuntimeTransition transition,
                      UbuntuWorkspaceStorage storage, GuestMediaFiles files, DisplayConnection displayConnection, Host host) {
@@ -61,6 +64,11 @@ final class UbuntuLaunchFlow {
     }
 
     void resumeOrRepair() {
+        try { GraphicsProfile.requireInstalledSupport(GraphicsProfile.requested(preferences)); }
+        catch (IllegalArgumentException | IllegalStateException error) {
+            host.show(error.getMessage());
+            return;
+        }
         if (host.running() || !lifecycle.beginStorageMutation()) {
             host.show("Stop the active VM before inspecting the installed Ubuntu workspace.");
             return;
@@ -95,30 +103,44 @@ final class UbuntuLaunchFlow {
         var plan = workspace.plan(request, installer);
         if (plan.installing()) lifecycle.install(VmLifecycle.Install.PREPARING);
         else if (plan.firstBoot()) lifecycle.install(VmLifecycle.Install.FIRST_BOOT);
+        beginLaunchDiagnostics("PERSISTENT_UBUNTU");
         host.beginBoot();
         host.resetFrame();
         try {
             startPreparedWorkspace(plan);
         } catch (Exception failure) {
             if (finishCancelledBoot()) return;
+            // A callback may already have moved the lifecycle to ERROR; retain the thrown cause.
             if (plan.installing() || plan.firstBoot()) lifecycle.install(VmLifecycle.Install.FAILED);
             failBoot("Ubuntu could not start: ", failure);
         }
     }
 
     private void startPreparedWorkspace(UbuntuWorkspaceBoot.Plan plan) throws Exception {
+        GraphicsProfile.requireInstalledSupport(GraphicsProfile.requested(preferences));
+        preflight();
         var prepared = workspace.prepare(plan, host.running());
+        launchDiagnostic("MEDIA_PREPARED", "installed=" + prepared.installed() + ",handoff=" + prepared.handoff());
         int refreshHz = requestedRefreshHz();
         var media = prepared.media();
         Object configuration = configuration(media.kernel(), media.disk(), false, true, prepared.mavk(), refreshHz, false);
         recordDisplayBoot(prepared.installed(), false, true, prepared.mavk(), refreshHz);
         if (prepared.handoff()) workspace.markHandoffPending();
         guestRevision = 0;
+        launchDiagnostic("VM_RUN_BEGIN", "profile=" + (prepared.mavk() ? "MAVK" : "PERSISTENT"));
         Object vm = host.launch(configuration, "ubuntu-persistent-serial.log");
-        probe(vm, prepared.installed());
-        host.attachDisplay(vm);
+        launchDiagnostic("VM_RUN_RETURNED", "durationMs=" + elapsedLaunchMs());
+        if (lifecycle.state() == VmLifecycle.State.ERROR || lifecycle.state() == VmLifecycle.State.STOPPED) {
+            launchDiagnostic("VM_RUN_NOT_ACTIVE", "lifecycle=" + lifecycle.state());
+            return;
+        }
+        scheduleGuestGraphics(vm);
+        if (graphics.display()) host.attachDisplay(vm);
+        if (graphics.display()) probe(vm, prepared.installed());
         workspace.recordLaunch(plan, prepared);
-        if (prepared.handoff()) scheduleInstaller(vm);
+        launchDiagnostic(graphics.display() ? "DISPLAY_ATTACH_REQUESTED" : "HEADLESS_NO_DESKTOP_ATTACH",
+                "transport=" + graphics.transport());
+        if (prepared.handoff() && graphics.display()) scheduleInstaller(vm);
         host.showBootStatus(prepared.handoff() ? "Starting Ubuntu Setup…" : "Starting installed Ubuntu…");
         host.show(prepared.handoff()
                 ? "Starting Ubuntu install / repair profile; Setup will open only after the Live profile is confirmed."
@@ -130,6 +152,7 @@ final class UbuntuLaunchFlow {
             host.show("The workspace is already starting, running or stopping.");
             return;
         }
+        beginLaunchDiagnostics("UBUNTU_LIVE_" + profile.name());
         host.beginBoot();
         host.resetFrame();
         host.showBootStatus("Preparing Ubuntu live session…");
@@ -137,6 +160,7 @@ final class UbuntuLaunchFlow {
             startPreparedLive(profile, useProductDefaults);
         } catch (Exception failure) {
             if (finishCancelledBoot()) return;
+            // Preserve diagnostics even when an AVF callback has already reported ERROR.
             String reason = setBootFailure(failure);
             activity.runOnUiThread(host::showLiveFailure);
             host.show("Ubuntu Live could not start: " + reason);
@@ -144,25 +168,38 @@ final class UbuntuLaunchFlow {
     }
 
     private void startPreparedLive(Profile profile, boolean useProductDefaults) throws Exception {
+        preflight();
         if (host.mayBeRunning()) throw new IllegalStateException("Stop the VM before preparing Live media");
         boolean skipDigest = preferences.getBoolean("skip_disk_validation", false);
         if (skipDigest) host.show("Disk verification skipped for official Ubuntu ISO.");
         var prepared = live.prepare(profile, useProductDefaults, displaySettings, skipDigest);
+        launchDiagnostic("MEDIA_PREPARED", "profile=" + profile.name());
         int refreshHz = requestedRefreshHz();
         boolean mavk = prepared.mavk() != null;
         Object configuration = configuration(prepared.kernel(), prepared.disk(),
                 profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true);
         prepared.invalidateReadyMarker();
         recordDisplayBoot(false, true, profile.supportsEncodedDisplay(), mavk, refreshHz);
+        launchDiagnostic("VM_RUN_BEGIN", "profile=" + profile.name() + ",mavk=" + mavk);
         Object vm = host.launch(configuration, "frame-bridge-test-serial.log");
-        probe(vm, false);
-        host.attachDisplay(vm);
+        launchDiagnostic("VM_RUN_RETURNED", "durationMs=" + elapsedLaunchMs());
+        if (lifecycle.state() == VmLifecycle.State.ERROR || lifecycle.state() == VmLifecycle.State.STOPPED) {
+            launchDiagnostic("VM_RUN_NOT_ACTIVE", "lifecycle=" + lifecycle.state());
+            return;
+        }
+        scheduleGuestGraphics(vm);
+        if (graphics.display()) host.attachDisplay(vm);
+        if (graphics.display()) probe(vm, false);
         live.recordBoot(profile, prepared);
-        host.show("Ubuntu Live started; waiting for the guest display.");
+        launchDiagnostic(graphics.display() ? "DISPLAY_ATTACH_REQUESTED" : "HEADLESS_NO_DESKTOP_ATTACH",
+                "transport=" + graphics.transport());
+        host.show(graphics.display() ? "Ubuntu Live started; waiting for the guest display."
+                : "Ubuntu Live started in headless mode; no desktop display requested.");
     }
 
     private Object configuration(File kernel, File disk, boolean disableUdmabuf,
-                                 boolean hostVirgl, boolean mavk, int refreshHz, boolean temporary) throws Exception {
+                                  boolean hostVirgl, boolean mavk, int refreshHz, boolean temporary) throws Exception {
+        graphics = GraphicsProfile.resolve(preferences, activity.getIntent(), hostVirgl, mavk);
         int requestedRam = preferences.getInt("linux_ram_gib", 4);
         // Live runs share Android's memory with the ISO filesystem cache.
         int effectiveRam = temporary ? preferences.getInt("ubuntu_live_ram_gib", 4) : requestedRam;
@@ -170,25 +207,35 @@ final class UbuntuLaunchFlow {
                 preferences.getBoolean(temporary ? "ubuntu_live_one_cpu" : "linux_one_cpu", false),
                 displaySettings.resolution(Mode.FALLBACK));
         var viewport = resources;
-        if (mavk || displaySettings.encodedEnabled() && displaySettings.hasResolution(Mode.H264)) {
+        if ("mavk".equals(graphics.transport()) || graphics.display()
+                && !"raw-rfb".equals(graphics.transport())
+                && displaySettings.encodedEnabled() && displaySettings.hasResolution(Mode.H264)) {
             viewport = new WorkspaceConfig(resources.ramGiB, resources.oneCpu,
                     displaySettings.resolution(mavk ? Mode.MAVK : Mode.H264));
         }
         var media = new UbuntuVmConfig.Media(kernel, disk, null, null);
+        boolean software2d = UbuntuVmConfig.software2d(preferences, hostVirgl, mavk);
         var options = new UbuntuVmConfig.Options(AvfGuest.UBUNTU_VM, resources.memoryBytes(), resources.topology(),
-                viewport.width, viewport.height, refreshHz, disableUdmabuf, hostVirgl);
+                viewport.width, viewport.height, refreshHz, disableUdmabuf, hostVirgl, software2d, mavk);
+        String gpuProfile = UbuntuVmConfig.describeGpu(preferences, activity.getIntent(), options);
+        appendReport("EFFECTIVE_LAUNCH_CONFIG session=" + launchSession + " " + gpuProfile
+                + ",ramBytes=" + resources.memoryBytes() + ",cpu=" + resources.topology()
+                + ",display=" + (graphics.display() ? viewport.resolution() : "none") + ",refreshHz=" + refreshHz);
+        launchDiagnostic("CONFIG_BUILD_BEGIN", gpuProfile);
         Object config = UbuntuVmConfig.build(activity, preferences, activity.getIntent(), media, options);
-        appendReport("EFFECTIVE_LAUNCH_CONFIG RAM_BYTES=" + resources.memoryBytes() + " CPU=" + resources.topology()
-                + " DISPLAY=" + resources.resolution() + " AUTO_BALLOON=false");
+        launchDiagnostic("CONFIG_BUILT", "gpu=" + gpuProfile + ",ramBytes=" + resources.memoryBytes()
+                + ",cpu=" + resources.topology() + ",display=" + viewport.resolution() + ",refreshHz=" + refreshHz);
         return config;
     }
 
     private void recordDisplayBoot(boolean installed, boolean temporary, boolean encoded, boolean mavk, int refreshHz) {
         preferences.edit().putBoolean("linux_current_boot_installed", installed)
                 .putBoolean("linux_current_boot_temporary", temporary)
-                .putBoolean("linux_current_boot_encoded", encoded).putBoolean("linux_current_boot_mavk", mavk)
+                .putBoolean("linux_current_boot_encoded", graphics.display() && !"raw-rfb".equals(graphics.transport()) && encoded)
+                .putBoolean("linux_current_boot_mavk", "mavk".equals(graphics.transport()))
                 .putInt(DisplaySettings.RUNNING_REFRESH_HZ, refreshHz)
-                .putBoolean("linux_current_boot_receive_encoded", displaySettings.encodedEnabled())
+                .putBoolean("linux_current_boot_receive_encoded", graphics.display()
+                        && !"raw-rfb".equals(graphics.transport()) && displaySettings.encodedEnabled())
                 .putString("linux_current_boot_h264_resolution", displaySettings.resolution(Mode.H264)).apply();
     }
 
@@ -213,6 +260,7 @@ final class UbuntuLaunchFlow {
 
     private String setBootFailure(Exception failure) {
         String reason = IoUtil.rootMessage(failure);
+        launchDiagnostic("LAUNCH_FAILED", reason);
         lifecycle.failStart(reason);
         transition.failure(reason, SystemClock.elapsedRealtime());
         return reason;
@@ -269,6 +317,57 @@ final class UbuntuLaunchFlow {
             output.write((message + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException error) {
             Log.w("U-AVF", "Cannot append installer autostart report", error);
+        }
+    }
+
+    /**
+     * The CPU-only profile is selected inside the guest, after its control service is up.
+     * The persistent GuestControl in UbuntuGuestServices owns that exchange and retries
+     * it on every reconnect; the launch path only records the request. Waiting here used
+     * to abort a valid Live boot: U-Boot, EDK2 and Linux userspace need far more than a
+     * few seconds, and the failed exchange happened before the display was attached.
+     */
+    private void scheduleGuestGraphics(Object vm) {
+        if (graphics.mode() != GraphicsProfile.Mode.SOFTWARE_X11) return;
+        launchDiagnostic("GUEST_GRAPHICS_DEFERRED", graphics.descriptor());
+    }
+
+    private void preflight() throws Exception {
+        var discovery = AvfCapabilities.commonPreflight(activity);
+        launchDiagnostic("AVF_PREFLIGHT", discovery.toString());
+        discovery.requireAvailable();
+    }
+
+    private void beginLaunchDiagnostics(String profile) {
+        launchStartedElapsed = SystemClock.elapsedRealtime();
+        launchSession = java.util.UUID.randomUUID().toString();
+        File directory = activity.getExternalFilesDir(null);
+        if (directory == null) directory = activity.getFilesDir();
+        File report = new File(directory, "ubuntu-vm-launch-diagnostics.txt");
+        try (var output = new FileOutputStream(report, false)) {
+            output.write(("START session=" + launchSession + " profile=" + profile + " elapsedRealtimeMs=" + launchStartedElapsed + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
+        } catch (IOException error) {
+            Log.w("UAVF-launch", "Could not start Ubuntu launch diagnostics", error);
+        }
+        Log.i("UAVF-launch", "START profile=" + profile);
+    }
+
+    private long elapsedLaunchMs() {
+        return launchStartedElapsed == 0 ? -1 : Math.max(0, SystemClock.elapsedRealtime() - launchStartedElapsed);
+    }
+
+    private void launchDiagnostic(String stage, String detail) {
+        long now = SystemClock.elapsedRealtime();
+        String line = "session=" + launchSession + " elapsedRealtimeMs=" + now + " durationMs=" + elapsedLaunchMs()
+                + " stage=" + stage + " detail=" + detail.replace('\n', ' ').replace('\r', ' ') + "\n";
+        Log.i("UAVF-launch", line.trim());
+        File directory = activity.getExternalFilesDir(null);
+        if (directory == null) directory = activity.getFilesDir();
+        try (var output = new FileOutputStream(new File(directory, "ubuntu-vm-launch-diagnostics.txt"), true)) {
+            output.write(line.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException error) {
+            Log.w("UAVF-launch", "Could not append Ubuntu launch diagnostics", error);
         }
     }
 }

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Host-only builder policy tests. No VM, ISO, or installed media access."""
+import importlib.util
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+import unittest
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("software_builder", HERE / "build-software-live.py")
+builder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(builder)
+CANDIDATE = None
+
+
+class SoftwareLive(unittest.TestCase):
+    def test_allowlist_rejects_unrelated_boot_or_xorg_mutation(self):
+        for path in ("init", "etc/X11/xorg.conf", "autoinstall.yaml", "usr/local/sbin/uavf-install-runtime.sh"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                builder.audit_delta({path: b"released"}, {path: b"changed"}, {})
+
+    def test_no_release_entry_can_be_removed(self):
+        with self.assertRaises(ValueError):
+            builder.audit_delta({builder.HOOK: b"released"}, {}, {})
+
+    def test_additions_require_payload_readback(self):
+        name = "usr/local/sbin/uavf-capture-supervisor.py"
+        self.assertEqual(builder.audit_delta({}, {name: b"worker"}, {name: b"worker"}), [name])
+        with self.assertRaises(ValueError):
+            builder.audit_delta({}, {name: b"wrong"}, {name: b"worker"})
+
+    def test_release_hook_only_fixed_root_and_run_copy(self):
+        anchor = b'  chmod 0755 "$rootfs/usr/local/sbin/uavf-control.py"\n'
+        original = b"#!/bin/sh\n" + anchor + b"echo retained\n"
+        patched = builder.patch_hook(original)
+        self.assertTrue(patched.startswith(b"#!/bin/sh\n" + anchor))
+        self.assertIn(b"echo retained\n", patched)
+        self.assertIn(b'"$rootfs/usr/local/sbin/$name"', patched)
+        self.assertIn(b'"/run/$name"', patched)
+        for forbidden in (b"SWcursor", b"/etc/X11", b"autoinstall", b"mkfs", b"/dev/vda"):
+            self.assertNotIn(forbidden, patched)
+        with self.assertRaises(ValueError):
+            builder.patch_hook(b"unknown release hook")
+
+    def test_all_packaged_python_sources_compile(self):
+        for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-capture-supervisor.py",
+                     "winavf-frame-bridge.py", "uavf-encoded-display.py"):
+            compile((builder.GUEST / name).read_bytes(), name, "exec")
+
+    def test_installed_software_preflight_precedes_media_and_recovery(self):
+        source = (builder.ROOT / "android-app/src/com/example/winavf/UbuntuLaunchFlow.java").read_text()
+        resume = source.split("void resumeOrRepair()", 1)[1].split("void startPersistent(", 1)[0]
+        self.assertLess(resume.index("GraphicsProfile.requireInstalledSupport"),
+                        resume.index("workspace.inspectInstalledForResume"))
+        prepared = source.split("private void startPreparedWorkspace(", 1)[1].split("void startLive(", 1)[0]
+        self.assertLess(prepared.index("GraphicsProfile.requireInstalledSupport"),
+                        prepared.index("workspace.prepare("))
+        # The guest profile is applied by the persistent control worker after boot,
+        # so the launch path must never block on it or attach the display after it.
+        self.assertNotIn("configureGuestGraphics(vm)", prepared)
+        self.assertIn("scheduleGuestGraphics(vm)", prepared)
+        self.assertLess(prepared.index("scheduleGuestGraphics(vm)"),
+                        prepared.index("host.attachDisplay(vm)"))
+        live = source.split("private void startPreparedLive(", 1)[1].split("private Object configuration(", 1)[0]
+        self.assertNotIn("configureGuestGraphics(vm)", live)
+        self.assertLess(live.index("scheduleGuestGraphics(vm)"), live.index("host.attachDisplay(vm)"))
+        services = (builder.ROOT / "android-app/src/com/example/winavf/UbuntuGuestServices.java").read_text()
+        self.assertIn('exchange("GRAPHICS_SOFTWARE_X11")', services)
+        self.assertIn("selectSoftwareProfile(vm)", services)
+
+    def test_candidate_overlay_and_java_literal(self):
+        if CANDIDATE is None:
+            self.skipTest("Pass --candidate-dir for built artifact validation")
+        manifest = json.loads((CANDIDATE / "overlay-manifest.json").read_text())
+        self.assertEqual(manifest["baseline_apk_sha256"], builder.RELEASE_SHA)
+        self.assertEqual(len(manifest["assets"]), 1)
+        entry = manifest["assets"][0]
+        self.assertEqual(entry["path"], "assets/" + builder.ASSET)
+        self.assertEqual(entry["file"], builder.ASSET)
+        data = (CANDIDATE / entry["file"]).read_bytes()
+        self.assertEqual(len(data), entry["bytes"])
+        self.assertEqual(entry["bytes"], 134217728)
+        self.assertEqual(builder.sha(data), entry["sha256"])
+        source = (builder.ROOT / "android-app/src/com/example/winavf/storage/UbuntuLiveMedia.java").read_text()
+        match = re.search(r'"' + re.escape(builder.ASSET) + r'", "([0-9A-F]{64})"', source)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), entry["sha256"])
+        report = json.loads((CANDIDATE / "graphics-build-report.json").read_text())
+        self.assertFalse(report["desktop_verified"])
+        self.assertFalse(report["hardware_tested"])
+        self.assertFalse(report["iso_or_user_disks_opened"])
+        self.assertEqual(set(report["changed_initrd_entries"]), builder.WHITELIST)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--candidate-dir", type=Path)
+    args, remaining = parser.parse_known_args()
+    CANDIDATE = args.candidate_dir
+    unittest.main(argv=[sys.argv[0]] + remaining)
