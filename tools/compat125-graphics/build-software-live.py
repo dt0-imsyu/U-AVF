@@ -54,8 +54,22 @@ def patch_hook(original):
   # runtime (ProtectSystem=full), so it is staged before the root switch.
   # Without llvmpipe GNOME Shell leaves the X root black.
   mkdir -p "$rootfs/etc/systemd/system/gdm.service.d"
-  printf '[Service]\nEnvironment=LIBGL_ALWAYS_SOFTWARE=1\nEnvironment=GALLIUM_DRIVER=llvmpipe\n' \
-    > "$rootfs/etc/systemd/system/gdm.service.d/90-uavf-software.conf"
+  # This image ships swrast_dri.so but not llvmpipe_dri.so. Forcing
+  # GALLIUM_DRIVER=llvmpipe made Xorg/mutter block in GL init (xdpyinfo and
+  # xwininfo timed out and the X root stayed empty). Only name a driver that
+  # actually exists; otherwise let Mesa choose from the software drivers.
+  dri="$rootfs/usr/lib/aarch64-linux-gnu/dri"
+  if [ -f "$dri/llvmpipe_dri.so" ]; then
+    gallium=llvmpipe
+  elif [ -f "$dri/swrast_dri.so" ]; then
+    gallium=swrast
+  else
+    gallium=
+  fi
+  {
+    printf '[Service]\nEnvironment=LIBGL_ALWAYS_SOFTWARE=1\n'
+    [ -n "$gallium" ] && printf 'Environment=GALLIUM_DRIVER=%s\n' "$gallium"
+  } > "$rootfs/etc/systemd/system/gdm.service.d/90-uavf-software.conf"
   chmod 0644 "$rootfs/etc/systemd/system/gdm.service.d/90-uavf-software.conf"
 '''
     # This candidate is Live-only; do not stage an installer/ESP mutation.
@@ -69,6 +83,22 @@ for dest in "${rootmnt:-/root}/usr/local/lib/uavf-encoded" "${rootmnt:-/root}/us
 done
 '''
     return original.replace(anchor, anchor + addition) + encoded
+
+
+def configure_software_cursor(hook):
+    return hook + b'''
+# Only the disposable software Live image uses this Xorg configuration.
+rootfs="${rootmnt:-/root}"
+mkdir -p "$rootfs/etc/X11/xorg.conf.d"
+cat > "$rootfs/etc/X11/xorg.conf.d/91-uavf-software-cursor.conf" <<'EOF'
+Section "OutputClass"
+    Identifier "U-AVF software cursor"
+    MatchDriver "virtio_gpu"
+    Driver "modesetting"
+    Option "SWcursor" "true"
+EndSection
+EOF
+'''
 
 
 def audit_delta(before, after, desired):
@@ -86,6 +116,10 @@ def audit_delta(before, after, desired):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-apk", required=True, type=Path)
+    parser.add_argument("--prior-software-prefix", type=Path)
+    parser.add_argument("--prior-software-sha256")
+    parser.add_argument("--software-cursor", action="store_true",
+                        help="Test the modesetting software cursor on the disposable Live image")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--zstd", default=r"C:\msys64\usr\bin\zstd.exe")
     args = parser.parse_args()
@@ -100,8 +134,15 @@ def main():
     from pyfatfs.PyFatFS import PyFatFS
     cpio = load("graphics_cpio", ROOT / "tools/generic-ubuntu/compare-p7-clean-p9.py")
     repack = load("graphics_repack", ROOT / "tools/generic-ubuntu/repack-p7-frame-bridge.py")
-    with zipfile.ZipFile(args.release_apk) as apk:
-        baseline = apk.read(BASE_ASSET)
+    if bool(args.prior_software_prefix) != bool(args.prior_software_sha256):
+        parser.error("Supply both the prior prefix and its SHA-256")
+    if args.prior_software_prefix:
+        baseline = args.prior_software_prefix.read_bytes()
+        if sha(baseline) != args.prior_software_sha256.upper():
+            raise ValueError("Prior software prefix digest mismatch")
+    else:
+        with zipfile.ZipFile(args.release_apk) as apk:
+            baseline = apk.read(BASE_ASSET)
     if len(baseline) != 134217728:
         raise ValueError("Release prefix size mismatch")
     source = output / "release-baseline-prefix.img"
@@ -116,8 +157,16 @@ def main():
     before, _ = cpio.parse_cpio(raw)
     if "autoinstall.yaml" in before:
         raise ValueError("Release source is not Live-only")
+    hook = before[HOOK]
+    if args.prior_software_prefix:
+        if b"90-uavf-software.conf" not in hook or b"uavf-capture-supervisor.py" not in hook:
+            raise ValueError("Prior software prefix is missing its guest staging hook")
+    else:
+        hook = patch_hook(hook)
+    if args.software_cursor:
+        hook = configure_software_cursor(hook)
     desired = {
-        HOOK: patch_hook(before[HOOK]),
+        HOOK: hook,
         "scripts/init-premount/winavf-frame-bridge.py": (GUEST / "winavf-frame-bridge.py").read_bytes(),
         "usr/local/sbin/winavf-frame-bridge": (GUEST / "winavf-frame-bridge.py").read_bytes(),
         "usr/local/sbin/winavf-frame-bridge.py": (GUEST / "winavf-frame-bridge.py").read_bytes(),
@@ -157,7 +206,9 @@ def main():
              "sha256": sha(candidate.read_bytes()), "bytes": candidate.stat().st_size}
     manifest = {"baseline_apk_sha256": RELEASE_SHA, "assets": [entry]}
     (output / "overlay-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    report = {"release_apk_sha256": RELEASE_SHA, "baseline_asset": BASE_ASSET,
+    report = {"release_apk_sha256": RELEASE_SHA,
+              "baseline_asset": ASSET if args.prior_software_prefix else BASE_ASSET,
+              "software_cursor": args.software_cursor,
               "baseline_prefix_sha256": sha(baseline), "candidate": entry,
               "changed_initrd_entries": changed, "unchanged_esp_files": controls,
               "gpt_pre_esp_early_cpio_preserved": True,

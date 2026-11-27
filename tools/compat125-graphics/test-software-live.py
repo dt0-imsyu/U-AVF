@@ -44,6 +44,23 @@ class SoftwareLive(unittest.TestCase):
         with self.assertRaises(ValueError):
             builder.patch_hook(b"unknown release hook")
 
+    def test_cursor_probe_is_scoped_to_virtio_modesetting(self):
+        hook = builder.configure_software_cursor(b"#!/bin/sh\n")
+        self.assertIn(b'MatchDriver "virtio_gpu"', hook)
+        self.assertIn(b'Option "SWcursor" "true"', hook)
+        self.assertIn(b'91-uavf-software-cursor.conf', hook)
+        self.assertNotIn(b"/dev/vda", hook)
+
+    def test_gdm_driver_names_only_a_present_mesa_driver(self):
+        """Forcing llvmpipe where only swrast ships hung Xorg in GL init."""
+        source = (builder.ROOT / "tools/compat125-graphics/build-software-live.py").read_text()
+        hook = source.split("def patch_hook(", 1)[1].split("def audit_delta(", 1)[0]
+        self.assertIn("llvmpipe_dri.so", hook)
+        self.assertIn("swrast_dri.so", hook)
+        self.assertIn("GALLIUM_DRIVER=%s", hook)
+        # A hard-coded llvmpipe assignment must not remain.
+        self.assertNotIn("Environment=GALLIUM_DRIVER=llvmpipe", hook)
+
     def test_software_profile_avoids_protected_paths_and_gdm_restart(self):
         """The control unit runs with ProtectSystem=full; only /run is writable.
 
@@ -138,7 +155,17 @@ class SoftwareLive(unittest.TestCase):
         self.assertFalse(report["desktop_verified"])
         self.assertFalse(report["hardware_tested"])
         self.assertFalse(report["iso_or_user_disks_opened"])
-        self.assertEqual(set(report["changed_initrd_entries"]), builder.WHITELIST)
+        changed = set(report["changed_initrd_entries"])
+        if report["baseline_asset"] == builder.ASSET:
+            allowed = builder.WHITELIST if report.get("software_cursor") else builder.WHITELIST - {builder.HOOK}
+            self.assertLessEqual(changed, allowed)
+            if report.get("software_cursor"):
+                self.assertIn(builder.HOOK, changed)
+            self.assertIn("usr/local/sbin/winavf-frame-bridge.py", changed)
+            self.assertIn("usr/local/sbin/uavf-capture-supervisor.py", changed)
+            self.assertIn("/EFI/EDK2/QEMU_EFI.fd", report["unchanged_esp_files"])
+        else:
+            self.assertEqual(changed, builder.WHITELIST)
 
 
 if __name__ == "__main__":
