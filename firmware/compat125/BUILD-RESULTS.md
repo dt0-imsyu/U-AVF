@@ -76,7 +76,8 @@ aborted or degraded the session:
 | --- | --- | --- |
 | `Guest software profile unavailable: UCTL ... timed out` | The launch path blocked 20 s in `configureGuestGraphics` and created a second `GuestControl`; the guest only reaches UCTL after U-Boot, EDK2 and Linux | Profile applied by the persistent `UbuntuGuestServices` worker after guest readiness |
 | `Ubuntu produced no frame on the fallback display` | 35 s first-frame budget assumed a GPU guest; the CPU-only boot needs about 193 s | `SOFTWARE_RAW_READY_MS = 300_000` |
-| `Software profile: OSError` | The guest helper wrote a GDM drop-in under `/run/systemd/system` and called `systemctl` while `ProtectSystem=full` | Publish only `/run/uavf` state, fall back to `/dev/shm/uavf` |
+| `Software profile: OSError` | The guest helper wrote a GDM drop-in under `/run/systemd/system` and called `systemctl` while `ProtectSystem=full` | Publish only runtime state under `/run/uavf`, falling back to `/dev/shm/uavf` |
+| `X11_ROOT_BLACK` then `CAPTURE_CHILD_TIMEOUT` | The isolated capture child inherited no X11 session, and Mutter draws into the XComposite overlay, not the root | Pass the discovered `DISPLAY`/`XAUTHORITY` environment and read the overlay drawable for CPU capture |
 
 The first delivered frame on this tablet was still the boot/X-root surface, not
 a GNOME desktop. Desktop rendering, input, application launch and stable
