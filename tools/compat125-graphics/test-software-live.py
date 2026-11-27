@@ -65,6 +65,12 @@ class SoftwareLive(unittest.TestCase):
         self.assertIn('capture_supervisor("raw", env=child_env)', bridge)
         self.assertIn('child_env["UAVF_CAPTURE_COMPOSITE_OVERLAY"] = "1"', bridge)
 
+    def test_capture_recovery_never_tears_down_the_display_bridge(self):
+        """A CPU-only session can need minutes before its first drawable."""
+        supervisor = (builder.GUEST / "uavf-capture-supervisor.py").read_text()
+        self.assertNotIn('raise RuntimeError("CAPTURE_RECOVERY_EXHAUSTED', supervisor)
+        self.assertIn("CAPTURE_RECOVERY_WAITING", supervisor)
+
     def test_all_packaged_python_sources_compile(self):
         for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-capture-supervisor.py",
                      "winavf-frame-bridge.py", "uavf-encoded-display.py"):
