@@ -59,6 +59,11 @@ class SoftwareLive(unittest.TestCase):
         bridge = (builder.GUEST / "winavf-frame-bridge.py").read_text()
         self.assertIn("/dev/shm/uavf", bridge)
 
+    def test_isolated_capture_receives_the_x11_session_environment(self):
+        """XAUTHORITY lives in the child process, not in the parent dict."""
+        bridge = (builder.GUEST / "winavf-frame-bridge.py").read_text()
+        self.assertIn('capture_supervisor("raw", env=env)', bridge)
+
     def test_all_packaged_python_sources_compile(self):
         for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-capture-supervisor.py",
                      "winavf-frame-bridge.py", "uavf-encoded-display.py"):

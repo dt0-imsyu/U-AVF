@@ -1411,7 +1411,10 @@ if __name__ == "__main__":
                     print("FRAME_BENCHMARK_MOTION=ENABLED",
                           file=os.sys.stderr, flush=True)
                 if isolated_capture is None:
-                    isolated_capture = capture_supervisor("raw")
+                    # XOpenDisplay reads XAUTHORITY from the child's own
+                    # environment. Without the discovered session the isolated
+                    # worker saw a black root and timed out on every request.
+                    isolated_capture = capture_supervisor("raw", env=env)
                 raw, _stamp = isolated_capture.next_frame(request=True)
                 if len(raw) < 8:
                     raise ValueError("CAPTURE_CHILD_RAW_HEADER")
