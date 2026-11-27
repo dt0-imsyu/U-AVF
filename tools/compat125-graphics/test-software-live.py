@@ -44,6 +44,19 @@ class SoftwareLive(unittest.TestCase):
         with self.assertRaises(ValueError):
             builder.patch_hook(b"unknown release hook")
 
+    def test_software_profile_avoids_protected_paths_and_gdm_restart(self):
+        """The control unit runs with ProtectSystem=full; only /run is writable.
+
+        The Live image already uses GDM on X11, so restarting it was both
+        unnecessary and the reason every request failed with OSError.
+        """
+        source = (builder.GUEST / "uavf-graphics-profile.py").read_text()
+        code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+        for forbidden in ("/run/systemd/system", "/etc/X11", "systemctl"):
+            self.assertNotIn(forbidden, code)
+        self.assertIn("/run/uavf/graphics-profile.json", code)
+        self.assertIn("software-x11", code)
+
     def test_all_packaged_python_sources_compile(self):
         for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-capture-supervisor.py",
                      "winavf-frame-bridge.py", "uavf-encoded-display.py"):

@@ -44,7 +44,9 @@ public final class UbuntuLiveMedia {
         VIRGL_LINUX_FIRST(VIRGL, "p7-platform-prefix-virgl-gbm-linux-first-cu120-xdamage-composite-overlay.img",
                 "FE451CA13834DC5EDE3096EDC3AF1EF2894BFDECAA7801CED9E69EDB07447858", ""),
         ENCODED(VIRGL, "uavf-live-encoded-geometry-prefix.img",
-                "E6A2AEA957CE0871EC28FE73D2781FC560CCAB3FE9EE0E62ADC1B28645D73A49", "");
+                "E6A2AEA957CE0871EC28FE73D2781FC560CCAB3FE9EE0E62ADC1B28645D73A49", ""),
+        SOFTWARE_X11("uavf-compat125-software-live.img", "uavf-compat125-software-live.ready",
+                "uavf-compat125-software-x11-prefix.img", "64CD007441B6F2555BE247AE02306F96DE1B88A5AE54B8BF0F73163B9F746F24", "");
 
         private final String diskName;
         private final String markerName;
@@ -64,6 +66,7 @@ public final class UbuntuLiveMedia {
 
         public String asset() { return prefix.asset(); }
         public String prefixSha() { return prefix.sha(); }
+        public String markerName() { return markerName; }
 
         public String expectedDiskDigest() {
             return diskSha.isEmpty() ? "COMPONENT_HASHES" : diskSha;

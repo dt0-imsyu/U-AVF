@@ -36,9 +36,9 @@ final class UbuntuDisplaySession {
     private static final long ENCODED_HANDOFF_MS = 10_000;
     private static final long RAW_READY_MS = 35_000;
     // A CPU-only guest boots U-Boot, EDK2 and Linux before the X11 bridge exists.
-    // Reaching the first frame there routinely takes well over a minute, so the
+    // The measured first frame on this tablet arrived after roughly 193 s, so the
     // GPU-profile budget must not abort a healthy software session.
-    private static final long SOFTWARE_RAW_READY_MS = 180_000;
+    private static final long SOFTWARE_RAW_READY_MS = 300_000;
     private final Activity activity;
     private final Handler ui;
     private final SharedPreferences preferences;
