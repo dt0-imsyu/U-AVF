@@ -46,7 +46,7 @@ public final class UbuntuLiveMedia {
         ENCODED(VIRGL, "uavf-live-encoded-geometry-prefix.img",
                 "E6A2AEA957CE0871EC28FE73D2781FC560CCAB3FE9EE0E62ADC1B28645D73A49", ""),
         SOFTWARE_X11("uavf-compat125-software-live.img", "uavf-compat125-software-live.ready",
-                "uavf-compat125-software-x11-prefix.img", "64CD007441B6F2555BE247AE02306F96DE1B88A5AE54B8BF0F73163B9F746F24", "");
+                "uavf-compat125-software-x11-prefix.img", "C31DF021F6CADED27BB47FC7D29C0A15128C9E0AC22B53B7D6BA19AB7051D5D5", "");
 
         private final String diskName;
         private final String markerName;

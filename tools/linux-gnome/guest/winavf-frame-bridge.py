@@ -11,8 +11,30 @@ import shutil
 import threading
 import pwd
 import socket
+import json
+import importlib.util
+from pathlib import Path
 
 _CAPTURE_BACKEND_LOGGED = set()
+
+
+def software_profile_selected():
+    # /run is preferred; the control unit may only be able to publish to /dev/shm.
+    for directory in ("/run/uavf", "/dev/shm/uavf"):
+        try:
+            if json.loads(Path(directory, "graphics-profile.json").read_text()).get("profile") == "software-x11":
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def capture_supervisor(mode, **options):
+    spec = importlib.util.spec_from_file_location(
+        "uavf_capture_supervisor", Path(__file__).resolve().with_name("uavf-capture-supervisor.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.CaptureProcess(mode, **options)
 
 def find_display(verbose=False, *, allow_greeter=False):
     # Match a logged-in X11 compositor to its GDM Xorg launcher, not to a
@@ -1343,8 +1365,8 @@ if __name__ == "__main__":
         direct_x11_capture and
         os.environ.get("UAVF_CAPTURE_X11_DAMAGE", "0") == "1")
     motion_pattern = None
-    direct_encoder = (DeltaEncoder() if direct_x11_capture and
-                      not x11_damage_capture else None)
+    direct_encoder = DeltaEncoder()
+    isolated_capture = None
     damage_capture = None
     overlay_capture = (os.environ.get("UAVF_XDAMAGE_SOURCE", "ROOT_TREE") ==
                        "COMPOSITE_OVERLAY")
@@ -1369,6 +1391,14 @@ if __name__ == "__main__":
     while True:
         try:
             begin = time.monotonic()
+            # UCTL may select software after this socket was accepted.
+            if software_profile_selected() and not direct_x11_capture:
+                if rfb is not None:
+                    rfb.sock.close()
+                    rfb = None
+                direct_x11_capture = True
+                print("GRAPHICS_PROFILE=software-x11 TRANSPORT=WAVF_RAW CAPTURE=ISOLATED_X11",
+                      file=os.sys.stderr, flush=True)
             if direct_x11_capture:
                 env = find_display(sequence == 1, allow_greeter=True)
                 if env is None or not env.get("DISPLAY"):
@@ -1380,7 +1410,16 @@ if __name__ == "__main__":
                                      name="uavf-frame-benchmark-motion").start()
                     print("FRAME_BENCHMARK_MOTION=ENABLED",
                           file=os.sys.stderr, flush=True)
-                width, height, pixels = capture_x11(env)
+                if isolated_capture is None:
+                    isolated_capture = capture_supervisor("raw")
+                raw, _stamp = isolated_capture.next_frame(request=True)
+                if len(raw) < 8:
+                    raise ValueError("CAPTURE_CHILD_RAW_HEADER")
+                width, height = struct.unpack_from("<II", raw)
+                pixels = raw[8:]
+                if not (0 < width <= 4096 and 0 < height <= 4096
+                        and len(pixels) == width * height * 4):
+                    raise ValueError("CAPTURE_CHILD_RAW_GEOMETRY")
                 packet = direct_encoder.encode(width, height, pixels, sequence)
                 captured = time.monotonic()
                 computed = time.monotonic()
@@ -1416,6 +1455,8 @@ if __name__ == "__main__":
                 sequence += 1
             last_error = None
         except Exception as error:
+            if "CAPTURE_RECOVERY_EXHAUSTED" in str(error):
+                raise
             if rfb is not None:
                 rfb.sock.close()
                 rfb = None

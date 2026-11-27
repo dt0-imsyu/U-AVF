@@ -49,9 +49,39 @@ Samsung configuration only, not Windows, iQOO or desktop qualification.
 The working source subsequently adds a bound check for short FDT node names;
 that small change passed ASan/UBSan tests but is not in the above tested FD.
 
+With the host console-reader cancellation fix, version code 24
+(`1.2.5-platform-stopfix`, APK SHA-256
+`D778FAE4563F7BBC584AD9AEC7DEC90430B4090F8FC68C7F7EED0904FDAF51E2`)
+completed the same candidate's full disposable-VM cycle:
+`AVF_STATUS=COMPATIBLE`, kernel/memory/storage/vsock verified,
+`SHUTDOWN=PASS` and `RESTART=PASS` with the persisted witness.
+Evidence: `build-logs/stopfix24-report.txt` and `stopfix24-console.txt`
+(33,161 bytes). This does not qualify any desktop or Windows workload.
+
 `MEM_AUDIT` and other strings in an FD prove that logging code is packaged,
 not that a device executed it. Similarly, valid FV checksums and complete
 module inventories do not prove module initialization.
+
+## Software X11 Live path (in progress)
+
+The software X11 profile is a temporary Live session; installed media is still
+rejected. On the Samsung tablet the corrected launch path reached
+`DISPLAY_ATTACH_REQUESTED` without `LAUNCH_FAILED`, and the frame receiver
+reported `FRAME_TRANSPORT_TO_ANDROID_PASS` with `firstFrame=DECODED_FOR_PRESENTATION`.
+
+Three defects were found and fixed along the way, each of which had previously
+aborted or degraded the session:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Guest software profile unavailable: UCTL ... timed out` | The launch path blocked 20 s in `configureGuestGraphics` and created a second `GuestControl`; the guest only reaches UCTL after U-Boot, EDK2 and Linux | Profile applied by the persistent `UbuntuGuestServices` worker after guest readiness |
+| `Ubuntu produced no frame on the fallback display` | 35 s first-frame budget assumed a GPU guest; the CPU-only boot needs about 193 s | `SOFTWARE_RAW_READY_MS = 300_000` |
+| `Software profile: OSError` | The guest helper wrote a GDM drop-in under `/run/systemd/system` and called `systemctl` while `ProtectSystem=full` | Publish only `/run/uavf` state, fall back to `/dev/shm/uavf` |
+
+The first delivered frame on this tablet was still the boot/X-root surface, not
+a GNOME desktop. Desktop rendering, input, application launch and stable
+redraw remain **NOT_TESTED**.
+
 
 The memory-parser changes remain experimental: accepting reservations without
 reserving them in the UEFI memory map is not a demonstrated correctness fix.

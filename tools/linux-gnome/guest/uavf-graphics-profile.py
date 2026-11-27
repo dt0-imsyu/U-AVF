@@ -4,29 +4,46 @@ import json
 import os
 from pathlib import Path
 
-STATE = Path("/run/uavf/graphics-profile.json")
-# The Live image already runs GDM on X11 (winavf-xvnc shares that session), so
-# selecting the CPU renderer must not restart GDM. It also must not write to
-# /run/systemd/system: the control unit runs with ProtectSystem=full and that
-# write made every request fail with OSError before the state file existed.
-SELECTION = Path("/run/uavf/software-x11.selected")
+# The control unit runs with ProtectSystem=full. /run is expected to be
+# writable, but the Live mount namespace has already refused it once, so the
+# state falls back to /dev/shm. The frame bridge reads both locations.
+CANDIDATES = (Path("/run/uavf"), Path("/dev/shm/uavf"))
+NAME = "graphics-profile.json"
+
+
+def published():
+    for directory in CANDIDATES:
+        state = directory / NAME
+        try:
+            if state.is_file() and json.loads(state.read_text()).get("profile") == "software-x11":
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def publish(payload):
+    failures = []
+    for directory in CANDIDATES:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            temporary = directory / (NAME + ".tmp")
+            temporary.write_text(json.dumps(payload))
+            temporary.replace(directory / NAME)
+            return None
+        except OSError as error:
+            failures.append("%s:%s" % (directory, error.strerror or type(error).__name__))
+    raise OSError("; ".join(failures) or "no writable state directory")
 
 
 def select_software():
     if os.geteuid() != 0:
         return {"ok": False, "error": "Software profile requires root control service"}
-    if STATE.is_file():
-        state = json.loads(STATE.read_text())
-        if state.get("profile") == "software-x11":
-            return {"ok": True, "graphics_profile": "software-x11", "desktop_verified": False}
+    if published():
+        return {"ok": True, "graphics_profile": "software-x11", "desktop_verified": False}
     # Published before the frame bridge checks it: the bridge switches to the
-    # isolated X11 capture on its next frame, and it never re-reads a stale state.
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"profile": "software-x11", "transport": "raw-rfb"}))
-    temporary.replace(STATE)
-    SELECTION.parent.mkdir(parents=True, exist_ok=True)
-    SELECTION.write_text("LIBGL_ALWAYS_SOFTWARE=1\nGALLIUM_DRIVER=llvmpipe\n")
+    # isolated X11 capture on its next frame instead of keeping the boot frame.
+    publish({"profile": "software-x11", "transport": "raw-rfb"})
     return {"ok": True, "graphics_profile": "software-x11", "desktop_verified": False}
 
 
@@ -37,4 +54,4 @@ def handle(request):
     try:
         return select_software()
     except (OSError, ValueError) as error:
-        return {"ok": False, "error": "Software profile: " + type(error).__name__}
+        return {"ok": False, "error": "Software profile: " + str(error)}

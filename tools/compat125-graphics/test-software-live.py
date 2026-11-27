@@ -54,8 +54,10 @@ class SoftwareLive(unittest.TestCase):
         code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
         for forbidden in ("/run/systemd/system", "/etc/X11", "systemctl"):
             self.assertNotIn(forbidden, code)
-        self.assertIn("/run/uavf/graphics-profile.json", code)
+        self.assertIn("/dev/shm/uavf", code)
         self.assertIn("software-x11", code)
+        bridge = (builder.GUEST / "winavf-frame-bridge.py").read_text()
+        self.assertIn("/dev/shm/uavf", bridge)
 
     def test_all_packaged_python_sources_compile(self):
         for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-capture-supervisor.py",
