@@ -2,6 +2,11 @@
 
 [English](#english) · [Русский](#русский) · [Releases](https://github.com/dt0-imsyu/U-AVF/releases)
 
+> [!NOTE]
+> ENG: We're aware of compatibility issues on some devices. Version 1.2.5 is in development and will include an updated UEFI to support more devices. We're aiming to release it as soon as possible.
+>
+> RU: Мы знаем о проблемах совместимости на некоторых устройствах. Сейчас мы работаем над версией 1.2.5 с обновлённой UEFI для поддержки большего числа устройств и постараемся выпустить её как можно скорее.
+
 ## English
 
 <img src="docs/screenshots/home.jpg" alt="U-AVF home screen with Ubuntu and Windows workspace cards" width="100%">
