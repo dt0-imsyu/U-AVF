@@ -23,9 +23,9 @@ final class DiagnosticVmConfig {
         Object vm = AvfCapabilities.type(vmType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
         set(vm, "setProtectedVm", boolean.class, false);
         set(vm, "setMemoryBytes", long.class, 4L << 30);
-        set(vm, "setCpuTopology", int.class, vmType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
-        set(vm, "setDebugLevel", int.class, 1);
-        set(vm, "setConsoleInputDevice", String.class, "ttyS0");
+        AvfConfigAdapter.configureTopology(vm, vmType, AvfLaunchProfile.ONE_CPU);
+        AvfCapabilities.optional(vm, "setDebugLevel", int.class, 1);
+        AvfConfigAdapter.configureUart(vm);
         set(vm, "setVmOutputCaptured", boolean.class, true);
         set(vm, "setVmConsoleInputSupported", boolean.class, true);
         set(vm, "setCustomImageConfig", imageType, image);

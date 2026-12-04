@@ -60,6 +60,8 @@ final class AvfCompatibilityProbe {
     private boolean cleanupSafe = true;
     private DiagnosticRun diagnostics = new DiagnosticRun();
     private long requestedMemory;
+    private AvfCapabilities.Failure apiFailure;
+    AvfCapabilities.Failure apiFailure() { return apiFailure; }
     private long verifiedRequestedMemory;
     private boolean directKernel;
     private File directKernelFile, directInitrdFile;
@@ -249,20 +251,28 @@ final class AvfCompatibilityProbe {
             }
             Object config = configuration(wrapper, boot);
             creationAttempted = true;
-            vm = manager.getClass().getMethod("create", String.class, config.getClass())
-                    .invoke(manager, VM_NAME, config);
+            vm = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(manager.getClass(),
+                    "create", String.class, config.getClass()), manager, VM_NAME, config);
             created = true;
             diagnostics.record(Stage.VM_CREATE, Status.PASS, "VM_CREATED",
                     "Disposable " + (directKernel ? "direct-kernel localization" : "UEFI")
                             + " probe created; requested memory=" + requestedMemory + " cpu=ONE_CPU.");
-            serial = (InputStream)invoke(vm, "getConsoleOutput");
+            try {
+                serial = (InputStream)invoke(vm, "getConsoleOutput");
+                if (serial == null) throw new IOException("AVF returned no UART output stream");
+            } catch (Exception uartFailure) {
+                diagnostics.record(Stage.LINUX_USERSPACE, Status.UNSUPPORTED, "UART_UNAVAILABLE",
+                        description(uartFailure));
+                startGuest(vm);
+                throw uartFailure;
+            }
             final InputStream reader = serial;
             consoleReadCancelled = false;
             Thread thread = new Thread(() -> readConsole(reader), "UAVF-compat-console");
             consoleThread = thread;
             thread.setDaemon(true);
             thread.start();
-            invoke(vm, "run");
+            startGuest(vm);
             long deadline = SystemClock.elapsedRealtime() + 95_000;
             long nextObservation = 0;
             var liveEvidence = new DiagnosticRun(java.time.Instant.now(), (stage, result) -> {
@@ -296,9 +306,15 @@ final class AvfCompatibilityProbe {
                         : "The compatibility kernel did not reach its init marker.");
             }
 
-            ByteBuffer response = exchange(vm, nonce, observed("UAVF_COMPAT_IO_V1"),
+            ByteBuffer response;
+            try {
+                response = exchange(vm, nonce, observed("UAVF_COMPAT_IO_V1"),
                     observed("UAVF_COMPAT_RENDERER_V1"), observed("UAVF_COMPAT_SOFTPIPE_V1"),
                     observed("UAVF_COMPAT_AVC_V1"));
+            } catch (Exception vsockFailure) {
+                diagnostics.record(Stage.VSOCK, Status.FAIL, "VSOCK_UNAVAILABLE", description(vsockFailure));
+                throw vsockFailure;
+            }
             if (response.getInt() != 0x31434155)
                 throw new IOException("Unexpected vsock response signature.");
             int flags = response.getInt();
@@ -400,6 +416,7 @@ final class AvfCompatibilityProbe {
             status = booted && !observed("UAVF_COMPAT_MODULE_ERROR")
                     ? CompatibilityStatus.NEEDS_WORK : CompatibilityStatus.INSUFFICIENT_DATA;
             details = description(error);
+            if (error instanceof AvfCapabilities.Failure failure && apiFailure == null) apiFailure = failure;
             if (!created) {
                 String code = error instanceof AvfCapabilities.Failure failure
                         ? failure.kind.name() : "CREATE_OR_CONFIGURATION_ERROR";
@@ -471,9 +488,9 @@ final class AvfCompatibilityProbe {
         AvfConfigAdapter.addDisk(custom, disk, boot, false);
 
         Object builder = AvfConfigAdapter.vmBuilder(context, requestedMemory, "CPU_TOPOLOGY_ONE_CPU");
-        invoke(builder, "setDebugLevel", int.class, 1);
-        invoke(builder, "setVmOutputCaptured", boolean.class, true);
-        invoke(builder, "setConsoleInputDevice", String.class, "ttyS0");
+        AvfCapabilities.optional(builder, "setDebugLevel", int.class, 1);
+        AvfCapabilities.optional(builder, "setVmOutputCaptured", boolean.class, true);
+        AvfConfigAdapter.configureUart(builder);
         invoke(builder, "setCustomImageConfig", image, invoke(custom, "build"));
         return invoke(builder, "build");
     }
@@ -860,11 +877,20 @@ final class AvfCompatibilityProbe {
     }
 
     private static Object invoke(Object object, String name) throws Exception {
-        return object.getClass().getMethod(name).invoke(object);
+        return AvfCapabilities.required(object, name);
     }
 
     private static Object invoke(Object object, String name, Class<?> type, Object value) throws Exception {
-        return object.getClass().getMethod(name, type).invoke(object, value);
+        return AvfCapabilities.required(object, name, type, value);
+    }
+
+    private void startGuest(Object vm) throws Exception {
+        try {
+            invoke(vm, "run");
+        } catch (Exception error) {
+            diagnostics.record(Stage.LINUX_KERNEL, Status.FAIL, "AVF_START_FAILED", description(error));
+            throw error;
+        }
     }
 
     private static String description(Throwable error) {

@@ -140,6 +140,27 @@ def main():
         failureCodes='h264_transport:AVC_DECODE_PROOF_FAILED',
         failureContext=dict(stage='h264_transport', code='AVC_DECODE_PROOF_FAILED'))
     expect('DIRECT_DEVICE_RUN', commit([create(direct, avc_failure, True)], token), 200)
+    snapshot_hash = 'c' * 64
+    snapshot_path = f'/avf_api_snapshots/{snapshot_hash}/installations/{owner}'
+    inventory = dict(owner=owner, hash=snapshot_hash, jarSha256='d' * 64, moduleVersion='36/16',
+                     inventory='AVF methods')
+    snapshot_run = direct.replace(test, third)
+    api_failure = dict(avc_failure, testId=third, avfSnapshotHash=snapshot_hash,
+                       avfApiFailure={'class': 'android.system.virtualmachine.VirtualMachineConfig$Builder',
+                                      'method': 'setConsoleInputDevice', 'signature': '(java.lang.String)',
+                                      'overloads': '(int):void', 'exception': 'java.lang.NoSuchMethodException'})
+    run_write = create(snapshot_run, api_failure, True)
+    snapshot_write = create(snapshot_path, inventory, False)
+    del snapshot_write["currentDocument"]
+    expect('AVF_SNAPSHOT_MUST_EXIST', commit([run_write], token), 403)
+    expect('AVF_SNAPSHOT_OTHER_OWNER', commit([snapshot_write], other), 403)
+    expect('AVF_SNAPSHOT_NO_RAW_JAR', commit([create(snapshot_path, dict(inventory, jar='raw'), False)], token), 403)
+    expect('AVF_SNAPSHOT_ATOMIC_REPORT', commit([snapshot_write, run_write], token), 200)
+    expect('AVF_SNAPSHOT_IDEMPOTENT', commit([snapshot_write], token), 200)
+    altered = copy.deepcopy(snapshot_write)
+    altered['update']['fields']['inventory']['stringValue'] = 'altered'
+    expect('AVF_SNAPSHOT_IMMUTABLE', commit([altered], token), 403)
+    expect('AVF_SNAPSHOT_PRIVATE', request(FIRESTORE + snapshot_path, token), 403)
     expect('DIRECT_DEVICE_RUN_OWNER_GET', request(FIRESTORE + direct, token), 200)
     expect('DIRECT_DEVICE_RUN_OTHER_GET', request(FIRESTORE + direct, other), 403)
     expect('DIRECT_DEVICE_RUN_WRONG_MODEL', commit([create(direct.replace('/tablet/', '/other/'), failure, True)], token), 403)

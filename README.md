@@ -1,4 +1,4 @@
-# U-AVF 1.2.5
+# U-AVF 1.2.6
 
 [Releases](https://github.com/dt0-imsyu/U-AVF/releases) · [Report a bug / Сообщить об ошибке](https://github.com/dt0-imsyu/U-AVF/issues)
 

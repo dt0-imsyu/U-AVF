@@ -1,6 +1,6 @@
 # U-AVF privacy notice
 
-**Updated:** December 3, 2026 · **Version:** U-AVF 1.2.5 · **Developer:** [dt0-imsyu](https://github.com/dt0-imsyu)
+**Updated:** December 4, 2026 · **Version:** U-AVF 1.2.6 · **Developer:** [dt0-imsyu](https://github.com/dt0-imsyu)
 
 For questions, use [GitHub Issues](https://github.com/dt0-imsyu/U-AVF/issues). Please don't post passwords, tokens or private files from your virtual machines there.
 
@@ -28,6 +28,8 @@ A submitted report includes:
 - normalized device manufacturer and model
 - approximate RAM category and CPU count available to the app
 - results of the local AVF checks
+- AVF module version, framework JAR SHA-256 and API signatures visible to diagnostics, when available
+- AVF class, method, expected signature, visible overloads and exception type when an API check fails
 - memory reported by the test VM in whole MiB, or zero if unavailable
 - random test ID and consent/schema versions
 - server submission time

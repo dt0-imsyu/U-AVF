@@ -262,9 +262,41 @@ service cloud.firestore {
     function createDeviceRun(manufacturer, model, deviceId, testId) {
       let data = request.resource.data;
       return shortDeviceOwner(deviceId)
-        && validV3(data, testId, ['failureCodes','failureContext'])
+        && validV3(data, testId, ['failureCodes','failureContext','avfSnapshotHash','avfApiFailure'])
         && validFailureCodes(data) && validFailureContext(data)
+        && validRunSnapshot(data)
         && data.manufacturer == manufacturer && data.model == model;
+    }
+    function sha256(value) {
+      return value is string && value.matches('^[a-f0-9]{64}$');
+    }
+    function validRunSnapshot(data) {
+      return (!('avfSnapshotHash' in data) && !('avfApiFailure' in data))
+        || ('avfSnapshotHash' in data && sha256(data.avfSnapshotHash)
+          && existsAfter(/databases/$(database)/documents/avf_api_snapshots/$(data.avfSnapshotHash)/installations/$(request.auth.uid))
+          && (!('avfApiFailure' in data) || validAvfApiFailure(data.avfApiFailure)));
+    }
+    function validAvfApiFailure(data) {
+      let fields = ['class','method','signature','overloads','exception'];
+      return data is map && data.keys().hasAll(fields) && data.keys().hasOnly(fields)
+        && data['class'] is string && data['class'].matches('^android[.]system[.]virtual(machine|izationservice)[.][A-Za-z0-9.$]{1,100}$')
+        && data.method is string && data.method.matches('^[A-Za-z0-9_$]{1,64}$')
+        && data.signature is string && data.signature.size() <= 512
+        && data.overloads is string && data.overloads.size() <= 2048
+        && data.exception is string && data.exception.matches('^[A-Za-z0-9.$]{1,128}$');
+    }
+    function validAvfSnapshot(data, hash, owner) {
+      let fields = ['hash','owner','jarSha256','moduleVersion','inventory'];
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields)
+        && sha256(hash) && data.hash == hash && data.owner == owner
+        && (data.jarSha256 == '' || sha256(data.jarSha256))
+        && data.moduleVersion is string && data.moduleVersion.size() <= 96
+        && data.inventory is string && data.inventory.size() > 0 && data.inventory.size() <= 131072;
+    }
+    match /avf_api_snapshots/{hash}/installations/{owner} {
+      allow create: if anonymousOwner(owner) && validAvfSnapshot(request.resource.data, hash, owner);
+      allow update: if anonymousOwner(owner) && request.resource.data == resource.data;
+      allow read, delete: if false;
     }
     function createDeviceError(manufacturer, model, deviceId, reportId) {
       return shortDeviceOwner(deviceId) && deviceFamily(manufacturer, model)
