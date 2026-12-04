@@ -8,3 +8,5 @@
 - Fixes for Ubuntu login input, display recovery, and workspace cleanup.
 
 For installation instructions, requirements and known issues, see the [README](https://github.com/dt0-imsyu/U-AVF/blob/main/README.md).
+
+Some existing VMs may stop working after updating to this version. If a VM no longer starts, back up any files you need and reinstall the guest OS.
