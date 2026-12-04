@@ -1,6 +1,6 @@
 # U-AVF privacy notice
 
-**Updated:** November 22, 2026 · **Version:** U-AVF 1.2 · **Developer:** [dt0-imsyu](https://github.com/dt0-imsyu)
+**Updated:** December 3, 2026 · **Version:** U-AVF 1.2.5 · **Developer:** [dt0-imsyu](https://github.com/dt0-imsyu)
 
 For questions, use [GitHub Issues](https://github.com/dt0-imsyu/U-AVF/issues). Please don't post passwords, tokens or private files from your virtual machines there.
 
@@ -38,7 +38,15 @@ Reports are not designed to contain passwords, clipboard text, guest files, scre
 
 The developer can read and manage submitted reports in Firebase. The app can submit reports for its own anonymous account and read its own delivery confirmations. Testing and VM operation do not depend on sharing.
 
-**Retention and deletion:** Reports are grouped by device manufacturer, model and configuration. There is currently no automatic expiry and no in-app option to delete reports already sent. Choosing **Continue without sharing** prevents the current test report from being uploaded; it does not remove earlier reports or the Firebase account.
+**Retention and deletion.** Reports are grouped by manufacturer, model and anonymous installation ID. There is currently no automatic expiry and no in-app deletion of submitted reports. Turning sharing off prevents future compatibility report uploads. Earlier reports and the Firebase account remain.
+
+## Diagnostic details and error reports
+
+A compatibility report can include the Android build fingerprint hash, individual diagnostic outcomes and the measured compatibility profile. If a check fails, the report may include the stage and error code, exception class, AVF operation and requested VM memory.
+
+If you choose **Report and exit** on an error screen, U-AVF sends the guest OS, operation, error category, app version, Android API level and a numeric status when available. The error is linked to your latest submitted compatibility report, or to the same anonymous installation if you have no submitted report. Technical logs stay on the device unless you export and share them yourself.
+
+U-AVF keeps disk-space errors on the device.
 
 ## Other apps and guest operating systems
 
@@ -46,7 +54,7 @@ Ubuntu, Windows and any software you install inside them have their own privacy 
 
 ## Русский
 
-**Обновлено:** 22 ноября 2026 г. · **Версия:** U-AVF 1.2 · **Разработчик:** [dt0-imsyu](https://github.com/dt0-imsyu)
+**Обновлено:** 3 декабря 2026 г. · **Версия:** U-AVF 1.2.5 · **Разработчик:** [dt0-imsyu](https://github.com/dt0-imsyu)
 
 По вопросам конфиденциальности можно написать в [GitHub Issues](https://github.com/dt0-imsyu/U-AVF/issues). Не публикуйте там пароли, токены и личные файлы виртуальных машин.
 
@@ -84,7 +92,15 @@ Firebase связывает отчёт с **постоянным идентиф�
 
 Разработчик может просматривать и обрабатывать отправленные отчёты в Firebase. Приложение может отправлять отчёты от своего анонимного аккаунта и получать подтверждения доставки. Отправка не обязательна для работы VM и самой проверки совместимости.
 
-**Хранение и удаление:** Отчёты группируются по производителю, модели и конфигурации устройства. Сейчас нет автоматического срока удаления и функции удаления ранее отправленных отчётов из приложения. Кнопка **«Продолжить без отправки»** отключает загрузку текущего отчёта, но не удаляет прошлые отчёты и аккаунт Firebase.
+**Хранение и удаление.** Отчёты сгруппированы по производителю, модели и анонимному идентификатору установки. Сейчас нет автоматического удаления по сроку и функции удаления отправленных отчётов из приложения. Если отключить отправку, новые отчёты о совместимости отправляться не будут. Ранее отправленные отчёты и аккаунт Firebase сохранятся.
+
+### Подробности диагностики и отчёты об ошибках
+
+В отчёт о совместимости могут входить хеш идентификатора сборки Android, результаты отдельных проверок и измеренные параметры профиля совместимости. При сбое в отчёт могут войти этап и код ошибки, класс исключения, операция AVF и запрошенный объём памяти VM.
+
+Если на экране ошибки нажать **«Сообщить и выйти»**, U-AVF отправит гостевую ОС, действие, категорию ошибки, версию приложения, уровень Android API и числовой код, если он доступен. Ошибка привязывается к последнему отправленному отчёту о совместимости. Если отчётов ещё нет, ошибка привязывается к анонимному идентификатору установки. Технические журналы остаются на устройстве, пока вы сами их не экспортируете и не отправите.
+
+Ошибки нехватки места остаются на устройстве.
 
 ### Другие приложения и гостевые системы
 

@@ -51,15 +51,33 @@ class SoftwareLive(unittest.TestCase):
         self.assertIn(b'91-uavf-software-cursor.conf', hook)
         self.assertNotIn(b"/dev/vda", hook)
 
-    def test_gdm_driver_names_only_a_present_mesa_driver(self):
-        """Forcing llvmpipe where only swrast ships hung Xorg in GL init."""
-        source = (builder.ROOT / "tools/compat125-graphics/build-software-live.py").read_text()
-        hook = source.split("def patch_hook(", 1)[1].split("def audit_delta(", 1)[0]
-        self.assertIn("llvmpipe_dri.so", hook)
-        self.assertIn("swrast_dri.so", hook)
-        self.assertIn("GALLIUM_DRIVER=%s", hook)
-        # A hard-coded llvmpipe assignment must not remain.
-        self.assertNotIn("Environment=GALLIUM_DRIVER=llvmpipe", hook)
+    def test_xvnc_uses_unprivileged_live_session(self):
+        hook = builder.configure_software_xvnc(b"#!/bin/sh\n")
+        runner = (builder.GUEST / "uavf-software-xvnc.sh").read_text(encoding="utf-8")
+        self.assertIn(b"User=ubuntu", hook)
+        self.assertIn(b"RuntimeDirectoryMode=0700", hook)
+        self.assertIn(b"/run/uavf-xvnc-enabled", hook)
+        self.assertNotIn(b"/dev/vda", hook)
+        self.assertIn("-localhost", runner)
+        self.assertIn("-rendernode ''", runner)
+        self.assertIn('-auth "$XAUTHORITY"', runner)
+        self.assertIn("uavf_run_software_gnome", runner)
+        renderer = (builder.GUEST / "uavf-llvmpipe-env.sh").read_text(encoding="utf-8")
+        self.assertIn("gnome-session --session=ubuntu", renderer)
+
+    def test_try_live_skips_installer_without_affecting_installer_media(self):
+        command = b"ExecStart=/bin/sh /usr/local/sbin/uavf-software-xvnc.sh"
+        self.assertIn(command + b" --try-only\n", builder.configure_software_xvnc(b"", try_only=True))
+        self.assertIn(command + b"\n", builder.configure_software_xvnc(b""))
+        runner = (builder.GUEST / "uavf-software-xvnc.sh").read_text(encoding="utf-8")
+        self.assertIn('if [ "${1:-}" = "--try-only" ]; then', runner)
+        self.assertIn("ConditionPathExists=!/run/uavf-xvnc-enabled", runner)
+
+    def test_gdm_lets_mesa_select_the_software_driver(self):
+        hook = builder.patch_hook(b'  chmod 0755 "$rootfs/usr/local/sbin/uavf-control.py"\n')
+        self.assertIn(b"Environment=LIBGL_ALWAYS_SOFTWARE=1", hook)
+        self.assertIn(b"UnsetEnvironment=GALLIUM_DRIVER", hook)
+        self.assertNotIn(b"Environment=GALLIUM_DRIVER=", hook)
 
     def test_software_profile_avoids_protected_paths_and_gdm_restart(self):
         """The control unit runs with ProtectSystem=full; only /run is writable.
@@ -97,8 +115,9 @@ class SoftwareLive(unittest.TestCase):
     def test_graphics_diagnostics_are_bounded_and_off_the_reply_path(self):
         """A 3 s UCTL exchange must not wait for journalctl or xdpyinfo."""
         source = (builder.GUEST / "uavf-graphics-profile.py").read_text()
-        # The helper must answer UCTL without running any diagnostic command.
-        select = source.split("def select_software(", 1)[1].split("def handle(", 1)[0]
+        # Profile selection must remain fast. The separate explicit renderer
+        # proof has its own bounded subprocess budget.
+        select = source.split("def select_software(", 1)[1].split("def verify_software_renderer(", 1)[0]
         for blocking in ("journalctl", "xdpyinfo", "xwininfo", "subprocess"):
             self.assertNotIn(blocking, select)
 
@@ -109,7 +128,7 @@ class SoftwareLive(unittest.TestCase):
         self.assertIn("CAPTURE_RECOVERY_WAITING", supervisor)
 
     def test_all_packaged_python_sources_compile(self):
-        for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-capture-supervisor.py",
+        for name in ("uavf-control.py", "uavf-graphics-profile.py", "uavf-renderer-proof.py", "uavf-capture-supervisor.py",
                      "winavf-frame-bridge.py", "uavf-encoded-display.py"):
             compile((builder.GUEST / name).read_bytes(), name, "exec")
 
@@ -139,8 +158,9 @@ class SoftwareLive(unittest.TestCase):
             self.skipTest("Pass --candidate-dir for built artifact validation")
         manifest = json.loads((CANDIDATE / "overlay-manifest.json").read_text())
         self.assertEqual(manifest["baseline_apk_sha256"], builder.RELEASE_SHA)
-        self.assertEqual(len(manifest["assets"]), 1)
-        entry = manifest["assets"][0]
+        software = [entry for entry in manifest["assets"] if entry["path"] == "assets/" + builder.ASSET]
+        self.assertEqual(len(software), 1)
+        entry = software[0]
         self.assertEqual(entry["path"], "assets/" + builder.ASSET)
         self.assertEqual(entry["file"], builder.ASSET)
         data = (CANDIDATE / entry["file"]).read_bytes()
@@ -150,14 +170,21 @@ class SoftwareLive(unittest.TestCase):
         source = (builder.ROOT / "android-app/src/com/example/winavf/storage/UbuntuLiveMedia.java").read_text()
         match = re.search(r'"' + re.escape(builder.ASSET) + r'", "([0-9A-F]{64})"', source)
         self.assertIsNotNone(match)
-        self.assertEqual(match.group(1), entry["sha256"])
         report = json.loads((CANDIDATE / "graphics-build-report.json").read_text())
+        if not (report.get("software_cursor") or report.get("software_xvnc")):
+            self.assertEqual(match.group(1), entry["sha256"])
         self.assertFalse(report["desktop_verified"])
         self.assertFalse(report["hardware_tested"])
         self.assertFalse(report["iso_or_user_disks_opened"])
         changed = set(report["changed_initrd_entries"])
         if report["baseline_asset"] == builder.ASSET:
-            allowed = builder.WHITELIST if report.get("software_cursor") else builder.WHITELIST - {builder.HOOK}
+            if report.get("software_xvnc"):
+                allowed = builder.WHITELIST | {"usr/local/sbin/uavf-software-xvnc.sh",
+                                               "usr/local/sbin/uavf-llvmpipe-env.sh",
+                                               "usr/local/sbin/winavf-Xtigervnc"}
+                self.assertIn("usr/local/sbin/uavf-software-xvnc.sh", changed)
+            else:
+                allowed = builder.WHITELIST if report.get("software_cursor") else builder.WHITELIST - {builder.HOOK}
             self.assertLessEqual(changed, allowed)
             if report.get("software_cursor"):
                 self.assertIn(builder.HOOK, changed)

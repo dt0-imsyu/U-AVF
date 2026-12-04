@@ -62,7 +62,11 @@ final class IoUtil {
     }
 
     private static long deleteTreeUnchecked(File target, java.util.Set<String> visited) throws IOException {
-        if (!target.exists() && !Files.isSymbolicLink(target.toPath())) return 0L;
+        if (Files.isSymbolicLink(target.toPath())) {
+            Files.deleteIfExists(target.toPath());
+            return 0L;
+        }
+        if (!target.exists()) return 0L;
         File canonical = target.getCanonicalFile();
         if (!visited.add(canonical.getPath())) return 0L;
         long released = 0L;
@@ -71,9 +75,7 @@ final class IoUtil {
             for (File child : children) released += deleteTreeUnchecked(child, visited);
         }
         long length = target.length();
-        if (Files.isSymbolicLink(target.toPath())) {
-            Files.deleteIfExists(target.toPath());
-        } else if (target.isDirectory()) {
+        if (target.isDirectory()) {
             String[] remaining = target.list();
             if (remaining != null && remaining.length > 0) {
                 throw new IOException("Could not empty the workspace directory: " + remaining.length + " entries left");

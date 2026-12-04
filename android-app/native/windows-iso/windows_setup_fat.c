@@ -209,12 +209,26 @@ static int mark_setup_source(void) {
     return result == FR_OK ? closed : result;
 }
 
-int windows_setup_create_source(int iso, int destination, int64_t offset, int64_t length) {
+static int copy_recovery_file(const char *path, struct windows_iso_payload *source, void *state) {
+    if (!strcasecmp(path, "boot") || !strncasecmp(path, "boot/", 5) ||
+        !strcasecmp(path, "efi") || !strncasecmp(path, "efi/", 4) ||
+        !strcasecmp(path, "sources") || !strcasecmp(path, "sources/boot.wim"))
+        return copy_setup_file(path, source, state);
+    return FR_OK;
+}
+
+static int create_source(int iso, int destination, int64_t offset, int64_t length, int repair_fd) {
     struct stat source, target;
     struct windows_iso_info info;
     if (!volume_bounds(destination, offset, length, &target) || fstat(iso, &source) ||
         (source.st_dev == target.st_dev && source.st_ino == target.st_ino) ||
         windows_iso_probe(iso, &info) != WINDOWS_ISO_OK)
+        return FR_INVALID_PARAMETER;
+    const int recovery = repair_fd >= 0;
+    struct stat repair;
+    if (recovery && (fstat(repair_fd, &repair) || !S_ISREG(repair.st_mode) ||
+        repair.st_size <= 0 || repair.st_size > 16384 ||
+        (repair.st_dev == target.st_dev && repair.st_ino == target.st_ino)))
         return FR_INVALID_PARAMETER;
 
     BYTE *buffer = malloc(chunk_bytes);
@@ -236,11 +250,13 @@ int windows_setup_create_source(int iso, int destination, int64_t offset, int64_
     if (result == FR_OK && fat.fs_type != FS_FAT32)
         result = FR_NO_FILESYSTEM;
     if (result == FR_OK)
-        result = windows_iso_walk(iso, copy_setup_file, buffer);
+        result = windows_iso_walk(iso, recovery ? copy_recovery_file : copy_setup_file, buffer);
     if (result == FR_OK)
         result = verify_setup_source(&info);
-    if (result == FR_OK)
+    if (result == FR_OK && !recovery)
         result = mark_setup_source();
+    if (result == FR_OK && recovery)
+        result = write_or_verify(repair_fd, repair.st_size, "/RECOVER.CMD", buffer, 0);
     if (result == FR_OK && fsync(destination))
         result = FR_DISK_ERR;
     f_mount(NULL, "0:", 0);
@@ -308,6 +324,18 @@ JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_writeNewParts(
         JNIEnv *env, jclass clazz, jint output, jlong offset, jlong length, jintArray parts) {
     (void)clazz;
     return write_parts(env, output, offset, length, parts, 0);
+}
+
+int windows_setup_create_source(int iso, int destination, int64_t offset, int64_t length) {
+    return create_source(iso, destination, offset, length, -1);
+}
+
+JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_createRecoverySource(
+        JNIEnv *env, jclass clazz, jint iso, jint output, jlong offset, jlong length, jint command) {
+    (void)env;
+    (void)clazz;
+    if (command < 0) return FR_INVALID_PARAMETER;
+    return create_source(iso, output, offset, length, command);
 }
 
 JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_createSource(
@@ -420,10 +448,8 @@ static int audit_split_headers(void) {
     return FR_OK;
 }
 
-JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_auditFat(
-        JNIEnv *env, jclass clazz, jint input, jlong offset, jlong length,
-        jobject efi, jobject wim) {
-    (void)clazz;
+static int audit_boot_fat(JNIEnv *env, jint input, jlong offset, jlong length,
+                          jobject efi, jobject wim, int require_install_parts) {
     struct stat source;
     if (!efi || !wim || !volume_bounds(input, offset, length, &source)) return -1;
     jclass digest_class = (*env)->FindClass(env, "java/security/MessageDigest");
@@ -441,7 +467,7 @@ JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_auditFat(
     FATFS fat;
     int result = f_mount(&fat, "0:", 1);
     if (result == FR_OK && fat.fs_type != FS_FAT32) result = FR_NO_FILESYSTEM;
-    if (result == FR_OK) result = audit_split_headers();
+    if (result == FR_OK && require_install_parts) result = audit_split_headers();
     if (result == FR_OK) result = digest_file(env, "/EFI/BOOT/BOOTAA64.EFI", efi, update, array, buffer);
     if (result == FR_OK) result = digest_file(env, "/SOURCES/BOOT.WIM", wim, update, array, buffer);
     f_mount(NULL, "0:", 0);
@@ -449,6 +475,18 @@ JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_auditFat(
     pthread_mutex_unlock(&volume_lock);
     free(buffer);
     return result;
+}
+
+JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_auditFat(
+        JNIEnv *env, jclass clazz, jint input, jlong offset, jlong length, jobject efi, jobject wim) {
+    (void)clazz;
+    return audit_boot_fat(env, input, offset, length, efi, wim, 1);
+}
+
+JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_auditRecoveryFat(
+        JNIEnv *env, jclass clazz, jint input, jlong offset, jlong length, jobject efi, jobject wim) {
+    (void)clazz;
+    return audit_boot_fat(env, input, offset, length, efi, wim, 0);
 }
 
 JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_checkInstallTools(

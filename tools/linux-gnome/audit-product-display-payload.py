@@ -10,6 +10,7 @@ from pyfatfs.PyFatFS import PyFatFS
 
 p = argparse.ArgumentParser()
 p.add_argument('prefix', type=Path)
+p.add_argument('--software-installer', action='store_true')
 args = p.parse_args()
 here = Path(__file__).resolve().parent
 m = importlib.machinery.SourceFileLoader('cpio', str(here.parent / 'generic-ubuntu' /
@@ -32,6 +33,7 @@ expected = {
     'usr/local/sbin/uavf-clipboard.socket': 'uavf-clipboard.socket',
     'usr/local/sbin/uavf-clipboard@.service': 'uavf-clipboard@.service',
     'usr/local/sbin/uavf-encoded-display.py': 'uavf-encoded-display.py',
+    'usr/local/sbin/uavf-capture-supervisor.py': 'uavf-capture-supervisor.py',
     'usr/local/sbin/uavf-encoded.socket': 'uavf-encoded.socket',
     'usr/local/sbin/uavf-encoded@.service': 'uavf-encoded@.service',
     'usr/local/sbin/stage-uavf-encoded-runtime.sh': 'stage-uavf-encoded-runtime.sh',
@@ -39,12 +41,29 @@ expected = {
     'usr/local/sbin/uavf-safe-jit.py': 'uavf-safe-jit.py',
 }
 for name, source in expected.items():
-    if files.get(name) != (here / 'guest' / source).read_bytes():
+    source_bytes = (here / 'guest' / source).read_bytes()
+    if args.software_installer and source == '99-winavf-vsock-systemd':
+        software = importlib.machinery.SourceFileLoader(
+            'software_live', str(here.parent/'compat125-graphics/build-software-live.py')).load_module()
+        source_bytes = software.configure_software_xvnc(source_bytes)
+    if files.get(name) != source_bytes:
         raise SystemExit('PRODUCT_RUNTIME_SOURCE_MISMATCH=' + name)
+if args.software_installer:
+    if 'autoinstall.yaml' not in files:
+        raise SystemExit('SOFTWARE_INSTALLER_AUTOINSTALL_MISSING')
+    for name in ('uavf-llvmpipe-env.sh', 'uavf-software-xvnc.sh'):
+        if files.get('usr/local/sbin/' + name) != (here / 'guest' / name).read_bytes():
+            raise SystemExit('SOFTWARE_INSTALLER_SOURCE_MISMATCH=' + name)
+    xvnc = here.parents[1]/'android-app/assets/winavf-Xtigervnc-1.15-arm64'
+    if files.get('usr/local/sbin/winavf-Xtigervnc') != xvnc.read_bytes():
+        raise SystemExit('SOFTWARE_INSTALLER_XVNC_MISMATCH')
+    dummy = files.get('usr/local/sbin/uavf-xorg-dummy-arm64.deb', b'')
+    if hashlib.sha256(dummy).hexdigest() != '4b8fd2fafad07417f9bccb84a5f5f4c4cb60a7f432a5889892daf99d5b7d599e':
+        raise SystemExit('SOFTWARE_INSTALLER_XORG_DUMMY_MISMATCH')
 if files.get('usr/local/sbin/uavf-encoded-capture.py') != (here/'diagnostics/encoded-glx-pbo-probe.py').read_bytes():
     raise SystemExit('PRODUCT_RUNTIME_SOURCE_MISMATCH=encoded-capture')
 import ast
-for name in ('uavf-encoded-display.py','uavf-encoded-capture.py'):
+for name in ('uavf-encoded-display.py','uavf-encoded-capture.py','uavf-capture-supervisor.py'):
     ast.parse(files['usr/local/sbin/'+name].decode())
 for name, digest in {
     'libgstx264.so':'09b86bab85ea78835b0337e659278adc24503fba4b5226a5299cac5a34fa20ce',
@@ -86,4 +105,4 @@ if addon_dir + addon_name in files:
                 raise SystemExit('INSTALLER_MAVK_ARCHIVE_FILE_MISMATCH=' + entry.name)
     print('INSTALLER_MAVK_ARCHIVE=PASS')
 print('PRODUCT_DISPLAY_PAYLOAD_SOURCE_EXACT=PASS')
-print('LIVE_SINGLE_GDM_SESSION=PASS')
+print('SOFTWARE_XVNC_INSTALLER=PASS' if args.software_installer else 'LIVE_SINGLE_GDM_SESSION=PASS')

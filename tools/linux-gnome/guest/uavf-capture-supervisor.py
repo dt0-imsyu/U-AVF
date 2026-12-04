@@ -65,7 +65,7 @@ class CaptureProcess:
         self.reader = threading.Thread(target=read, daemon=True, name="capture-child-reader")
         self.reader.start()
 
-    def next_frame(self, request=False):
+    def next_frame(self, request=False, *, wait_for_recovery=True):
         while True:
             try:
                 if self.child is None:
@@ -82,6 +82,8 @@ class CaptureProcess:
                 return result
             except (OSError, ValueError, TimeoutError, EOFError) as error:
                 self.close()
+                if not wait_for_recovery:
+                    raise
                 if self.restarts >= self.max_restarts:
                     # The graphical session may simply not have drawn yet; a
                     # CPU-only GNOME on llvmpipe needs minutes. Reset the budget
@@ -128,12 +130,14 @@ def worker(mode):
                 "frame_consumer": emit, "stream_stop_event": threading.Event(),
                 "expected_stream_size": size, "damage_sync": True,
                 "async_readback": True, "persistent_stream": True})
-    elif mode == "raw":
+    elif mode in ("raw", "raw-session"):
         spec = importlib.util.spec_from_file_location("frame_bridge", here / "winavf-frame-bridge.py")
         bridge = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bridge)
         while sys.stdin.buffer.read(1):
-            env = bridge.find_display(allow_greeter=True)
+            # The encoded service already discovered the GDM session and
+            # dropped privileges to its owner before starting this worker.
+            env = os.environ if mode == "raw-session" else bridge.find_display(allow_greeter=True)
             if env is None:
                 raise RuntimeError("CAPTURE_SESSION_UNAVAILABLE")
             width, height, pixels = bridge.capture_x11(env)

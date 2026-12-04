@@ -107,6 +107,12 @@ def main():
     # android.jar is required at runtime too: several tests touch Android types
     # in their very first statement.
     classpath = os.pathsep.join([str(classes), str(android_jar)])
+    # android.jar deliberately throws Stub! for Log and Intent. These two pure
+    # host fixtures exercise policy/builder spies, never AVF or real graphics.
+    host_fixtures = work / 'host-fixtures'
+    host_fixtures.mkdir()
+    fixture_sources = sorted(str(p) for p in Path(__file__).with_name('java-fixtures').rglob('*.java'))
+    subprocess.run([javac, '-encoding', 'UTF-8', '-d', str(host_fixtures), *fixture_sources], check=True)
 
     test_classes = sorted(
         p.relative_to(classes).with_suffix('').as_posix().replace('/', '.')
@@ -118,7 +124,8 @@ def main():
         if not extra and name in NEEDS_ARGS:
             skipped.append((name, NEEDS_ARGS[name]))
             continue
-        run = subprocess.run([java, '-cp', classpath, name, *extra],
+        test_classpath = os.pathsep.join([str(host_fixtures), classpath]) if name == 'com.example.winavf.UbuntuGpuPolicyTest' else classpath
+        run = subprocess.run([java, '-cp', test_classpath, name, *extra],
                              capture_output=True, text=True)
         if run.returncode == 0:
             passed.append(name)

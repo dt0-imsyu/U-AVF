@@ -83,6 +83,9 @@ final class WindowsKdSmpBootstrap {
 
     boolean handle(long pc) throws IOException {
         Probe probe = probes.remove(pc);
+        // The EFI callback lives on a page boundary plus 308 bytes.
+        // Other boot breakpoints belong to the loader or kernel handler.
+        if (probe == null && runtime == 0 && (pc & (PAGE - 1)) != 308) return false;
         if (probe == null && runtime != 0 && cpuOnContext == null) return false;
         ByteBuffer registers = kd.context();
         require(registers.getLong(PC) == pc, "stop context PC");
@@ -145,9 +148,16 @@ final class WindowsKdSmpBootstrap {
 
     private void mapRuntime(ByteBuffer registers, long pc) throws IOException {
         long candidate = x(registers, 19), mapped = x(registers, 20);
-        require(candidate >= 0x80000000L && candidate <= 0xffff8000L
-                && (candidate & 4095) == 0 && pc == candidate + 308 && kernelAddress(mapped, PAGE),
-                "EFI runtime callback");
+        if (candidate < 0x80000000L || candidate > 0xffff8000L || (candidate & 4095) != 0) {
+            android.util.Log.w("UAVF-Windows-Setup", "EFI callback rejected: physical=0x"
+                    + Long.toUnsignedString(candidate, 16)
+                    + " pc=0x" + Long.toUnsignedString(pc, 16)
+                    + " virtual=0x" + Long.toUnsignedString(mapped, 16)
+                    + " kernelArmed=" + (symbols != null));
+            require(false, "EFI runtime callback physical allocation");
+        }
+        require(pc == candidate + 308, "EFI runtime callback instruction");
+        require(kernelAddress(mapped, PAGE), "EFI runtime callback virtual mapping");
         var header = littleEndian(kd.read(mapped, 64));
         require(header.getLong(0) == 0x4943535046564155L && header.getLong(8) == 2
                 && header.getLong(16) == candidate && header.getLong(24) == 8

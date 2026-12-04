@@ -87,6 +87,14 @@ final class UbuntuWorkspaceActions {
             return;
         }
         boolean plasma = files.hasAsset(Installer.PLASMA.asset);
+        if (files.hasAsset(Installer.COMPATIBILITY.asset)) {
+            String[] labels = {"Ubuntu · совместимый режим", "GNOME X11 · H.264 / OpenGL",
+                    "GNOME X11 · Mavk (экспериментально)", "KDE Plasma X11 · Mavk"};
+            Installer[] installers = {Installer.COMPATIBILITY, Installer.H264, Installer.MAVK, Installer.PLASMA};
+            ProductDialog.choose(activity, "Рабочий стол Ubuntu", "Для загрузки Plasma нужен интернет.",
+                    plasma ? labels : Arrays.copyOf(labels, 3), 0, index -> launchInstaller(false, installers[index]));
+            return;
+        }
         String[] labels = {"GNOME X11 · H.264 / OpenGL", "GNOME X11 · Mavk (экспериментально)", "KDE Plasma X11 · Mavk"};
         Installer[] installers = {Installer.H264, Installer.MAVK, Installer.PLASMA};
         ProductDialog.choose(activity, "Рабочий стол Ubuntu", "Выберите рабочий стол и графику. Для загрузки Plasma нужен интернет.",
@@ -103,7 +111,7 @@ final class UbuntuWorkspaceActions {
         if (!existing && !storage.disk().exists() && !draft.isEmpty()) {
             preferences.edit().putString("ubuntu_workspace_title", draft).apply();
         }
-        new Thread(() -> start.accept(existing ? Request.START_EXISTING : Request.CREATE, installer),
+        new Thread(() -> start.accept(existing ? Request.REINSTALL : Request.CREATE, installer),
                 "U-AVF-persistent-ubuntu").start();
     }
 
@@ -197,9 +205,9 @@ final class UbuntuWorkspaceActions {
             show.accept("Stop the running VM before deleting its workspace.");
             return;
         }
-        ProductDialog.show(activity, "Delete Ubuntu workspace?",
+        ProductDialog.confirmRemoval(activity, "Delete Ubuntu workspace?",
                 "This permanently deletes U-AVF's persistent Ubuntu workspace disk and installed files. The downloaded official Ubuntu ISO and other app data are kept. This cannot be undone.",
-                "Delete workspace", true, () -> workOnStorage("U-AVF-delete-workspace", "Workspace was not deleted: ", () -> {
+                () -> workOnStorage("U-AVF-delete-workspace", "Workspace was not deleted: ", () -> {
                     storage.delete();
                     onUi(() -> navigate.accept(ProductScreen.MODE_SELECTION));
                     show.accept("Ubuntu workspace deleted. The verified source ISO was kept.");

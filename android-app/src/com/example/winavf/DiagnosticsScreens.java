@@ -105,6 +105,14 @@ final class DiagnosticsScreens {
                 .append("\nBoot and vsock: ").append(UiLanguage.english(guest[0]))
                 .append("\nGraphics: ").append(UiLanguage.english(guest[1]));
         diagnostics.appendToReport(report, windows.diskReady());
+        var windowsRuntime = new java.io.File(activity.getFilesDir(), "windows-setup-runtime");
+        if (new java.io.File(windowsRuntime, "serial.bin").isFile()) {
+            report.append("\n\nLast Windows boot markers\n")
+                    .append(WindowsKdUart.bootEvidence(windowsRuntime));
+        }
+        // History entries are intentionally bounded. Export the complete latest run separately.
+        String latest=preferences.getString("compatibility_execution_report","");
+        if(!latest.isEmpty()) report.append("\n\nLatest complete diagnostic run\n").append(latest);
         return report.toString();
     }
 

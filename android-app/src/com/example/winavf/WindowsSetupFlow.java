@@ -20,6 +20,7 @@ import java.util.function.Consumer;
 
 /** Owns document selection, disk preparation, and the Windows boot decision. */
 final class WindowsSetupFlow {
+    private static final boolean LOCAL_FIRMWARE_CONTROL = false;
     record Workspace(boolean isoAvailable, boolean setupAvailable, boolean isoSelected, boolean diskExists,
                      boolean diskReady, Progress progress) {
         boolean canChooseMedia(boolean vmRunning) {
@@ -119,14 +120,42 @@ final class WindowsSetupFlow {
         }
     }
 
+    boolean handleFirmwareControl(Intent intent, VmLifecycle lifecycle) {
+        if (!LOCAL_FIRMWARE_CONTROL || !intent.getBooleanExtra("apply_windows_test_firmware_control", false)) return false;
+        intent.removeExtra("apply_windows_test_firmware_control");
+        if (vmRunning.getAsBoolean() || VmLifecycle.compatibilityProbeActive() || progress.phase() != null
+                || !lifecycle.beginStorageMutation()) {
+            Log.w("UAVF-Windows-Setup", "Firmware control requires a stopped test workspace");
+            return true;
+        }
+        progress = new Progress(WindowsSetupDisk.Phase.FINALIZING, "");
+        new Thread(() -> {
+            String failure = "";
+            try {
+                File source = new File(activity.getExternalFilesDir(null), "uavf-windows-r11-control.fd");
+                Log.i("UAVF-Windows-Setup", WindowsSetupDisk.applyTestFirmwareControl(activity, source));
+                Log.i("UAVF-Windows-Setup", "Firmware control readback="
+                        + WindowsSetupDisk.firmwareEvidence(WindowsSetupDisk.workspace(activity)));
+            } catch (IOException error) {
+                failure = IoUtil.rootMessage(error);
+                Log.w("UAVF-Windows-Setup", "Firmware control failed", error);
+            } finally {
+                lifecycle.endStorageMutation();
+                progress = new Progress(null, failure);
+                activity.runOnUiThread(refresh);
+            }
+        }, "U-AVF-windows-firmware-control").start();
+        return true;
+    }
+
     void confirmReset(boolean reinstall) {
         if (vmRunning.getAsBoolean() || VmLifecycle.compatibilityProbeActive() || progress.phase() != null) {
             notice("Сначала завершите текущий сеанс VM.");
             return;
         }
-        ProductDialog.show(activity, reinstall ? "Начать заново" : "Удалить воркспейс",
+        ProductDialog.confirmRemoval(activity, reinstall ? "Начать заново" : "Удалить воркспейс",
                 "Виртуальный диск Windows и все данные на нём будут удалены. Исходный ISO сохранится.",
-                reinstall ? "Начать заново и отформатировать" : "Удалить", true, () -> reset(reinstall));
+                () -> reset(reinstall));
     }
 
     private void reset(boolean reinstall) {
@@ -141,6 +170,7 @@ final class WindowsSetupFlow {
                         && !Files.isRegularFile(disk, LinkOption.NOFOLLOW_LINKS)) {
                     throw new IOException("Unexpected Windows workspace path");
                 }
+                WindowsSetupDisk.removeInterruptedPreparation(activity);
                 Files.deleteIfExists(disk);
                 // The runtime directory holds the extracted wrapper, the UART helper
                 // and the KD logs. It survived deletion and kept the space allocated.
@@ -236,6 +266,12 @@ final class WindowsSetupFlow {
 
     private void prepare(Uri iso, WindowsSetupRuntime.Boot selectedBoot) {
         if (iso == null || progress.phase() != null || vmRunning.getAsBoolean()) return;
+        try {
+            AvfCapabilities.windowsPreflight(activity).requireAvailable();
+        } catch (ReflectiveOperationException error) {
+            notice("Windows AVF API unavailable: " + IoUtil.rootMessage(error));
+            return;
+        }
         progress = new Progress(WindowsSetupDisk.Phase.CHECKING, "");
         refresh.run();
         startDiskPreparation(media, iso, selectedBoot);
@@ -289,9 +325,7 @@ final class WindowsSetupFlow {
             return;
         }
         switch (options) {
-            case INSTALLED -> ProductDialog.show(activity, "Windows ARM64",
-                    "Загрузчик установленной Windows проверен. При первом запуске продолжится настройка системы.",
-                    "Запустить", false, () -> boot.accept(WindowsSetupRuntime.Boot.INSTALLED));
+            case INSTALLED -> offerInstalledBoot();
             case PREVIEW_AND_INSTALL -> offerSetup(true);
             case PREVIEW -> offerSetup(false);
             case PENDING_INSTALL -> ProductDialog.show(activity, "Диск Windows сохранён",
@@ -303,6 +337,20 @@ final class WindowsSetupFlow {
             case UNAVAILABLE -> ProductDialog.notice(activity, "Диск Windows подготовлен",
                     "Диск сохранён в U-AVF. Запуск Windows Setup с этого диска пока недоступен.");
         }
+    }
+
+    private void offerInstalledBoot() {
+        String message = "Загрузчик установленной Windows проверен. При первом запуске продолжится настройка системы.";
+        boolean debugBuild = (activity.getApplicationInfo().flags
+                & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        if (debugBuild && media.selectedIso() != null && WindowsSetupDisk.isoSetupAvailable(activity)) {
+            ProductDialog.choose(activity, "Windows ARM64", message,
+                    new String[]{"Запустить", "Открыть WinPE (тест)"}, 0, choice ->
+                            boot.accept(choice == 0 ? WindowsSetupRuntime.Boot.INSTALLED : WindowsSetupRuntime.Boot.RECOVERY));
+            return;
+        }
+        ProductDialog.show(activity, "Windows ARM64", message,
+                "Запустить", false, () -> boot.accept(WindowsSetupRuntime.Boot.INSTALLED));
     }
 
     private void offerSetup(boolean guided) {

@@ -20,7 +20,11 @@ import java.util.zip.ZipInputStream;
 final class WindowsIsoBootRuntime {
     static final String ASSET = "windows-setup/iso-boot-runtime.zip";
     static final String EFI_SHA = "359DED6E811F23B011566938B6F3CC8A01DF480D5E8225A320FEFE357CD98E3A";
-    private static final String FIRMWARE_SHA = "9ED3DD035116A39FEAC7C79A9C0C9AC640EA222D499A8EC3B1C6FCEE1ADFE72F";
+    static final String FIRMWARE_SHA = "9ED3DD035116A39FEAC7C79A9C0C9AC640EA222D499A8EC3B1C6FCEE1ADFE72F";
+    static final String COMPAT_FIRMWARE_SHA = "AF8D4ED5059F909794B43BC95544F3AB66AE24266BF07C545B2C505CEAFBEE11";
+    static final String SHARED_DEBUG_FIRMWARE_SHA = "1C61C5E0E4D36F209C598D3AE25483F78E124E68BDC11257B867DBEAD1C683D1";
+    static final String DUAL_TABLES_FIRMWARE_SHA = "282914146949FC6A26D3FEB8AE932A37C2A27C84CC49B3CC858BA25A2F3EE8CD";
+    private static final String FAST_BDS_FIRMWARE_SHA = "A38A19AF954EE660095AB886C6A0698881BB213C1B25F6A768101F3C0E8CA13B";
     /*
      * The boot configuration is byte-identical across Windows 11 releases:
      * 25H2 (26200) and 26H2 (26300) both ship this exact 16 KiB hive. That is
@@ -71,7 +75,14 @@ final class WindowsIsoBootRuntime {
         Path loader = staging.resolve("bootaa64.efi");
         requireDigest(Files.newInputStream(loader), EFI_SHA);
         Path firmware = staging.resolve("qemu_efi.fd");
-        requireDigest(Files.newInputStream(firmware), FIRMWARE_SHA);
+        String firmwareHash = digest(Files.readAllBytes(firmware));
+        if (!COMPAT_FIRMWARE_SHA.equals(firmwareHash) && !FIRMWARE_SHA.equals(firmwareHash)
+                && !SHARED_DEBUG_FIRMWARE_SHA.equals(firmwareHash)
+                && !DUAL_TABLES_FIRMWARE_SHA.equals(firmwareHash)
+                && !FAST_BDS_FIRMWARE_SHA.equals(firmwareHash)) {
+            throw new IOException("Windows boot firmware does not match an approved build.");
+        }
+        android.util.Log.i("UAVF-Windows-Setup", "Prepared Windows ESP firmware SHA-256=" + firmwareHash);
         byte[] stock = readStockBcd(context, iso);
         Path bcd = staging.resolve("BCD");
         byte[] setup;

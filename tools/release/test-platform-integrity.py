@@ -50,5 +50,24 @@ class IntegrityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.inventory(self.apk(platform=b'P'))
 
+    def test_additive_candidate_pinned_from_apk(self):
+        apk = self.apk()
+        name = 'uavf-compat125-fixture.bin'
+        with zipfile.ZipFile(apk, 'a') as archive:
+            archive.writestr('assets/' + name, b'candidate')
+        (self.root / name).write_bytes(b'untrusted-local-copy')
+        module.generate(apk, self.root / 'generated')
+        source = (self.root / 'generated/com/example/winavf/BundledPlatformAssets.java').read_text()
+        self.assertIn(hashlib.sha256(b'candidate').hexdigest().upper(), source)
+        self.assertIn('case "' + name + '" -> 9L;', source)
+        self.assertNotIn(hashlib.sha256(b'untrusted-local-copy').hexdigest().upper(), source)
+
+    def test_empty_candidate_rejected(self):
+        apk = self.apk()
+        with zipfile.ZipFile(apk, 'a') as archive:
+            archive.writestr('assets/uavf-compat125-empty.bin', b'')
+        with self.assertRaises(ValueError):
+            module.inventory(apk)
+
 if __name__ == '__main__':
     unittest.main()

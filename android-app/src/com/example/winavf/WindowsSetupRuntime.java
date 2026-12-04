@@ -8,9 +8,11 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.Comparator;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -27,7 +29,7 @@ final class WindowsSetupRuntime {
     private static final String POST_INSTALL_STARTS = "post_install_starts";
 
     enum Phase { VERIFYING, BOOTING, WAITING_DISPLAY, DISPLAYING, DISPLAY_UNAVAILABLE, STOPPING, STOPPED, FAILED }
-    enum Boot { PREVIEW, READ_ONLY_SETUP, INSTALL, INSTALLED }
+    enum Boot { PREVIEW, READ_ONLY_SETUP, INSTALL, INSTALLED, RECOVERY }
 
     private final Context context;
     private final Boot boot;
@@ -38,6 +40,9 @@ final class WindowsSetupRuntime {
     private boolean started;
     private boolean exited;
     private boolean displayed;
+    private AvfLaunchProfile effectiveAvf;
+    private String diskFirmware;
+    private boolean manualDisplayRetry;
     private boolean stateQueryFailed;
     private volatile boolean continueInstalled;
     private volatile boolean restarting;
@@ -95,36 +100,60 @@ final class WindowsSetupRuntime {
     private void run() {
         ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(
                 task -> new Thread(task, "U-AVF-Windows-Setup-monitor"));
+        Path recoveryStaging = null;
         try {
             File disk = WindowsSetupDisk.workspace(context).toFile();
             if (!Files.isRegularFile(disk.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Prepared Windows Setup disk is missing");
             }
-            if (boot == Boot.INSTALLED) {
+            boolean recovery = boot == Boot.RECOVERY;
+            if (recovery || boot == Boot.INSTALLED) {
                 WindowsSetupDisk.verifyInstalledBcd(disk.toPath(), WindowsSetupLayout.inspect(disk.toPath()));
             } else {
                 WindowsSetupDisk.verifyFreshGpt(disk.toPath());
             }
             var profile = WindowsSetupDisk.verifyBootFiles(context, disk.toPath());
-            boolean guided = boot != Boot.INSTALLED && profile.guided();
-            if (boot != Boot.INSTALLED) WindowsSetupDisk.verifyInstallTools(context, disk.toPath(), false);
+            diskFirmware = WindowsSetupDisk.firmwareEvidence(disk.toPath());
+            Log.i(TAG, "Windows ESP firmware readback=" + diskFirmware);
+            boolean setupMedia = boot != Boot.INSTALLED && !recovery;
+            boolean guided = setupMedia && profile.guided();
+            if (setupMedia) WindowsSetupDisk.verifyInstallTools(context, disk.toPath(), false);
             if (profile.matchHostCpus() && Runtime.getRuntime().availableProcessors() != 8)
                 throw new IOException("The verified Windows SMP profile requires eight host CPUs");
             long available = context.getFilesDir().getUsableSpace();
             if (available <= WindowsSetupDisk.RESERVE_BYTES) {
                 throw new IOException("Windows Setup is at the storage reserve");
             }
-            if (boot == Boot.INSTALL && (!guided || available < WindowsSetupDisk.requiredInstallFreeBytes())) {
-                throw new IOException("Automatic Windows Setup requires the guided WinPE and at least "
+            if (boot == Boot.INSTALL && !guided) {
+                throw new IOException("Automatic Windows Setup requires the guided WinPE");
+            }
+            if (boot == Boot.INSTALL && available < WindowsSetupDisk.requiredInstallFreeBytes()) {
+                throw new IOException("Not enough storage: automatic Windows Setup requires at least "
                         + (WindowsSetupDisk.requiredInstallFreeBytes() / (1024L * 1024 * 1024))
                         + " GiB free after preparation");
             }
             File directory = new File(context.getFilesDir(), "windows-setup-runtime");
             if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create Windows runtime");
             File wrapper = verifiedWrapper(directory);
+            File recoveryDisk = null;
+            if (recovery) {
+                WindowsSetupDisk.requireUnapprovedSetup(disk.toPath());
+                var media = new WindowsWorkspaceMedia(context, MainActivity.workspacePreferences(context, 0));
+                var iso = media.selectedIso();
+                if (iso == null) throw new IOException("Select a supported Windows ISO before starting recovery.");
+                recoveryStaging = Files.createTempDirectory(directory.toPath(), "recovery-");
+                try (var source = context.getContentResolver().openFileDescriptor(iso, "r")) {
+                    if (source == null) throw new IOException("The selected Windows ISO could not be opened.");
+                    recoveryDisk = WindowsSetupDisk.prepareRecovery(context, source, recoveryStaging).toFile();
+                }
+            }
             File nativeDir = new File(context.getApplicationInfo().nativeLibraryDir);
+            var baseline = new AvfLaunchProfile(4L << 30,
+                    profile.matchHostCpus() ? AvfLaunchProfile.MATCH_HOST : AvfLaunchProfile.ONE_CPU);
+            effectiveAvf = boot == Boot.INSTALLED ? AvfLaunchProfile.windows(context, diskFirmware, baseline) : baseline;
             avf = new WindowsAvfOwner(WindowsAvfOwner.rawConfig(context, wrapper, disk,
-                    4L * 1024 * 1024 * 1024, profile.matchHostCpus(), boot == Boot.READ_ONLY_SETUP));
+                    effectiveAvf.memoryBytes(), AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()),
+                    boot == Boot.READ_ONLY_SETUP, recoveryDisk));
             try (var uart = new WindowsKdUart(nativeDir, directory)) {
                 synchronized (this) {
                     if (stopRequested) return;
@@ -190,6 +219,13 @@ final class WindowsSetupRuntime {
                     synchronized (this) { retainedAfterStopFailure = stoppingVm; }
                 }
             }
+            if (recoveryStaging != null && retainedAfterStopFailure == null) {
+                try (var files = Files.walk(recoveryStaging)) {
+                    for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(file);
+                } catch (IOException cleanup) {
+                    Log.w(TAG, "Could not delete the temporary Windows recovery disk", cleanup);
+                }
+            }
             boolean installedVerified = false;
             if (auditInstalled) {
                 try {
@@ -218,7 +254,10 @@ final class WindowsSetupRuntime {
     }
 
     private void checkBootDeadline() {
-        if (phase == Phase.BOOTING) fail("Windows Setup did not reach the kernel within the boot deadline");
+        if (phase != Phase.BOOTING) return;
+        var directory = new File(context.getFilesDir(), "windows-setup-runtime");
+        Log.w(TAG, "Windows kernel handshake timed out: " + WindowsKdUart.bootEvidence(directory));
+        if (phase == Phase.BOOTING) fail("Windows did not confirm kernel startup within the boot deadline");
     }
 
     private void checkGuest() {
@@ -265,6 +304,9 @@ final class WindowsSetupRuntime {
 
     synchronized boolean displayReady() {
         if (phase != Phase.WAITING_DISPLAY && phase != Phase.DISPLAYING) return false;
+        if (!displayed && boot == Boot.INSTALLED && effectiveAvf != null) {
+            AvfLaunchProfile.saveWindows(context, diskFirmware, effectiveAvf);
+        }
         if (!displayed && postInstallStart) {
             var preferences = startupPreferences();
             int remaining = preferences.getInt(POST_INSTALL_STARTS, 0);
@@ -275,15 +317,22 @@ final class WindowsSetupRuntime {
         return true;
     }
 
-    synchronized void displayFailed() {
-        if (phase == Phase.WAITING_DISPLAY || phase == Phase.DISPLAYING) phase = Phase.DISPLAY_UNAVAILABLE;
+    synchronized void displayFailed(boolean manualRetry) {
+        if (phase != Phase.WAITING_DISPLAY && phase != Phase.DISPLAYING) return;
+        manualDisplayRetry = manualRetry;
+        phase = Phase.DISPLAY_UNAVAILABLE;
     }
+
+    synchronized boolean manualDisplayRetry() { return manualDisplayRetry; }
 
     synchronized boolean retryDisplay() {
         if (phase != Phase.DISPLAY_UNAVAILABLE) return false;
+        manualDisplayRetry = false;
         phase = Phase.WAITING_DISPLAY;
         return true;
     }
+
+    synchronized boolean hasDisplayedFrame() { return displayed; }
 
     synchronized void stop() {
         restartAfterStop = false;

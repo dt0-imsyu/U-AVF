@@ -7,6 +7,6 @@ Environment=LD_LIBRARY_PATH=/usr/local/lib/uavf-encoded/lib
 ExecStart=/usr/bin/python3 /usr/local/lib/uavf-encoded/uavf-encoded-display.py
 StandardInput=socket
 StandardOutput=socket
-StandardError=journal
+StandardError=journal+console
 KillMode=control-group
 TimeoutStopSec=5

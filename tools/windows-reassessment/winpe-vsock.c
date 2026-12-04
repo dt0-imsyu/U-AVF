@@ -69,6 +69,24 @@ _Static_assert(sizeof(VsockAddress)==12,"official sockaddr_vm layout");
 static int send_all(SOCKET s,const void *data,int n) {
     const char *p=data;while(n){int sent=send(s,p,n,0);if(sent<=0)return 0;p+=sent;n-=sent;}return 1;
 }
+
+static BOOL read_encoder(HANDLE pipe,HANDLE input_thread,void *buffer,DWORD length) {
+    BYTE *destination=buffer;
+    while(length) {
+        DWORD available=0,received=0;
+        if(WaitForSingleObject(input_thread,0)!=WAIT_TIMEOUT||
+           !PeekNamedPipe(pipe,NULL,0,NULL,&available,NULL))return FALSE;
+        if(!available) {
+            if(WaitForSingleObject(input_thread,10)!=WAIT_TIMEOUT)return FALSE;
+            continue;
+        }
+        DWORD chunk=available<length?available:length;
+        if(!ReadFile(pipe,destination,chunk,&received,NULL)||!received)return FALSE;
+        length-=received;destination+=received;
+    }
+    return TRUE;
+}
+
 int wmain(int argc,wchar_t **argv) {
 #ifdef UAVF_WINDOWS_CLIPBOARD
     if(argc==2&&!wcscmp(argv[1],L"--clipboard-worker")) {
@@ -187,7 +205,7 @@ int wmain(int argc,wchar_t **argv) {
                 frames++;last_sequence=h.sequence;Sleep(100);
             }
         }
-        if(live&&got==8&&payload) {
+        if(live&&input_thread&&payload) {
             wchar_t folder[1200],command[2400],system[260];
             swprintf(folder,1200,L"%ls\\LIVE-%u",argv[1],generation);
             if(CreateDirectoryW(folder,NULL)&&GetEnvironmentVariableW(L"SystemDrive",system,260)) {
@@ -203,12 +221,11 @@ int wmain(int argc,wchar_t **argv) {
                     if(CreateProcessW(NULL,command,NULL,NULL,TRUE,0,NULL,NULL,&si,&pi)) {
                         CloseHandle(pi.hThread);CloseHandle(writer);writer=NULL;
                         for(;;) {
-                            UvfHeader h;DWORD n=0;unsigned have=0;
-                            while(have<40&&ReadFile(reader,((char*)&h)+have,40-have,&n,NULL)&&n)have+=n;
-                            if(have!=40||memcmp(h.magic,"UVF1",4)||h.version!=1||h.codec!=1||!h.length||h.length>4194304)break;
+                            UvfHeader h;
+                            if(!read_encoder(reader,input_thread,&h,sizeof(h))||
+                               memcmp(h.magic,"UVF1",4)||h.version!=1||h.codec!=1||!h.length||h.length>4194304)break;
                             if(h.kind!=2 && !(h.kind==6 && h.length<=1024 && h.sequence==0 && h.pts==0 && h.reserved==0))break;
-                            have=0;while(have<h.length&&ReadFile(reader,payload+have,h.length-have,&n,NULL)&&n)have+=n;
-                            if(have!=h.length)break;
+                            if(!read_encoder(reader,input_thread,payload,h.length))break;
                             h.generation=generation;if(h.kind==2)h.pts+=host_clock/1000;
                             if(!send_all(client,&h,40)||!send_all(client,payload,(int)h.length))break;
                             if(h.kind==2){frames++;last_sequence=h.sequence;}

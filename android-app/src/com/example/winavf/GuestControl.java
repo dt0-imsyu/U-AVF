@@ -72,7 +72,8 @@ final class GuestControl implements AutoCloseable {
     synchronized JSONObject exchange(String type) throws Exception {
         if(closed || fd==null) throw new IOException("Guest control unavailable");
         final ParcelFileDescriptor connection=fd;
-        ScheduledFuture<?> timeout=timer.schedule(()->closeSocket(connection),3,TimeUnit.SECONDS);
+        int timeoutSeconds = "GRAPHICS_RENDERER_PROOF".equals(type) ? 10 : 3;
+        ScheduledFuture<?> timeout=timer.schedule(()->closeSocket(connection),timeoutSeconds,TimeUnit.SECONDS);
         try {
             int request=++id;
             byte[] data=new JSONObject().put("version",1).put("id",request).put("type",type).toString().getBytes(StandardCharsets.UTF_8);

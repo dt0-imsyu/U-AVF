@@ -50,6 +50,9 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
     private boolean started;
     private final WindowsKdSmpBootstrap smp;
     private long loaderBase;
+    private long lastBootModuleBase;
+    private long lastBootModuleSize;
+    private String lastBootModuleName = "unknown";
     private boolean loaderBreakHandled;
 
     WindowsKdSession(InputStream input, OutputStream output) {
@@ -96,10 +99,20 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
             if (state.getInt(0) != LOAD_SYMBOLS)
                 throw new IOException("Unexpected Windows KD stop 0x" + Integer.toHexString(state.getInt(0))
                         + " cpu=" + processor + " pc=0x" + Long.toUnsignedString(pc, 16)
-                        + " code=0x" + Integer.toHexString(state.getInt(32)));
+                        + " code=0x" + Integer.toHexString(state.getInt(32))
+                        + " loaderBase=0x" + Long.toUnsignedString(loaderBase, 16)
+                        + " kernelInitialized=" + patched
+                        + " lastBootModule=" + lastBootModuleName
+                        + " lastBootModuleBase=0x" + Long.toUnsignedString(lastBootModuleBase, 16)
+                        + " lastBootModuleSize=0x" + Long.toUnsignedString(lastBootModuleSize, 16));
             if (processor != 0 && !(patched && smp != null && smp.online() && processor < 8))
                 throw new IOException("Unexpected Windows KD stopped processor " + processor);
             boolean kernelStop = (pc >>> 48) == 0xffff;
+            if (!patched && !kernelStop && state.get(64) == 0) {
+                lastBootModuleBase = state.getLong(40);
+                lastBootModuleSize = Integer.toUnsignedLong(state.getInt(60));
+                lastBootModuleName = bootModuleName(packet.body(), state.getInt(32));
+            }
             if (smp != null && !patched && !kernelStop && state.get(64) == 0
                     && state.getInt(32) == 12 && state.getInt(60) == 0x333000
                     && Arrays.equals(Arrays.copyOfRange(packet.body(), packet.body().length - 12,
@@ -117,6 +130,15 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
                 resume();
             }
         }
+    }
+
+    private static String bootModuleName(byte[] body, int length) {
+        if (length < 1 || length > body.length - 80) return "unknown";
+        String path = new String(body, body.length - length, length, StandardCharsets.US_ASCII);
+        if (path.endsWith("\0")) path = path.substring(0, path.length() - 1);
+        int separator = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
+        String name = path.substring(separator + 1);
+        return name.matches("[A-Za-z0-9_.-]{1,80}") ? name : "unknown";
     }
 
     private boolean resumeLoaderBreak(long pc) throws IOException {
@@ -181,9 +203,14 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
         fields.putLong(16, address).putInt(24, size);
         if (extra != null) System.arraycopy(extra, 0, body, MANIPULATE_BYTES, extra.length);
         ByteBuffer response = exchange(api, body);
-        if (response.getInt(8) != 0 || (api != GET_VERSION && (response.getLong(16) != address
-                || response.getInt(24) != size || response.getInt(28) != size)))
-            throw new IOException("Unexpected Windows KD memory response for 0x" + Integer.toHexString(api));
+        if (response.capacity() < MANIPULATE_BYTES) throw new IOException("Truncated Windows KD memory response");
+        int status = response.getInt(8);
+        if (status != 0 || (api != GET_VERSION && (response.getLong(16) != address
+                || response.getInt(24) != size || response.getInt(28) != size))) {
+            throw new IOException(String.format(Locale.ROOT,
+                    "Windows KD memory reply rejected (API 0x%04x, status 0x%08x, requested %d, echoed %d, transferred %d)",
+                    api, status, size, response.getInt(24), response.getInt(28)));
+        }
         return response;
     }
 

@@ -46,6 +46,7 @@ final class AvfDebugDiagnostics {
         try (var log = new PrintWriter(new FileOutputStream(report, false))) {
             log.println("fingerprint=" + Build.FINGERPRINT);
             log.println("sdk=" + Build.VERSION.SDK_INT);
+            log.print(AvfCapabilities.describe(context));
             for (String name : TYPES) inspectType(log, AVF + name);
             for (String name : new String[]{MANAGE_PERMISSION, CUSTOM_PERMISSION, "android.permission.VIRTUAL_INPUT_DEVICE"}) {
                 var info = context.getPackageManager().getPermissionInfo(name, 0);
@@ -155,22 +156,22 @@ final class AvfDebugDiagnostics {
         if (!payload.isDirectory() && !payload.mkdirs()) throw new IOException("Cannot create payload directory");
         String asset = "u-boot-wrapper-v24.Image";
         File kernel = media.copyAsset(asset, new File(payload, asset), -1);
-        Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
-        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
+        Class<?> imageType = AvfCapabilities.type(AVF + "VirtualMachineCustomImageConfig");
+        Object image = AvfCapabilities.type(imageType.getName() + "$Builder").getConstructor().newInstance();
         set(image, "setName", String.class, CONSOLE_VM);
-        set(image, "setOsName", String.class, "winavf-console-input-probe");
+        AvfCapabilities.optional(image, "setOsName", String.class, "winavf-console-input-probe");
         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
-        Object vm = Class.forName(AVF + "VirtualMachineConfig$Builder").getConstructor(Context.class).newInstance(context);
+        Object vm = AvfCapabilities.type(AVF + "VirtualMachineConfig$Builder").getConstructor(Context.class).newInstance(context);
         set(vm, "setProtectedVm", boolean.class, false);
         set(vm, "setDebugLevel", int.class, 1);
         set(vm, "setConsoleInputDevice", String.class, "ttyS0");
         set(vm, "setVmConsoleInputSupported", boolean.class, true);
-        set(vm, "setCustomImageConfig", imageType, image.getClass().getMethod("build").invoke(image));
-        return vm.getClass().getMethod("build").invoke(vm);
+        set(vm, "setCustomImageConfig", imageType, AvfCapabilities.required(image, "build"));
+        return AvfCapabilities.required(vm, "build");
     }
 
     private static void set(Object object, String method, Class<?> type, Object value) throws Exception {
-        object.getClass().getMethod(method, type).invoke(object, value);
+        AvfCapabilities.required(object, method, type, value);
     }
 
     private void recordConsoleFailure(File report, Exception failure) {

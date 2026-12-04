@@ -62,6 +62,38 @@ public final class ProductAppearance {
         };
     }
 
+    static boolean matteSurface(int color) {
+        return switch (color) {
+            case 0xff1c1d20, 0xff242529, 0xff27282c, 0xff27282e, 0xff303238, 0xff34363b,
+                    0xf2282b31, 0xe0242730, 0x50181922, ScreenLayout.OUTLINE_FILL -> true;
+            default -> false;
+        };
+    }
+
+    static android.graphics.drawable.GradientDrawable matte(Color theme, int base) {
+        return new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{glassColor(theme.accent, base, 40), glassColor(theme.accent, base, 60)});
+    }
+
+    private static int glassColor(int accent, int base, int neutralWeight) {
+        int accentWeight = 13; // About 5% of the final color in standard alpha compositing.
+        int opacity = neutralWeight + accentWeight;
+        return android.graphics.Color.argb(opacity,
+                glassChannel(accent >> 16, base >> 16, accentWeight, neutralWeight),
+                glassChannel(accent >> 8, base >> 8, accentWeight, neutralWeight),
+                glassChannel(accent, base, accentWeight, neutralWeight));
+    }
+
+    private static int glassChannel(int accent, int base, int accentWeight, int neutralWeight) {
+        return ((accent & 255) * accentWeight + (base & 255) * neutralWeight)
+                / (accentWeight + neutralWeight);
+    }
+
+    static int selectionFill(Context context) {
+        return accent(context);
+    }
+
     private static int tintSurface(int color, int tint) {
         int red = surfaceChannel(color >> 16, tint >> 16);
         int green = surfaceChannel(color >> 8, tint >> 8);

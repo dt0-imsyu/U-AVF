@@ -24,6 +24,7 @@ WHITELIST = {
     "usr/local/sbin/uavf-encoded-display.py",
     "usr/local/sbin/uavf-capture-supervisor.py",
     "usr/local/sbin/uavf-graphics-profile.py",
+    "usr/local/sbin/uavf-renderer-proof.py",
 }
 
 
@@ -52,24 +53,9 @@ def patch_hook(original):
   done
   # CPU-only Live profile: the control service cannot write this drop-in at
   # runtime (ProtectSystem=full), so it is staged before the root switch.
-  # Without llvmpipe GNOME Shell leaves the X root black.
   mkdir -p "$rootfs/etc/systemd/system/gdm.service.d"
-  # This image ships swrast_dri.so but not llvmpipe_dri.so. Forcing
-  # GALLIUM_DRIVER=llvmpipe made Xorg/mutter block in GL init (xdpyinfo and
-  # xwininfo timed out and the X root stayed empty). Only name a driver that
-  # actually exists; otherwise let Mesa choose from the software drivers.
-  dri="$rootfs/usr/lib/aarch64-linux-gnu/dri"
-  if [ -f "$dri/llvmpipe_dri.so" ]; then
-    gallium=llvmpipe
-  elif [ -f "$dri/swrast_dri.so" ]; then
-    gallium=swrast
-  else
-    gallium=
-  fi
-  {
-    printf '[Service]\nEnvironment=LIBGL_ALWAYS_SOFTWARE=1\n'
-    [ -n "$gallium" ] && printf 'Environment=GALLIUM_DRIVER=%s\n' "$gallium"
-  } > "$rootfs/etc/systemd/system/gdm.service.d/90-uavf-software.conf"
+  printf '[Service]\nEnvironment=LIBGL_ALWAYS_SOFTWARE=1\nUnsetEnvironment=GALLIUM_DRIVER\n' \
+    > "$rootfs/etc/systemd/system/gdm.service.d/90-uavf-software.conf"
   chmod 0644 "$rootfs/etc/systemd/system/gdm.service.d/90-uavf-software.conf"
 '''
     # This candidate is Live-only; do not stage an installer/ESP mutation.
@@ -89,6 +75,9 @@ def configure_software_cursor(hook):
     return hook + b'''
 # Only the disposable software Live image uses this Xorg configuration.
 rootfs="${rootmnt:-/root}"
+# Older software prefixes may still force a Gallium driver in their GDM unit.
+printf '[Service]\nUnsetEnvironment=GALLIUM_DRIVER\n' \
+  > "$rootfs/etc/systemd/system/gdm.service.d/91-uavf-mesa-autoselect.conf"
 mkdir -p "$rootfs/etc/X11/xorg.conf.d"
 cat > "$rootfs/etc/X11/xorg.conf.d/91-uavf-software-cursor.conf" <<'EOF'
 Section "OutputClass"
@@ -99,6 +88,96 @@ Section "OutputClass"
 EndSection
 EOF
 '''
+
+
+def configure_software_xvnc(hook, *, try_only=False):
+    xvnc = b'''
+# Start the unprivileged software desktop on the boot media.
+rootfs="${rootmnt:-/root}"
+runtime=/run/systemd/system
+mkdir -p "$runtime/graphical.target.wants" "$rootfs/usr/local/sbin"
+for name in winavf-Xtigervnc uavf-software-xvnc.sh uavf-llvmpipe-env.sh; do
+  cp "/usr/local/sbin/$name" "$rootfs/usr/local/sbin/$name"
+  chmod 0755 "$rootfs/usr/local/sbin/$name"
+done
+if [ -s /usr/local/sbin/uavf-xorg-dummy-arm64.deb ]; then
+  cp /usr/local/sbin/uavf-xorg-dummy-arm64.deb "$rootfs/usr/local/sbin/"
+fi
+if [ -s /usr/local/sbin/uavf-renderer-proof.py ]; then
+  install -m 0755 /usr/local/sbin/uavf-renderer-proof.py "$rootfs/usr/local/sbin/uavf-renderer-proof.py"
+fi
+touch /run/uavf-xvnc-enabled
+for name in display-manager.service gdm.service gdm3.service winavf-xvnc.service; do
+  ln -sf /dev/null "$runtime/$name"
+done
+cat > "$runtime/uavf-software-xvnc.service" <<'EOF'
+[Unit]
+Description=U-AVF software GNOME desktop
+After=systemd-user-sessions.service
+
+[Service]
+User=ubuntu
+PAMName=login
+WorkingDirectory=/home/ubuntu
+RuntimeDirectory=uavf-xvnc
+RuntimeDirectoryMode=0700
+ExecStart=/bin/sh /usr/local/sbin/uavf-software-xvnc.sh
+StandardOutput=journal+console
+StandardError=journal+console
+EOF
+ln -sf ../uavf-software-xvnc.service "$runtime/graphical.target.wants/uavf-software-xvnc.service"
+cat > "$runtime/uavf-software-session-log.service" <<'EOF'
+[Unit]
+Description=U-AVF software desktop startup diagnostics
+PartOf=uavf-software-xvnc.service
+Before=uavf-software-xvnc.service
+
+[Service]
+ExecStart=/usr/bin/timeout 180 /usr/bin/journalctl -b -f -n 20 -o short-monotonic --no-pager SYSLOG_IDENTIFIER=gnome-shell SYSLOG_IDENTIFIER=gnome-session SYSLOG_IDENTIFIER=gnome-session-binary + _UID=1000 PRIORITY=0 PRIORITY=1 PRIORITY=2 PRIORITY=3 PRIORITY=4
+StandardOutput=journal+console
+StandardError=journal+console
+SuccessExitStatus=124
+EOF
+mkdir -p "$runtime/uavf-software-xvnc.service.wants"
+ln -sf ../uavf-software-session-log.service "$runtime/uavf-software-xvnc.service.wants/uavf-software-session-log.service"
+cat > "$runtime/uavf-gnome-crash-summary.service" <<'EOF'
+[Unit]
+Description=U-AVF GNOME Shell crash summary
+PartOf=uavf-software-xvnc.service
+
+[Service]
+ExecStart=/bin/sh /usr/local/sbin/uavf-gnome-crash-summary.sh
+StandardOutput=journal+console
+StandardError=journal+console
+EOF
+cat > "$rootfs/usr/local/sbin/uavf-gnome-crash-summary.sh" <<'EOF'
+#!/bin/sh
+# Crash reports can include the guest environment and a full core dump.
+# Print only the signal and short stack generated for this Live process.
+report=/var/crash/_usr_bin_gnome-shell.1000.crash
+for attempt in $(seq 1 90); do
+    if [ -s "$report" ]; then
+        if summary=$(LC_ALL=C awk '
+            /^Signal: / { signal = $2 }
+            /^StacktraceTop:/ { stack = 1; next }
+            stack && /^ / && count < 5 { frames = frames "\\n" substr($0, 1, 240); count++; next }
+            stack && /^[^ ]/ { stack = 0 }
+            END { if (!signal || !count) exit 1; print "GNOME_CRASH_SIGNAL=" signal frames }
+        ' "$report"); then
+            printf '%s\\n' "$summary"
+            exit 0
+        fi
+    fi
+    sleep 2
+done
+echo 'GNOME_CRASH_STACK=UNAVAILABLE'
+EOF
+ln -sf ../uavf-gnome-crash-summary.service "$runtime/uavf-software-xvnc.service.wants/uavf-gnome-crash-summary.service"
+'''
+    if try_only:
+        command = b"ExecStart=/bin/sh /usr/local/sbin/uavf-software-xvnc.sh\n"
+        xvnc = xvnc.replace(command, command.rstrip(b"\n") + b" --try-only\n")
+    return hook + xvnc
 
 
 def audit_delta(before, after, desired):
@@ -120,6 +199,8 @@ def main():
     parser.add_argument("--prior-software-sha256")
     parser.add_argument("--software-cursor", action="store_true",
                         help="Test the modesetting software cursor on the disposable Live image")
+    parser.add_argument("--software-xvnc", action="store_true",
+                        help="Test GNOME on the software Xvnc screen in the disposable Live image")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--zstd", default=r"C:\msys64\usr\bin\zstd.exe")
     args = parser.parse_args()
@@ -165,6 +246,8 @@ def main():
         hook = patch_hook(hook)
     if args.software_cursor:
         hook = configure_software_cursor(hook)
+    if args.software_xvnc:
+        hook = configure_software_xvnc(hook, try_only=True)
     desired = {
         HOOK: hook,
         "scripts/init-premount/winavf-frame-bridge.py": (GUEST / "winavf-frame-bridge.py").read_bytes(),
@@ -174,6 +257,14 @@ def main():
     for name in ("uavf-control.py", "uavf-encoded-display.py", "uavf-capture-supervisor.py",
                  "uavf-graphics-profile.py"):
         desired["usr/local/sbin/" + name] = (GUEST / name).read_bytes()
+    if args.software_xvnc:
+        desired["usr/local/sbin/uavf-software-xvnc.sh"] = (GUEST / "uavf-software-xvnc.sh").read_bytes()
+        desired["usr/local/sbin/uavf-llvmpipe-env.sh"] = (GUEST / "uavf-llvmpipe-env.sh").read_bytes()
+        desired["usr/local/sbin/uavf-renderer-proof.py"] = (GUEST / "uavf-renderer-proof.py").read_bytes()
+        desired["usr/local/sbin/winavf-Xtigervnc"] = (
+            ROOT / "android-app/assets/winavf-Xtigervnc-1.15-arm64").read_bytes()
+        WHITELIST.update(("usr/local/sbin/uavf-software-xvnc.sh", "usr/local/sbin/uavf-llvmpipe-env.sh",
+                          "usr/local/sbin/winavf-Xtigervnc"))
     replacements = {key.encode(): data for key, data in desired.items() if key in before}
     additions = {key.encode(): data for key, data in desired.items() if key not in before}
     patched = repack.repack_main(raw, replacements, additions=additions)
@@ -209,6 +300,7 @@ def main():
     report = {"release_apk_sha256": RELEASE_SHA,
               "baseline_asset": ASSET if args.prior_software_prefix else BASE_ASSET,
               "software_cursor": args.software_cursor,
+              "software_xvnc": args.software_xvnc,
               "baseline_prefix_sha256": sha(baseline), "candidate": entry,
               "changed_initrd_entries": changed, "unchanged_esp_files": controls,
               "gpt_pre_esp_early_cpio_preserved": True,

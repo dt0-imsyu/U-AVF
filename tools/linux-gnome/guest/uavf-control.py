@@ -15,6 +15,8 @@ TYPES={'HELLO','PING','SESSION_INFO','STORAGE_INFO','SHUTDOWN','REBOOT','CLIPBOA
 MAVK_MODE_HELPER='/opt/uavf/mavk/installed-mode.py'
 TYPES.update({'MAVK_ENABLE','MAVK_DISABLE'})
 TYPES.add('PLASMA_INSTALL')
+TYPES.update({'GRAPHICS_SOFTWARE_X11', 'GRAPHICS_RENDERER_PROOF'})
+GRAPHICS_HELPER='/usr/local/sbin/uavf-graphics-profile.py'
 PLASMA_UNIT=Path('/etc/systemd/system/uavf-plasma-install.service')
 PLASMA_READY=Path('/var/lib/uavf/plasma-x11.ready')
 
@@ -86,6 +88,10 @@ def handle(request):
     result={'version':1,'id':request['id'],'type':kind,'ok':True}
     if kind=='HELLO': result.update(agent='uavf-control',agent_version=2,capabilities=['PING','SESSION_INFO','STORAGE_INFO','SHUTDOWN','REBOOT'])
     if kind=='HELLO' and os.path.isfile(MAVK_MODE_HELPER): result['capabilities'].append('MAVK_MODE')
+    if kind=='HELLO' and os.path.isfile(GRAPHICS_HELPER):
+        result['capabilities'].append('GRAPHICS_SOFTWARE_X11')
+        if Path(GRAPHICS_HELPER).with_name('uavf-renderer-proof.py').is_file():
+            result['capabilities'].append('GRAPHICS_RENDERER_PROOF')
     elif kind=='PING': result['reply']='PONG'
     elif kind=='SESSION_INFO':
         sessions=subprocess.run(['loginctl','list-sessions','--no-legend'],capture_output=True,text=True,timeout=2)
@@ -114,6 +120,16 @@ def handle(request):
                 result['plasma_x11'] = 'installing'
             except (OSError,subprocess.SubprocessError):
                 result.update(ok=False,error='Could not start Plasma installer')
+    elif kind in ('GRAPHICS_SOFTWARE_X11', 'GRAPHICS_RENDERER_PROOF'):
+        if set(request) != {'version','id','type'}:
+            result.update(ok=False,error='Graphics operation takes no arguments')
+        elif not os.path.isfile(GRAPHICS_HELPER):
+            result.update(ok=False,error='Software graphics helper unavailable')
+        else:
+            import runpy
+            try: result.update(runpy.run_path(GRAPHICS_HELPER)['handle'](request))
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                result.update(ok=False,error='Graphics profile: '+type(error).__name__)
     elif kind in ('MAVK_ENABLE','MAVK_DISABLE'):
         if not os.path.isfile(MAVK_MODE_HELPER): result.update(ok=False,error='Installed Mavk add-on unavailable')
         else:

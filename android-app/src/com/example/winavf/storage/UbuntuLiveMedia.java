@@ -24,6 +24,7 @@ public final class UbuntuLiveMedia {
     private static final long MIN_FREE_BYTES = 4_370_464_768L;
     private static final String ISO_SHA = "2BE09CA883921BFF6D8E6B0BFBAFD13E32436553B7086F33BCE3A4C5BAD8BD14";
     private static final String TRAILER_SHA = "A0F9379853E2BD1CD9FF2854113CCB971B8A2A236C7C7A0736983EAA427C861B";
+    private static final String SOFTWARE_X11_PREFIX_SHA = "8184E244634F8F2DE92D7C0F1ADFCC6B47C0AFDE05B07B3525864911C88CE463";
     private static final String PREVIOUS_VIRGL_ASSET = "p7-platform-prefix-virgl-gbm-linux-first-cu120-xdamage-real-gnome.img";
     private static final HexFormat HEX = HexFormat.of().withUpperCase();
 
@@ -46,7 +47,7 @@ public final class UbuntuLiveMedia {
         ENCODED(VIRGL, "uavf-live-encoded-geometry-prefix.img",
                 "E6A2AEA957CE0871EC28FE73D2781FC560CCAB3FE9EE0E62ADC1B28645D73A49", ""),
         SOFTWARE_X11("uavf-compat125-software-live.img", "uavf-compat125-software-live.ready",
-                "uavf-compat125-software-x11-prefix.img", "30191F63CF8EA678CBF6E3EDC7EFC3B5FB1894F8449528ECDDA952FF9C4737C3", "");
+                "uavf-compat125-software-x11-prefix.img", SOFTWARE_X11_PREFIX_SHA, "");
 
         private final String diskName;
         private final String markerName;

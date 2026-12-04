@@ -263,6 +263,41 @@ PciExpressLibInitialize (VOID)
             raise SystemExit("cannot add SerialPortLib to PlatformBootManagerLib.inf")
         write(path, text)
 
+    path = "ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c"
+    text = read(path)
+    diagnostic = text.index("//\n// Ubuntu/FDT diagnostic build only.")
+    text = text[:diagnostic] + text[text.index("/** Decide", diagnostic):]
+    text = text.replace("Decide if the firmware should expose ACPI tables or Device Tree and\n    install the appropriate protocol interface.",
+                        "Publish the hardware description protocols for this platform.")
+    start = text.index("  if (!KVMTOOL_UBUNTU_DIAGNOSTIC_FORCE_DEVICE_TREE")
+    end = text.index("\n  // Expose the Device Tree.", start)
+    text = text[:start] + """  if (!PcdGetBool (PcdForceNoAcpi)) {
+    // Windows uses ACPI. The Ubuntu compatibility guest boots with acpi=off
+    // and needs the FDT configuration table from FdtClientDxe.
+    return gBS->InstallMultipleProtocolInterfaces (
+                  &ImageHandle,
+                  &gEdkiiPlatformHasAcpiGuid,
+                  NULL,
+                  &gEdkiiPlatformHasDeviceTreeGuid,
+                  NULL,
+                  NULL
+                  );
+  }
+""" + text[end:]
+    write(path, text)
+
+    path = "ArmPkg/Library/PlatformBootManagerLib/PlatformBm.c"
+    text = read(path)
+    start = text.index("\nPlatformBootManagerAfterConsole (")
+    marker = "  if (!EFI_ERROR (Status)) {\n    Status = AvfEmitGopKeyframe ("
+    index = text.index(marker, start)
+    text = text[:index] + text[index:].replace(marker,
+        "  // Serial GOP samples are for diagnostic firmware builds only.\n"
+        "  if (FALSE && !EFI_ERROR (Status)) {\n    Status = AvfEmitGopKeyframe (", 1)
+    text = text.replace("  AvfWaitForSerialEscape (GraphicsOutput);",
+                        "  if (FALSE) {\n    AvfWaitForSerialEscape (GraphicsOutput);\n  }", 1)
+    write(path, text)
+
     for header in ("Compat125.h", "Compat125Fdt.h"):
         write("OvmfPkg/Include/Library/" + header, (AREA / "include" / header).read_text())
 

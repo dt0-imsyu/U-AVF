@@ -1,5 +1,24 @@
 # Device acceptance
 
+## U-AVF 1.2.5
+
+Record the signed APK hash, Android build, device model, and firmware hash for
+each run. Keep the existing workspaces and use disposable disks for clean
+installation tests. The [integration status](UAVF125-COMPATIBILITY-STATUS.md)
+records the results and remaining gaps.
+
+| Area | Pass evidence |
+| --- | --- |
+| Shared platform | One firmware hash across the diagnostic probe, Ubuntu Live, Ubuntu installer, and Windows boot runtime. Run the disposable probe on physical AVF API 36 and 37 devices. Record the observed RAM, CPU topology, and AVF interface differences. |
+| Ubuntu ARM64 | Boot an official Ubuntu Live ISO and confirm that no installer window opens in the temporary session. On a disposable workspace, complete installation, reach the login screen, open GNOME and ordinary applications, then restart. Verify llvmpipe, H.264 and fallback display, resolution changes, window redraw, keyboard, pointer, and touch. |
+| Windows ARM64 Experimental | Use a supported ISO in the built-in installer. Capture the first Setup frame and the installed desktop. Check lock and unlock, display recovery after backgrounding, and a normal restart. Shut down from inside Windows and start the same workspace again. Record whether it reaches the desktop and which firmware was present in the workspace ESP. |
+| Update and UI | Update in place with VMs stopped. Confirm existing workspaces still appear, check the six languages, and verify navigation and transition actions. |
+| Reports and consent | Complete the seven diagnostic sections, review failure details, and export the English log. An opt-out run keeps its report local. With explicit consent, confirm the report path and a manually sent incident linked to that run. Use a storage-error fixture to verify the local error stays visible and generates no upload. |
+
+Mavk and WDDM are development work for later versions. The disposable H.264
+probe proves guest encoding, transport, and Android decoding. Verify desktop
+capture and recovery separately in each operating system.
+
 ## U-AVF 1.2 integration candidate
 
 Run these checks against one signed APK. Record the APK hash, tablet model and

@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 
 /** Prepares and boots installed and temporary Ubuntu sessions with the shared AVF configuration. */
 final class UbuntuLaunchFlow {
+    private static final boolean LOCAL_DISK_INSPECTION = false;
     interface Host {
         boolean running();
         boolean mayBeRunning();
@@ -64,7 +65,7 @@ final class UbuntuLaunchFlow {
     }
 
     void resumeOrRepair() {
-        try { GraphicsProfile.requireInstalledSupport(GraphicsProfile.requested(preferences)); }
+        try { GraphicsProfile.requireInstalledSupport(workspaceGraphics(false)); }
         catch (IllegalArgumentException | IllegalStateException error) {
             host.show(error.getMessage());
             return;
@@ -117,13 +118,19 @@ final class UbuntuLaunchFlow {
     }
 
     private void startPreparedWorkspace(UbuntuWorkspaceBoot.Plan plan) throws Exception {
-        GraphicsProfile.requireInstalledSupport(GraphicsProfile.requested(preferences));
-        preflight();
+        var mode = workspaceGraphics(plan.request() == Request.CREATE);
+        GraphicsProfile.requireInstalledSupport(mode);
+        requireLaunchPermissions();
         var prepared = workspace.prepare(plan, host.running());
         launchDiagnostic("MEDIA_PREPARED", "installed=" + prepared.installed() + ",handoff=" + prepared.handoff());
+        if (UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences)
+                && (prepared.handoff() || (mode == GraphicsProfile.Mode.BASELINE && !prepared.mavk()))) {
+            mode = GraphicsProfile.Mode.PLATFORM_2D;
+        }
         int refreshHz = requestedRefreshHz();
         var media = prepared.media();
-        Object configuration = configuration(media.kernel(), media.disk(), false, true, prepared.mavk(), refreshHz, false);
+        Object configuration = configuration(media.kernel(), media.disk(), false, true, prepared.mavk(), refreshHz,
+                false, mode);
         recordDisplayBoot(prepared.installed(), false, true, prepared.mavk(), refreshHz);
         if (prepared.handoff()) workspace.markHandoffPending();
         guestRevision = 0;
@@ -140,11 +147,24 @@ final class UbuntuLaunchFlow {
         workspace.recordLaunch(plan, prepared);
         launchDiagnostic(graphics.display() ? "DISPLAY_ATTACH_REQUESTED" : "HEADLESS_NO_DESKTOP_ATTACH",
                 "transport=" + graphics.transport());
-        if (prepared.handoff() && graphics.display()) scheduleInstaller(vm);
+        boolean guestStartsInstaller = prepared.handoff()
+                && media.firstBootInstaller() == UbuntuWorkspaceMedia.Installer.COMPATIBILITY;
+        if (prepared.handoff() && graphics.display() && !guestStartsInstaller) scheduleInstaller(vm);
+        if (guestStartsInstaller) appendReport("INSTALLER_AUTOSTART=GUEST_GRAPHICAL_SESSION");
         host.showBootStatus(prepared.handoff() ? "Starting Ubuntu Setup…" : "Starting installed Ubuntu…");
         host.show(prepared.handoff()
-                ? "Starting Ubuntu install / repair profile; Setup will open only after the Live profile is confirmed."
+                ? "Starting Ubuntu Setup…"
                 : "Starting the installed Ubuntu system.");
+    }
+
+    private GraphicsProfile.Mode workspaceGraphics(boolean creating) {
+        var requested = GraphicsProfile.requested(preferences);
+        if (requested == GraphicsProfile.Mode.SOFTWARE_X11
+                && (creating || UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences))) {
+            // The installer and authenticated GDM session have their own renderer selection.
+            return GraphicsProfile.Mode.BASELINE;
+        }
+        return requested;
     }
 
     void startLive(Profile profile, boolean useProductDefaults) {
@@ -168,16 +188,20 @@ final class UbuntuLaunchFlow {
     }
 
     private void startPreparedLive(Profile profile, boolean useProductDefaults) throws Exception {
-        preflight();
         if (host.mayBeRunning()) throw new IllegalStateException("Stop the VM before preparing Live media");
+        requireLaunchPermissions();
         boolean skipDigest = preferences.getBoolean("skip_disk_validation", false);
         if (skipDigest) host.show("Disk verification skipped for official Ubuntu ISO.");
-        var prepared = live.prepare(profile, useProductDefaults, displaySettings, skipDigest);
-        launchDiagnostic("MEDIA_PREPARED", "profile=" + profile.name());
+        boolean inspectInstalled = requestsLocalDiskInspection(activity.getIntent());
+        var prepared = live.prepare(profile, useProductDefaults, displaySettings, skipDigest, inspectInstalled);
+        launchDiagnostic("MEDIA_PREPARED", "profile=" + profile.name()
+                + ",bootMedia=" + prepared.layout().name());
         int refreshHz = requestedRefreshHz();
         boolean mavk = prepared.mavk() != null;
+        var mode = prepared.layout() == com.example.winavf.storage.UbuntuLiveMedia.Profile.SOFTWARE_X11
+                ? GraphicsProfile.Mode.SOFTWARE_X11 : GraphicsProfile.requested(preferences);
         Object configuration = configuration(prepared.kernel(), prepared.disk(),
-                profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true);
+                profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true, mode);
         prepared.invalidateReadyMarker();
         recordDisplayBoot(false, true, profile.supportsEncodedDisplay(), mavk, refreshHz);
         launchDiagnostic("VM_RUN_BEGIN", "profile=" + profile.name() + ",mavk=" + mavk);
@@ -198,11 +222,17 @@ final class UbuntuLaunchFlow {
     }
 
     private Object configuration(File kernel, File disk, boolean disableUdmabuf,
-                                  boolean hostVirgl, boolean mavk, int refreshHz, boolean temporary) throws Exception {
-        graphics = GraphicsProfile.resolve(preferences, activity.getIntent(), hostVirgl, mavk);
+                                  boolean hostVirgl, boolean mavk, int refreshHz, boolean temporary,
+                                  GraphicsProfile.Mode mode) throws Exception {
+        graphics = GraphicsProfile.resolve(preferences, activity.getIntent(), hostVirgl, mavk, mode);
         int requestedRam = preferences.getInt("linux_ram_gib", 4);
         // Live runs share Android's memory with the ISO filesystem cache.
-        int effectiveRam = temporary ? preferences.getInt("ubuntu_live_ram_gib", 4) : requestedRam;
+        String ramPreference = temporary ? "ubuntu_live_ram_gib" : "linux_ram_gib";
+        int effectiveRam = temporary ? preferences.getInt(ramPreference, 4) : requestedRam;
+        var verifiedProfile = preferences.contains(ramPreference) ? null : AvfLaunchProfile.current(activity);
+        if (verifiedProfile != null && verifiedProfile.memoryBytes() % (1L << 30) == 0) {
+            effectiveRam = (int) Math.min(effectiveRam, verifiedProfile.memoryBytes() >> 30);
+        }
         var resources = new WorkspaceConfig(effectiveRam,
                 preferences.getBoolean(temporary ? "ubuntu_live_one_cpu" : "linux_one_cpu", false),
                 displaySettings.resolution(Mode.FALLBACK));
@@ -213,29 +243,70 @@ final class UbuntuLaunchFlow {
             viewport = new WorkspaceConfig(resources.ramGiB, resources.oneCpu,
                     displaySettings.resolution(mavk ? Mode.MAVK : Mode.H264));
         }
-        var media = new UbuntuVmConfig.Media(kernel, disk, null, null);
+        File inspectionDisk = temporary ? installedDiskForLocalInspection(disk) : null;
+        boolean repairDisk = inspectionDisk != null && !requestsWindowsDisplayInspection(activity.getIntent())
+                && requestsLocalDiskRepair(activity.getIntent());
+        var media = new UbuntuVmConfig.Media(kernel, disk, null, inspectionDisk, repairDisk);
         boolean software2d = UbuntuVmConfig.software2d(preferences, hostVirgl, mavk);
-        var options = new UbuntuVmConfig.Options(AvfGuest.UBUNTU_VM, resources.memoryBytes(), resources.topology(),
-                viewport.width, viewport.height, refreshHz, disableUdmabuf, hostVirgl, software2d, mavk);
+        String cpuTopology = AvfConfigAdapter.ubuntuTopology(activity, resources.memoryBytes(), resources.topology());
+        var options = new UbuntuVmConfig.Options(AvfGuest.UBUNTU_VM, resources.memoryBytes(), cpuTopology,
+                viewport.width, viewport.height, refreshHz, disableUdmabuf, hostVirgl, software2d, mavk, mode);
         String gpuProfile = UbuntuVmConfig.describeGpu(preferences, activity.getIntent(), options);
         appendReport("EFFECTIVE_LAUNCH_CONFIG session=" + launchSession + " " + gpuProfile
-                + ",ramBytes=" + resources.memoryBytes() + ",cpu=" + resources.topology()
+                + ",ramBytes=" + resources.memoryBytes() + ",cpu=" + cpuTopology
                 + ",display=" + (graphics.display() ? viewport.resolution() : "none") + ",refreshHz=" + refreshHz);
         launchDiagnostic("CONFIG_BUILD_BEGIN", gpuProfile);
         Object config = UbuntuVmConfig.build(activity, preferences, activity.getIntent(), media, options);
+        if (inspectionDisk != null) launchDiagnostic("INSTALLED_DISK_ATTACHED", repairDisk ? "read-write test repair" : "read-only");
         launchDiagnostic("CONFIG_BUILT", "gpu=" + gpuProfile + ",ramBytes=" + resources.memoryBytes()
-                + ",cpu=" + resources.topology() + ",display=" + viewport.resolution() + ",refreshHz=" + refreshHz);
+                + ",cpu=" + cpuTopology + ",display=" + viewport.resolution() + ",refreshHz=" + refreshHz);
         return config;
     }
 
+    static final String INSPECT_INSTALLED_DISK = "inspect_installed_ubuntu_read_only";
+    static final String INSPECT_WINDOWS_DISPLAY = "inspect_windows_display_read_only";
+    static final String REPAIR_TEST_DISK = "repair_installed_ubuntu_test_disk";
+
+    static boolean requestsLocalDiskInspection(android.content.Intent intent) {
+        return LOCAL_DISK_INSPECTION && intent != null
+                && (intent.getBooleanExtra(INSPECT_INSTALLED_DISK, false) || requestsLocalDiskRepair(intent)
+                    || requestsWindowsDisplayInspection(intent));
+    }
+
+    static boolean requestsWindowsDisplayInspection(android.content.Intent intent) {
+        return LOCAL_DISK_INSPECTION && intent != null && intent.getBooleanExtra(INSPECT_WINDOWS_DISPLAY, false);
+    }
+
+    static boolean requestsLocalDiskRepair(android.content.Intent intent) {
+        return LOCAL_DISK_INSPECTION && intent != null && intent.getBooleanExtra(REPAIR_TEST_DISK, false);
+    }
+
+    private File installedDiskForLocalInspection(File liveDisk) throws IOException {
+        if (!requestsLocalDiskInspection(activity.getIntent())) return null;
+        boolean windows = requestsWindowsDisplayInspection(activity.getIntent());
+        if (windows && VmRuntimeService.windowsSetupBusy()) {
+            throw new IOException("Stop Windows before inspecting its display logs.");
+        }
+        File installed = windows ? WindowsSetupDisk.workspace(activity).toFile() : UbuntuWorkspaceStorage.disk(activity);
+        if (!installed.isFile() || installed.getCanonicalFile().equals(liveDisk.getCanonicalFile())) {
+            throw new IOException("A separate installed disk is required for inspection.");
+        }
+        return installed;
+    }
+
     private void recordDisplayBoot(boolean installed, boolean temporary, boolean encoded, boolean mavk, int refreshHz) {
+        // PLATFORM_2D disables the AVF VirGL device, but the installed guest's
+        // software H.264 service is independent of that device.
+        boolean acceptsEncoded = graphics.display() && encoded
+                && (!"raw-rfb".equals(graphics.transport())
+                    || (installed && graphics.mode() == GraphicsProfile.Mode.PLATFORM_2D));
         preferences.edit().putBoolean("linux_current_boot_installed", installed)
                 .putBoolean("linux_current_boot_temporary", temporary)
-                .putBoolean("linux_current_boot_encoded", graphics.display() && !"raw-rfb".equals(graphics.transport()) && encoded)
+                .putString("linux_current_boot_graphics_profile", graphics.mode().name())
+                .putBoolean("linux_current_boot_encoded", acceptsEncoded)
                 .putBoolean("linux_current_boot_mavk", "mavk".equals(graphics.transport()))
                 .putInt(DisplaySettings.RUNNING_REFRESH_HZ, refreshHz)
-                .putBoolean("linux_current_boot_receive_encoded", graphics.display()
-                        && !"raw-rfb".equals(graphics.transport()) && displaySettings.encodedEnabled())
+                .putBoolean("linux_current_boot_receive_encoded", acceptsEncoded && displaySettings.encodedEnabled())
                 .putString("linux_current_boot_h264_resolution", displaySettings.resolution(Mode.H264)).apply();
     }
 
@@ -274,7 +345,7 @@ final class UbuntuLaunchFlow {
 
     private void markReady() {
         preferences.edit().putBoolean(UbuntuWorkspaceMedia.INSTALLED_READY, true)
-                .remove(DisplaySettings.FIRST_BOOT_MODE).remove(DisplaySettings.FIRST_BOOT_OVERRIDE).apply();
+                .remove(DisplaySettings.FIRST_BOOT_MODE).apply();
         lifecycle.install(VmLifecycle.Install.READY);
     }
 
@@ -332,10 +403,12 @@ final class UbuntuLaunchFlow {
         launchDiagnostic("GUEST_GRAPHICS_DEFERRED", graphics.descriptor());
     }
 
-    private void preflight() throws Exception {
-        var discovery = AvfCapabilities.commonPreflight(activity);
-        launchDiagnostic("AVF_PREFLIGHT", discovery.toString());
-        discovery.requireAvailable();
+    private void requireLaunchPermissions() {
+        for (String permission : java.util.List.of("android.permission.MANAGE_VIRTUAL_MACHINE",
+                "android.permission.USE_CUSTOM_VIRTUAL_MACHINE")) {
+            if (activity.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                throw new SecurityException("Missing AVF launch permission: " + permission);
+        }
     }
 
     private void beginLaunchDiagnostics(String profile) {

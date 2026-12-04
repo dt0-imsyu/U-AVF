@@ -7,6 +7,7 @@ import java.util.zip.ZipFile;
 
 /** Immutable, signed-APK description of the opt-in Live-only Mavk prefix. */
 final class MavkRuntimeAssets {
+    static final boolean ENABLED = false;
     static final String MANIFEST="uavf-mavk-runtime.json";
     static final String PREFIX="p7-platform-prefix-mavk-live.img";
     static final String BASE="p7-platform-prefix-virgl-gbm-linux-first-cu120-xdamage-composite-overlay.img";
@@ -15,6 +16,7 @@ final class MavkRuntimeAssets {
     final String sha256;
     private MavkRuntimeAssets(String sha256){this.sha256=sha256;}
     static MavkRuntimeAssets load(Context context)throws Exception {
+        if (!ENABLED) throw new java.io.IOException("Mavk is disabled for U-AVF 1.2.5");
         String text;
         try(InputStream in=context.getAssets().open(MANIFEST)){
             byte[] bytes=in.readNBytes(8193);

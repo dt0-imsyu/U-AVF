@@ -47,7 +47,7 @@ final class ToggleView extends View {
     @Override protected void onDraw(Canvas canvas) {
         float width=getWidth(),height=getHeight();
         track.set(0,0,width,height);
-        paint.setColor((int)TRACK_COLORS.evaluate(amount,0xff34363b,accent));
+        paint.setColor((int)TRACK_COLORS.evaluate(amount,0x6034363b,accent));
         canvas.drawRoundRect(track,height/2,height/2,paint);
         paint.setColor(0xfff5f5f7);
         canvas.drawCircle(height/2+(width-height)*amount,height/2,height*22/56,paint);

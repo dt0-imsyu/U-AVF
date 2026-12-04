@@ -31,6 +31,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     private final GuestInput input;
     private final Host host;
     private final WindowsSetupSession session;
+    private int displayLossGeneration;
 
     WindowsSessionViewport(Activity activity, Handler ui, RuntimeTransition transition, GuestDisplaySurfaces surfaces,
                            FrameSurfaceView frame, DisplayConnection connection, GuestInput input, Host host) {
@@ -65,6 +66,14 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
             case WAITING_DISPLAY, DISPLAYING -> {
                 event("Windows kernel", "KD readback and continue");
                 if (surfaces.decoder() == null) retryDisplay(setup);
+            }
+            case DISPLAY_UNAVAILABLE -> {
+                if (setup.manualDisplayRetry()) {
+                    host.begin(RuntimeTransition.Mode.DISPLAY_RECONNECT);
+                    transition.failure("Windows display connection timed out (vsock 4055).",
+                            SystemClock.elapsedRealtime());
+                    host.refreshTransition();
+                }
             }
             case STOPPING -> {
                 if (!setup.restarting()) return;
@@ -102,6 +111,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     }
 
     @Override public void detachDisplay() {
+        displayLossGeneration++;
         input.releaseKeys();
         connection.begin();
         surfaces.closeEncoded();
@@ -116,7 +126,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
         SurfaceView surface = surfaces.openEncoded();
         surface.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> surfaces.fitEncoded());
         var decoder = new EncodedDisplayProbe(activity, setup, 60f, () -> displayEnded(setup, surface, epoch), 640, 480);
-        decoder.acceptNativeWindowsMode();
+        decoder.acceptNativeWindowsMode(setup.hasDisplayedFrame());
         decoder.onStreamGeometry(() -> updateGeometry(surface, decoder));
         surfaces.useDecoder(decoder);
         decoder.startEmbedded(surface, stream -> {
@@ -136,6 +146,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
 
     private void firstFrame(WindowsSetupRuntime setup, SurfaceView surface, EncodedDisplayProbe decoder) {
         if (!owns(surface) || !setup.displayReady()) return;
+        displayLossGeneration++;
         updateGeometry(surface, decoder);
         if (setup.setupEnvironment()) event("Windows setup frame", "Validated WinPE Surface frame");
         host.present(decoder.streamWidth(), decoder.streamHeight());
@@ -144,12 +155,16 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     private void displayEnded(WindowsSetupRuntime setup, SurfaceView surface, int epoch) {
         if (!owns(surface) || !setup.active() || !connection.publishInput(epoch, null)) return;
         host.frameLost();
-        setup.displayFailed();
+        boolean exhausted = surfaces.decoder() != null && surfaces.decoder().windowsConnectExhausted();
+        setup.displayFailed(exhausted);
+        if (exhausted) return;
+        int loss = ++displayLossGeneration;
         // Sign-in can replace the capture stream briefly. Keep the guest alive while it reconnects.
         ui.postDelayed(() -> {
-            if (!session.viewing(setup) || !setup.active() || host.frameVisible()
-                    || transition.mode() == RuntimeTransition.Mode.REBOOT) return;
-            if (!transition.visible()) host.begin(RuntimeTransition.Mode.BOOT);
+            if (loss != displayLossGeneration || !session.viewing(setup) || !setup.active()
+                    || host.frameVisible() || transition.mode() == RuntimeTransition.Mode.REBOOT
+                    || transition.mode() == RuntimeTransition.Mode.SHUTDOWN) return;
+            if (!transition.visible()) host.begin(RuntimeTransition.Mode.DISPLAY_RECONNECT);
             describe(setup, true);
             event("Windows display reconnecting", "Waiting for replacement stream");
         }, 2500);

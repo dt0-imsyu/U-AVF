@@ -62,6 +62,14 @@
     "ArmVirtPkg/ArmVirtKvmTool.dsc": {
       "baseline_sha256": "6df19a47c0a23fbb030f9024830b57287d907eee0aad907312d5dc76671e0353",
       "candidate_sha256": "de1ea1e7cf8d1975f256fdd0d4ed325bc05acd699dcf4279a01ec98262e2b924"
+    },
+    "ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c": {
+      "baseline_sha256": "581f60bd83823751054be9ac744727f3deb86bb69d49370af59a416a6a7543c6",
+      "candidate_sha256": "5d1caae6c93d5a461916555ffd6aa97d521d7e5bb67de4dd212aceff6f8d9c9c"
+    },
+    "ArmPkg/Library/PlatformBootManagerLib/PlatformBm.c": {
+      "baseline_sha256": "5cbd90db3655b1bf8ce0a27be8ab1663cca2eb4d1d9edc01c20b7fa9164afb6a",
+      "candidate_sha256": "b9dfbbaa52dba671b69349cd7f5f9c258572f79ded94c252450958190db09d18"
     }
   }
 }

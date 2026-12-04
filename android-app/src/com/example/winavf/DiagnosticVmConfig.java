@@ -17,10 +17,10 @@ final class DiagnosticVmConfig {
 
     static Object build(Context context, String name, File kernel, File disk, boolean keyboard,
                         String kernelParameters) throws Exception {
-        Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+        Class<?> imageType = AvfCapabilities.type(AVF + "VirtualMachineCustomImageConfig");
         Object image = imageConfig(imageType, name, kernel, disk, keyboard, kernelParameters);
-        Class<?> vmType = Class.forName(AVF + "VirtualMachineConfig");
-        Object vm = Class.forName(vmType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
+        Class<?> vmType = AvfCapabilities.type(AVF + "VirtualMachineConfig");
+        Object vm = AvfCapabilities.type(vmType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
         set(vm, "setProtectedVm", boolean.class, false);
         set(vm, "setMemoryBytes", long.class, 4L << 30);
         set(vm, "setCpuTopology", int.class, vmType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
@@ -37,15 +37,16 @@ final class DiagnosticVmConfig {
         String prefix = type.getName();
         Object image = newBuilder(prefix);
         set(image, "setName", String.class, name);
-        set(image, "setOsName", String.class, "winavf");
+        AvfCapabilities.optional(image, "setOsName", String.class, "winavf");
         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
         if (kernelParameters != null && !kernelParameters.isEmpty()) {
             set(image, "addParam", String.class, kernelParameters);
         }
         set(image, "useNetwork", boolean.class, false);
         set(image, "useAutoMemoryBalloon", boolean.class, true);
-        Class<?> diskType = Class.forName(prefix + "$Disk");
-        Object volume = diskType.getMethod("RWDisk", String.class).invoke(null, disk.getAbsolutePath());
+        Class<?> diskType = AvfCapabilities.type(prefix + "$Disk");
+        Object volume = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(diskType, "RWDisk", String.class),
+                null, disk.getAbsolutePath());
         set(image, "addDisk", diskType, volume);
         Object display = displayConfig(prefix);
         set(image, "setDisplayConfig", display.getClass(), display);
@@ -66,14 +67,14 @@ final class DiagnosticVmConfig {
     }
 
     private static Object newBuilder(String type) throws Exception {
-        return Class.forName(type + "$Builder").getConstructor().newInstance();
+        return AvfCapabilities.type(type + "$Builder").getConstructor().newInstance();
     }
 
     private static void set(Object builder, String property, Class<?> type, Object value) throws Exception {
-        builder.getClass().getMethod(property, type).invoke(builder, value);
+        AvfCapabilities.required(builder, property, type, value);
     }
 
     private static Object build(Object builder) throws Exception {
-        return builder.getClass().getMethod("build").invoke(builder);
+        return AvfCapabilities.required(builder, "build");
     }
 }

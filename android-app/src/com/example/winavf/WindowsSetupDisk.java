@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-UAVF-1.0
 package com.example.winavf;
 
+import java.io.File;
+
 import com.example.winavf.ui.UiLanguage;
 
 import android.content.Context;
@@ -111,6 +113,21 @@ final class WindowsSetupDisk {
         return context.getFilesDir().toPath().resolve("windows-25h2-setup.raw");
     }
 
+    static synchronized void removeInterruptedPreparation(Context context) throws IOException {
+        File root = context.getFilesDir();
+        // A process exit during ISO preparation skips its finally block.
+        try (var directories = Files.newDirectoryStream(root.toPath(), ".windows-iso-*")) {
+            for (Path directory : directories) {
+                if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    long freeBefore = root.getUsableSpace();
+                    IoUtil.deleteTree(root, directory.toFile());
+                    Log.i("UAVF-Windows-Setup", "Removed interrupted ISO preparation; free space delta="
+                            + (root.getUsableSpace() - freeBefore));
+                }
+            }
+        }
+    }
+
     static boolean isoSetupAvailable(Context context) {
         return available() && WindowsInstallIso.available() && WindowsIsoBootRuntime.available(context)
                 && installToolsAvailable(context);
@@ -124,6 +141,7 @@ final class WindowsSetupDisk {
         Path workspace = root.resolve(workspace(context).getFileName());
         if (Files.exists(workspace, LinkOption.NOFOLLOW_LINKS))
             throw new IOException("A new private Windows workspace path is required.");
+        removeInterruptedPreparation(context);
         verifyInstallIso(iso);
         if (root.toFile().getUsableSpace() < requiredFreeBytes())
             throw new IOException("Not enough space to assemble Windows Setup and preserve the device reserve.");
@@ -167,14 +185,57 @@ final class WindowsSetupDisk {
         }
     }
 
+    static Path prepareRecovery(Context context, ParcelFileDescriptor iso, Path staging) throws IOException {
+        long volumeBytes = WindowsSetupLayout.RECOVERY_BYTES - ESP_OFFSET - 33 * SECTOR;
+        if (staging.toFile().getUsableSpace() < RESERVE_BYTES + BOOT_STAGING_BYTES * 2) {
+            throw new IOException("Not enough space for the temporary Windows recovery disk.");
+        }
+        var boot = WindowsIsoBootRuntime.prepare(context, iso, Files.createDirectory(staging.resolve("boot")));
+        Path repair = staging.resolve("RECOVER.CMD");
+        try (var input = context.getAssets().open("windows-setup/RECOVER.CMD")) {
+            Files.copy(input, repair);
+        }
+        Path disk = staging.resolve("recovery.raw");
+        WindowsSetupLayout.createRecovery(disk);
+        try (var output = ParcelFileDescriptor.open(disk.toFile(), ParcelFileDescriptor.MODE_READ_WRITE);
+             var command = ParcelFileDescriptor.open(repair.toFile(), ParcelFileDescriptor.MODE_READ_ONLY)) {
+            int result = createRecoverySource(iso.getFd(), output.getFd(), ESP_OFFSET, volumeBytes, command.getFd());
+            if (result != 0) throw new IOException("Could not create the Windows recovery volume (" + result + ").");
+        }
+        stageBootRuntime(disk, boot, volumeBytes);
+        try (var output = ParcelFileDescriptor.open(disk.toFile(), ParcelFileDescriptor.MODE_READ_ONLY);
+             var wim = Files.newInputStream(boot.wim())) {
+            MessageDigest efiDigest = digest(), wimDigest = digest();
+            int result = auditRecoveryFat(output.getFd(), ESP_OFFSET, volumeBytes, efiDigest, wimDigest);
+            if (result != 0) throw new IOException("Windows recovery FAT audit failed (" + result + ").");
+            var hex = HexFormat.of().withUpperCase();
+            if (!WindowsIsoBootRuntime.EFI_SHA.equals(hex.formatHex(efiDigest.digest()))
+                    || !sha(wim).equals(hex.formatHex(wimDigest.digest()))) {
+                throw new IOException("Windows recovery boot files failed readback.");
+            }
+        }
+        try (var volume = Fat32Volume.open(disk.toFile())) {
+            if (volume.exists("UAVF-DISPLAY.TAG") || volume.exists("UAVF", "INSTALL.OK")
+                    || !Arrays.equals(Files.readAllBytes(repair), volume.readFile(MAX_TOOL_BYTES, "RECOVER.CMD"))) {
+                throw new IOException("The Windows recovery volume contains unexpected Setup files.");
+            }
+        }
+        return disk;
+    }
+
     private static void stageBootRuntime(Path candidate, WindowsIsoBootRuntime.FilesForBoot runtime)
+            throws IOException {
+        stageBootRuntime(candidate, runtime, SOURCE_PARTITION_BYTES);
+    }
+
+    private static void stageBootRuntime(Path candidate, WindowsIsoBootRuntime.FilesForBoot runtime, long volumeBytes)
             throws IOException {
         try (var disk = ParcelFileDescriptor.open(candidate.toFile(), ParcelFileDescriptor.MODE_READ_WRITE);
              var wim = ParcelFileDescriptor.open(runtime.wim().toFile(), ParcelFileDescriptor.MODE_READ_ONLY);
              var loader = ParcelFileDescriptor.open(runtime.loader().toFile(), ParcelFileDescriptor.MODE_READ_ONLY);
              var bcd = ParcelFileDescriptor.open(runtime.bcd().toFile(), ParcelFileDescriptor.MODE_READ_ONLY);
              var firmware = ParcelFileDescriptor.open(runtime.firmware().toFile(), ParcelFileDescriptor.MODE_READ_ONLY)) {
-            int status = stageIsoBootRuntime(disk.getFd(), ESP_OFFSET, SOURCE_PARTITION_BYTES,
+            int status = stageIsoBootRuntime(disk.getFd(), ESP_OFFSET, volumeBytes,
                     wim.getFd(), loader.getFd(), bcd.getFd(), firmware.getFd());
             if (status != 0) throw new IOException("Could not stage the Windows boot runtime (" + status + ").");
         }
@@ -188,6 +249,36 @@ final class WindowsSetupDisk {
     }
 
     record VerifiedBoot(boolean guided, boolean matchHostCpus) {}
+
+    static String applyTestFirmwareControl(Context context, File control) throws IOException {
+        Path workspace = workspace(context);
+        verifyFreshGpt(workspace);
+        if (!verifyBootFiles(context, workspace).guided()) throw new IOException("Expected the guided Setup test disk");
+        File disk = workspace.toFile();
+        if (!WindowsIsoBootRuntime.COMPAT_FIRMWARE_SHA.equals(firmwareEvidence(workspace))) {
+            throw new IOException("Expected the shared firmware as the test-disk preimage");
+        }
+        long offset;
+        long bytes = 2L << 20;
+        try (var volume = Fat32Volume.open(disk)) {
+            offset = volume.contiguousFileOffset(bytes, "EFI", "EDK2", "QEMU_EFI.FD");
+        }
+        if (offset < ESP_OFFSET || offset > MEDIA_BYTES - 33 * SECTOR - bytes) {
+            throw new IOException("Firmware extent falls outside the Setup media");
+        }
+        return new com.example.winavf.storage.VerifiedRegionUpdate().update(disk, control, offset, 0L, bytes,
+                WindowsIsoBootRuntime.FIRMWARE_SHA, new File(context.getFilesDir(), "windows-firmware-control"));
+    }
+
+    static String firmwareEvidence(Path disk) {
+        try (var volume = Fat32Volume.open(disk.toFile())) {
+            byte[] firmware = volume.readFile(2L << 20, "EFI", "EDK2", "QEMU_EFI.FD");
+            if (firmware == null) return "NOT_FOUND";
+            return java.util.HexFormat.of().withUpperCase().formatHex(digest().digest(firmware));
+        } catch (IOException error) {
+            return "UNAVAILABLE:" + error.getClass().getSimpleName();
+        }
+    }
 
     static VerifiedBoot verifyBootFiles(Context context, Path disk) throws IOException {
         MediaProfile guided = guidedProfile(context);
@@ -359,9 +450,11 @@ final class WindowsSetupDisk {
     private static native int writeParts(int output, long offset, long length, int[] parts);
     private static native int writeNewParts(int output, long offset, long length, int[] parts);
     private static native int createSource(int iso, int output, long offset, long length);
+    private static native int createRecoverySource(int iso, int output, long offset, long length, int command);
     private static native int stageIsoBootRuntime(
             int output, long offset, long length, int wim, int loader, int bcd, int firmware);
     private static native int auditFat(int input, long offset, long length, MessageDigest efi, MessageDigest wim);
+    private static native int auditRecoveryFat(int input, long offset, long length, MessageDigest efi, MessageDigest wim);
     private static native int checkInstallTools(int fd, long offset, long length, byte[][] tools, boolean write);
     private static native int readInstalledBcd(int fd, long offset, long length, byte[] output);
     private static native int setApproval(int fd, long offset, long length, boolean approve);

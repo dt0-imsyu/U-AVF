@@ -60,6 +60,77 @@ used to generate the test classes.
 python tools/release/run-java-tests.py --apk $baseApk
 ```
 
+### 1.2.5 compatibility candidates
+
+Keep the released 1.2 APK as the immutable payload baseline. A coordinated 1.2.5
+candidate can be used as the base for subsequent application builds, so they
+reuse the same verified firmware and guest assets.
+
+For a base that already contains the coordinated assets, build the next candidate:
+
+```powershell
+./android-app/build-release.ps1 -BaseApk $coordinatedBaseApk -OutputDir $freshOutput `
+    -VersionName 1.2.5-candidate -VersionCode $nextVersionCode -DiscardIntermediateApks
+```
+
+Assembly compares the EDK2 bytes in the Windows ISO runtime, Ubuntu compatibility
+installer, Ubuntu software Live prefix and AVF probe. It also checks the probe
+manifest. The check covers bundled media. An existing workspace retains the ESP
+installed on its disk unless the user explicitly requests a platform repair.
+
+`-CompatibilityAssets <directory>` accepts an `overlay-manifest.json` pinned to
+baseline SHA-256 `A2D177F49A91B8BA767445EBFC2DE8D905C848DC657593B8C0894FE0CABE6C63`.
+The overlay may add verified `assets/uavf-compat125-*` files; it cannot replace a
+baseline asset or native library. Use it only for the historical additive
+diagnostic build before staging the coordinated firmware. Keep candidate output
+outside this checkout.
+
+```powershell
+./android-app/build-release.ps1 -BaseApk $baseApk -OutputDir $freshOutput `
+    -CompatibilityAssets $verifiedOverlay -VersionName 1.2-compat125-offline -VersionCode 15
+python tools/release/verify-compat125-candidate.py --base $baseApk `
+    --candidate $candidateApk --overlay $verifiedOverlay --report $freshReportJson
+```
+
+`AvfCapabilities` checks signatures without starting a VM. An absent optional
+setter is recorded separately. Invocation failures remain failures.
+`AvfCompatibilityProbe` uses disposable media and bounded one-CPU attempts with
+RAM sizes from the packaged manifest. A direct-kernel localization run provides
+separate evidence from the normal UEFI boot path. Firmware sources are under
+`firmware/compat125/`.
+
+To refresh the disposable diagnostic image, build the Linux init with
+`tools/compat125-runtime/build-init.py`. For the first-run llvmpipe check,
+`pack-renderer.py` stages the resolved Ubuntu 24.04 ARM64 Mesa and Python
+packages, including their versions, hashes and copyright notices. Pass its
+`renderer-runtime.tar` to `build.py --renderer-runtime`. For a coordinated
+candidate, pass its SHA-256 to `--base-apk-sha256` in both `build.py` and
+`verify.py`. The manifest carries the original release lineage separately
+from the exact source APK used for the image.
+
+Build the APK from that same coordinated base with
+`-CompatibilityProbeDir <verified probe directory>` and
+`-SharedCompatibilityFirmware <approved firmware FD>`. Assembly checks that
+the replacement kept the kernel and wrapper, matches the direct initrd to the
+ESP initrd, and verifies the shared firmware again.
+
+`DiagnosticRun` stores stage evidence; unobserved stages are `NOT_TESTED`.
+`DeviceCompatibilityProfile` recommends only a successfully observed requested
+memory size and topology. Linux boot does not establish Windows, VirGL, Mavk
+or a software desktop. Building an APK and passing host fixtures establish
+neither OEM boot compatibility nor visible guest frames.
+
+`VmRuntimeService` retains ownership on errors and uncertain status until
+termination is confirmed. Ordinary installed-Ubuntu startup does not update
+its ESP. An explicit platform repair uses `VerifiedRegionUpdate`: verified
+backup, durable intent, fixed-region write and readback, with recovery of an
+interrupted update. Unsupported directory durability fails before the update
+write. Host fault fixtures do not certify Android filesystem power-loss behavior.
+
+The schema-3 report client and rules are staged together; see
+[`backend/firebase/README.md`](../backend/firebase/README.md). Emulator success
+does not authorize production deployment or migration.
+
 When the base APK carries the old UDF reader, run `native/windows-iso/build.ps1` with the pinned libudfread tarball. Pass its two outputs to the release build using `-WindowsIsoLibrary <libuavf_windows_iso.so>` and `-UdfreadLibrary <libudfread.so>`. The old reader rejects the UDF partition layout used by the verified Windows 11 ARM64 25H2 ISO.
 
 The experimental Windows installer takes one Windows 11 ARM64 25H2 (ru-RU) ISO, build 26200.6584. U-AVF reads the ISO in place, adds the display and storage helpers to a private copy of WinPE, and assembles the workspace disk with the guest UEFI and the Windows installation files. The user selects only the Windows ISO.

@@ -10,7 +10,6 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
-import android.widget.PopupWindow;
 import android.widget.TextView;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
@@ -20,33 +19,33 @@ public final class RuntimeTransitionView extends FrameLayout {
     private static final int CANVAS=0xff101113, SURFACE=0xff1c1d20, LINE=0xff3a3c42;
     private static final int PRIMARY=0xfff5f5f7, SECONDARY=0xffa6a7af, ACCENT=0xff0a84ff;
     private static final int START=Gravity.START|Gravity.CENTER_VERTICAL;
-    private static final int END=Gravity.END|Gravity.CENTER_VERTICAL;
     private static final String[] BOOT_EVENTS={"Start requested","Virtual machine created","UEFI started",
         "Linux kernel","systemd userspace","GDM started","Display connected","Desktop presented"};
     private static final String[] BOOT_LABELS={"Запрос отправлен","Создание виртуальной машины","Запуск UEFI",
         "Загрузка ядра","Запуск служб","Подключение дисплея…","Ожидание первого кадра…","Рабочий стол готов"};
     private final RuntimeTransition model;
     private final BooleanSupplier windows;
-    private final Runnable forceStop,stopWindowsLaunch,recoverWindows,returnHome;
+    private final Runnable stopGuest,returnHome,reportAndExit;
     private ScreenLayout canvas;
-    private TextView heading,detail,forceAction;
-    private final TextView[] rowNames=new TextView[4], rowStates=new TextView[4];
-    private final View[] done=new View[4], pending=new View[4];
+    private TextView heading,detail;
     private StepProgressView progress;
     private View bootCard;
-    private TextView waitAction,cancelAction,launchStop,waitHint;
+    private TextView waitAction,launchStop,waitHint;
+    private HoldToConfirm.Label cancelAction;
     private View powerIcon;
-    private PopupWindow stopConfirmation;
+    private HoldToConfirm holdAction;
+    private boolean confirmingStop;
     private boolean bootActionsVisible;
     private String currentLayout="";
     private boolean forceAllowed=true;
     private boolean hiding;
 
     public RuntimeTransitionView(Context context,RuntimeTransition model,BooleanSupplier windows,
-                          Runnable forceStop,Runnable stopWindowsLaunch,Runnable recoverWindows,Runnable returnHome) {
+                          Runnable stopGuest,Runnable returnHome,Runnable reportAndExit) {
         super(context);
-        this.model=model;this.windows=windows;this.forceStop=forceStop;this.returnHome=returnHome;
-        this.stopWindowsLaunch=stopWindowsLaunch;this.recoverWindows=recoverWindows;
+        this.model=model;this.windows=windows;this.returnHome=returnHome;
+        this.stopGuest=stopGuest;
+        this.reportAndExit=reportAndExit;
         setBackgroundColor(CANVAS);setClickable(true);setFocusable(true);
         setVisibility(GONE);
     }
@@ -66,10 +65,10 @@ public final class RuntimeTransitionView extends FrameLayout {
         String layout=mode==RuntimeTransition.Mode.ERROR?"error":
             reconnect?"reconnect":
             operation==RuntimeTransition.Mode.SHUTDOWN?"shutdown":
-            operation==RuntimeTransition.Mode.REBOOT||win?"boot":
-            waiting?"waiting":operation==RuntimeTransition.Mode.BOOT?"boot":"power";
-        String key=layout+":"+operation+":"+os+":"+ProductAppearance.theme(getContext());
-        if(!key.equals(currentLayout)){currentLayout=key;build(layout,win);opening=true;}
+            "boot";
+        boolean storageFailure=mode==RuntimeTransition.Mode.ERROR && RuntimeTransition.isStorageFailure(model.detail());
+        String key=layout+":"+operation+":"+os+":"+ProductAppearance.theme(getContext())+":"+model.generation()+":"+storageFailure;
+        if(!key.equals(currentLayout)){currentLayout=key;build(layout,win,storageFailure);opening=true;}
         if(opening) PageMotion.showPanel(canvas);
         Map<String,String> events=model.events();
         if("shutdown".equals(layout)) {
@@ -87,30 +86,34 @@ public final class RuntimeTransitionView extends FrameLayout {
             boolean reconnecting=reconnect || (win && events.containsKey("Windows display reconnecting"));
             boolean install=win && events.containsKey("Windows installation");
             boolean setup=install || (win && events.containsKey("Windows setup"));
+            boolean waitingForWindowsFrame=win && events.containsKey("Windows kernel")
+                    && !events.containsKey("Display connected");
             String ready=setup?"Экран установки подключён":win?"Экран Windows подключён":"Рабочий стол готов";
-            String title=complete?ready:reboot?"Перезапускаем %s":reconnecting?"Восстанавливаем изображение %s":
+            String title=complete?ready:reboot?"Перезапускаем %s":reconnecting?"Подключаем экран %s":
                     install?"Установка Windows":setup?"Запускаем WinPE":"Запускаем %s";
             update(heading,title.contains("%s")?UiLanguage.format(title,os):UiLanguage.text(title));
             int last=-1;
             for(int i=0;i<BOOT_EVENTS.length;i++)if(events.containsKey(BOOT_EVENTS[i]))last=i;
             progress.complete(complete);
             String stage=complete?ready:reconnect
-                    ?waiting?"Восстановление изображения занимает больше времени":"Ожидание первого кадра…"
-                    :waiting && win
-                    ?reboot?"%s перезапускается дольше обычного":reconnecting?"Восстановление изображения занимает больше времени":
+                    ?waiting?"Подключение экрана занимает больше времени":"Ожидание первого кадра…"
+                    :waitingForWindowsFrame
+                    ?waiting?"Видеопоток Windows ещё не подключён":"Ожидание изображения Windows…"
+                    :waiting
+                    ?reboot?"%s перезапускается дольше обычного":reconnecting?"Подключение экрана занимает больше времени":
                      install?"Подготовка установки занимает больше времени":"%s запускается дольше обычного"
-                    :win && events.containsKey("Windows kernel") && !events.containsKey("Display connected")
-                    ?"Ожидание изображения Windows…":last<0?"Подготовка запуска…":BOOT_LABELS[last];
-            update(detail,stage.contains("%s")?UiLanguage.format(stage,os):UiLanguage.text(stage));
-            if(!reconnect || win) {
-                waitHint.setText(win && model.windowsPostInstall() && !complete
-                        ? UiLanguage.text("Первые запуски после установки могут занять 5–10 минут.") : "");
-                int stopVisibility=!complete && forceAllowed ? VISIBLE : GONE;
-                if(stopVisibility==GONE) closeStopConfirmation();
-                launchStop.setVisibility(stopVisibility);
-                powerIcon.setVisibility(stopVisibility);
-                showBootActions(waiting && forceAllowed);
-            }
+                    :win && events.containsKey("Virtual machine created") && !events.containsKey("Windows kernel")
+                    ?"Ожидание запуска Windows…":last<0?"Подготовка запуска…":BOOT_LABELS[last];
+            waitHint.setText(win && model.windowsPostInstall() && !complete
+                    ? UiLanguage.text("Первые запуски после установки могут занять 5–10 минут.") : "");
+            boolean canStop = !complete && forceAllowed;
+            if (!canStop) confirmingStop = false;
+            launchStop.setVisibility(canStop ? VISIBLE : GONE);
+            powerIcon.setVisibility(canStop ? VISIBLE : GONE);
+            update(waitAction, UiLanguage.text(confirmingStop ? "Отмена" : "Ждать"));
+            update(detail, confirmingStop ? UiLanguage.text("Вы хотите остановить запуск?")
+                    : stage.contains("%s") ? UiLanguage.format(stage,os) : UiLanguage.text(stage));
+            showBootActions(canStop && (waiting || confirmingStop));
             return;
         }
         if("error".equals(layout)) {
@@ -118,38 +121,14 @@ public final class RuntimeTransitionView extends FrameLayout {
                 operation==RuntimeTransition.Mode.SHUTDOWN?"Не удалось завершить %s":
                 operation==RuntimeTransition.Mode.REBOOT?"Не удалось перезапустить %s":"Не удалось запустить %s",os));
             update(detail,model.detail());
-            forceAction.setVisibility(forceAllowed?VISIBLE:GONE);
+            if (holdAction != null) holdAction.view.setEnabled(forceAllowed);
             return;
         }
-        if("waiting".equals(layout)) {
-            update(heading,UiLanguage.format(operation==RuntimeTransition.Mode.SHUTDOWN?"%s завершает работу дольше обычного":
-                operation==RuntimeTransition.Mode.REBOOT?"%s перезапускается дольше обычного":"%s запускается дольше обычного",os));
-            if(operation==RuntimeTransition.Mode.SHUTDOWN) {
-                setRow(0,"Запрос завершения",events.containsKey("Shutdown requested"));
-                setRow(1,"Синхронизация файлов",events.containsKey("Filesystem sync"));
-                setRow(2,"VM остановлена",events.containsKey("VM stopped"));
-            } else {
-                boolean winpe=win&&events.containsKey("Windows kernel");
-                setRow(0,winpe?"Ядро Windows":win?"UEFI":"Ядро Linux",
-                        winpe||events.containsKey(win?"UEFI started":"Linux kernel"));
-                setRow(1,win?"Виртуальная машина":"systemd",events.containsKey(win?"Virtual machine created":"systemd userspace"));
-                setRow(2,"Дисплей",events.containsKey("Display connected"));
-            }
-            forceAction.setEnabled(forceAllowed);
-            return;
-        }
-        boolean restart=operation==RuntimeTransition.Mode.REBOOT;
-        update(heading,UiLanguage.format(restart?"Перезапускаем %s":"Завершаем %s",os));
-        setRow(0,restart?"Запрос перезапуска":"Запрос завершения",events.containsKey(restart?"Restart requested":"Shutdown requested"));
-        setRow(1,restart?"Остановка гостя":"Гостевые службы",events.containsKey(restart?"VM stopped":"systemd stopping services"));
-        setRow(2,restart?(win?"UEFI":"Загрузка ядра"):"Синхронизация файлов",events.containsKey(restart?(win?"UEFI started":"Linux kernel"):"Filesystem sync"));
-        setRow(3,restart?"Восстановление дисплея":"VM остановлена",events.containsKey(restart?"Display connected":"VM stopped"));
-        long elapsed=model.elapsed(now);
-        update(detail,UiLanguage.format("Прошло %02d:%02d",elapsed/60,elapsed%60));
     }
 
-    private void build(String layout,boolean win) {
+    private void build(String layout,boolean win,boolean storageFailure) {
         closeStopConfirmation();
+        holdAction = null;
         removeAllViews();
         canvas=new ScreenLayout(getContext());
         setBackground(ScreenLayout.wallpaper(getContext()));
@@ -163,74 +142,54 @@ public final class RuntimeTransitionView extends FrameLayout {
             progress=new StepProgressView(getContext());
             canvas.widget(progress,848,846,864,16);
             detail=canvas.text("",848,894,864,42,26,SECONDARY,false,Gravity.CENTER);
-            if("reconnect".equals(layout))
-                canvas.outlineAction("На главную",160,56,360,88,32,returnHome);
-            if((!"reconnect".equals(layout) || win) && !shuttingDown) {
+            if (!shuttingDown) {
                 bootActionsVisible=false;
                 waitHint=canvas.text("",848,944,864,56,25,SECONDARY,false,Gravity.CENTER);
-                launchStop=canvas.button("",1644,608,84,82,42,PRIMARY,0xff303238,LINE,26,
-                        ()->confirmWindowsStop(launchStop));
+                launchStop=canvas.button("",1644,608,84,82,42,PRIMARY,0xff303238,LINE,26,this::confirmStop);
                 launchStop.setContentDescription(UiLanguage.text("Остановить запуск"));
                 powerIcon=new PowerIcon(getContext());
                 canvas.widget(powerIcon,1666,629,40,40);
-                powerIcon.setOnClickListener(view -> confirmWindowsStop(launchStop));
-                waitAction=canvas.button("Ждать",848,1012,420,82,30,PRIMARY,ACCENT,0,28,
-                    ()->{model.keepWaiting(SystemClock.elapsedRealtime());refresh();});
-                cancelAction=canvas.button("Остановить",1292,1012,420,82,30,PRIMARY,SURFACE,LINE,28,
-                        ()->confirmWindowsStop(cancelAction));
+                powerIcon.setOnClickListener(view -> confirmStop());
+                waitAction=canvas.button("Ждать",848,1012,420,82,30,PRIMARY,ACCENT,0,28,()->{
+                    if (!confirmingStop) model.keepWaiting(SystemClock.elapsedRealtime());
+                    confirmingStop=false;
+                    refresh();
+                });
+                cancelAction=holdButton(1292,1012,420,82);
+                holdAction=new HoldToConfirm(cancelAction,this::stopCurrentGuest);
                 waitAction.setVisibility(INVISIBLE);
                 cancelAction.setVisibility(INVISIBLE);
             }
             return;
         }
-        boolean isWaiting="waiting".equals(layout), error="error".equals(layout);
-        if(error) {
-            bootCard=canvas.shape(570,437,1420,700,SURFACE,LINE,40);
-            canvas.shape(630,495,84,84,0xff492d30,0,42);
-            canvas.text("!",630,495,84,84,48,0xffffada7,true,Gravity.CENTER);
-            heading=canvas.text("",745,493,1175,93,47,PRIMARY,true,START);
-            canvas.shape(630,633,1300,198,0xff242529,LINE,24);
-            detail=canvas.text("",664,654,1232,155,31,SECONDARY,false,START);
-            canvas.button(win?"Открыть воркспейс":"На главную",630,869,638,88,31,
-                    0xffffffff,ACCENT,0,28,win?recoverWindows:returnHome);
-            canvas.button("Скопировать ошибку",1292,869,638,88,31,PRIMARY,0xff303238,LINE,28,()->{
-                var clipboard=getContext().getSystemService(android.content.ClipboardManager.class);
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("U-AVF", model.detail()));
-            });
-            forceAction=canvas.button("Принудительно остановить…",630,988,638,82,29,
-                    0xffffada7,0xff492d30,0,26,()->{
-                        if(forceAllowed) {
-                            if(win) confirmWindowsStop(forceAction);
-                            else forceStop.run();
-                        }
-                    });
-            if(win) canvas.button("На главную",1292,988,638,82,29,SECONDARY,0,0,26,returnHome);
-            return;
-        }
-        heading=canvas.text("",160,224,2240,88,64,PRIMARY,true,START);
-        if(isWaiting)canvas.text("Состояние",320,460,1700,40,26,SECONDARY,false,START);
-        canvas.shape(isWaiting?320:400,isWaiting?520:488,isWaiting?1920:1760,isWaiting?360:704,SURFACE,0,32);
-        int count=isWaiting?3:4;
-        for(int i=0;i<count;i++) {
-            int top=(isWaiting?520:544)+i*(isWaiting?120:104);
-            if(!isWaiting) {
-                done[i]=canvas.asset("v12/d3abb-svg.png",460,top+24,40,40);
-                pending[i]=canvas.asset("v12/39050-svg.png",460,top+24,40,40);
-            }
-            rowNames[i]=canvas.text("",isWaiting?360:532,top,1300,96,32,PRIMARY,false,START);
-            rowStates[i]=canvas.text("",isWaiting?1840:1700,top,360,96,30,SECONDARY,false,END);
-        }
-        if(isWaiting) {
-            canvas.button("Продолжить ожидание",320,1052,426,96,32,PRIMARY,ACCENT,0,48,
-                ()->{model.keepWaiting(SystemClock.elapsedRealtime());refresh();});
-            forceAction=canvas.button("Принудительно остановить…",780,1052,520,96,32,PRIMARY,0,0,0,forceStop);
+        bootCard=canvas.shape(570,437,1420,660,SURFACE,LINE,40);
+        canvas.shape(630,495,84,84,0xff492d30,0,42);
+        canvas.text("!",630,495,84,84,48,0xffffada7,true,Gravity.CENTER);
+        heading=canvas.text("",745,493,1175,93,47,PRIMARY,true,START);
+        canvas.shape(630,633,1300,198,0xff242529,LINE,24);
+        detail=canvas.text("",664,654,1232,155,31,SECONDARY,false,START);
+        if (forceAllowed) {
+            canvas.button("Выйти",820,897,440,88,31,PRIMARY,ACCENT,0,44,returnHome);
+            HoldToConfirm.Label stop=holdButton(1300,897,440,88);
+            holdAction=new HoldToConfirm(stop,this::stopCurrentGuest);
+        } else if (storageFailure) {
+            canvas.button("Выйти",1080,897,400,88,31,PRIMARY,ACCENT,0,44,returnHome);
         } else {
-            detail=canvas.text("",456,1036,1648,52,28,SECONDARY,false,START);
+            canvas.button("Выйти",810,897,400,88,31,PRIMARY,0xff303238,LINE,44,returnHome);
+            canvas.button("Сообщить и выйти",1250,897,500,88,31,PRIMARY,ACCENT,0,44,reportAndExit);
+            canvas.text("Отчёт содержит код ошибки и анонимный ID установки.",664,1002,1232,56,23,
+                    SECONDARY,false,Gravity.CENTER);
         }
+    }
+
+    private HoldToConfirm.Label holdButton(int x, int y, int width, int height) {
+        return canvas.button(new HoldToConfirm.Label(getContext()), "Удерживайте для остановки",
+                x,y,width,height,27,PRIMARY,0xff492d30,0,()->{});
     }
 
     private void showBootActions(boolean visible) {
         cancelAction.setEnabled(forceAllowed);
+        if (!visible && holdAction != null) holdAction.cancel();
         if(visible==bootActionsVisible)return;
         bootActionsVisible=visible;
         bootCard.setPivotY(0);
@@ -239,24 +198,21 @@ public final class RuntimeTransitionView extends FrameLayout {
         animateBootAction(cancelAction,visible);
     }
 
-    private void confirmWindowsStop(View anchor) {
-        if(!forceAllowed || (stopConfirmation!=null && stopConfirmation.isShowing())) return;
-        int generation=model.generation();
-        boolean error=model.mode()==RuntimeTransition.Mode.ERROR;
-        stopConfirmation=ProductDialog.confirmFrom(anchor,bootCard,
-                error?"Остановить Windows?":model.operation()==RuntimeTransition.Mode.REBOOT
-                        ?"Остановить перезапуск?":"Вы хотите остановить запуск?",()->{
-            if(forceAllowed && model.generation()==generation && model.mode()!=RuntimeTransition.Mode.COMPLETE
-                    && model.visible()) {
-                stopWindowsLaunch.run();
-            }
-        });
+    private void confirmStop() {
+        if (!forceAllowed || confirmingStop) return;
+        confirmingStop=true;
+        refresh();
+    }
+
+    private void stopCurrentGuest() {
+        if (forceAllowed && model.visible() && model.mode()!=RuntimeTransition.Mode.COMPLETE) {
+            stopGuest.run();
+        }
     }
 
     private void closeStopConfirmation() {
-        if(stopConfirmation==null) return;
-        stopConfirmation.dismiss();
-        stopConfirmation=null;
+        confirmingStop=false;
+        if (holdAction != null) holdAction.cancel();
     }
 
     public void hide() {
@@ -307,18 +263,12 @@ public final class RuntimeTransitionView extends FrameLayout {
         }
     }
 
-    private void setRow(int index,String name,boolean seen) {
-        update(rowNames[index],UiLanguage.text(name));
-        update(rowStates[index],UiLanguage.text(seen?"Подтверждено":"Ожидание"));
-        if(currentLayout.startsWith("power:")) {
-            done[index].setVisibility(seen?VISIBLE:INVISIBLE);
-            pending[index].setVisibility(seen?INVISIBLE:VISIBLE);
-        }
-    }
-
     private static void update(TextView view,String text) {
         if(!android.text.TextUtils.equals(view.getText(),text))view.setText(text);
     }
 
-    public void allowForceStop(boolean allowed) {forceAllowed=allowed;}
+    public void allowForceStop(boolean allowed) {
+        if (forceAllowed != allowed && model.mode() == RuntimeTransition.Mode.ERROR) currentLayout = "";
+        forceAllowed=allowed;
+    }
 }

@@ -24,10 +24,9 @@ public final class DropdownMenu {
         LinearLayout list=new LinearLayout(context);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(pad,pad,pad,pad);
-        GradientDrawable card=new GradientDrawable();
-        card.setColor(ProductAppearance.tint(context,0xff27282c));
-        card.setCornerRadius(16*density);
-        card.setStroke(Math.max(1,Math.round(density)),ProductAppearance.tint(context,0xff3a3c42));
+        GradientDrawable card=ProductAppearance.matte(ProductAppearance.theme(context),0xff27282c);
+        card.setCornerRadius(24*density);
+        card.setStroke(Math.max(1,Math.round(density)),0x34ffffff);
         Rect bounds=new Rect();
         anchor.getWindowVisibleDisplayFrame(bounds);
         int rowHeight=Math.round(48*density);
@@ -35,14 +34,20 @@ public final class DropdownMenu {
         measure.setTextSize(15*anchor.getResources().getDisplayMetrics().scaledDensity);
         float widest=0;
         for(String option:options)widest=Math.max(widest,measure.measureText(UiLanguage.text(option)));
-        int width=Math.min(Math.max(Math.round(220*density),(int)Math.ceil(widest)+pad*6),
+        int width=Math.min(Math.max(Math.round(220*density),(int)Math.ceil(widest)+pad*11),
                 Math.max(1,bounds.width()-pad*2));
         int height=Math.min(rowHeight*options.length+pad*2,Math.max(rowHeight,bounds.height()-pad*2));
         ScrollView scroll=new ScrollView(context);
         scroll.setFillViewport(true);
         scroll.addView(list,new ScrollView.LayoutParams(-1,ViewGroup.LayoutParams.WRAP_CONTENT));
-        PopupWindow popup=new PopupWindow(scroll,width,height,true);
-        popup.setBackgroundDrawable(card);
+        scroll.setBackground(card);
+        scroll.setClipToOutline(true);
+        View contents=GlassBackdrop.wrap(context,scroll,Math.round(24*density));
+        PopupWindow popup=new PopupWindow(contents,width,height,true);
+        GradientDrawable outline=new GradientDrawable();
+        outline.setColor(0x01000000);
+        outline.setCornerRadius(24*density);
+        popup.setBackgroundDrawable(outline);
         popup.setElevation(12*density);
         popup.setOutsideTouchable(true);
         popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
@@ -58,13 +63,20 @@ public final class DropdownMenu {
             row.setMaxLines(2);
             row.setPadding(2*pad,0,2*pad,0);
             row.setSelected(checked);
+            var icon=new StrokeIcon(checked?StrokeIcon.Kind.CHECK:StrokeIcon.Kind.CHOICE,
+                    checked?Color.WHITE:0xffa6a7af);
+            int iconSize=Math.round(19*density);
+            icon.setBounds(0,0,iconSize,iconSize);
+            row.setCompoundDrawablesRelative(icon,null,null,null);
+            row.setCompoundDrawablePadding(2*pad);
             if(checked) {
                 GradientDrawable highlight=new GradientDrawable();
-                highlight.setColor(ProductAppearance.tint(context,0xff34363b));
-                highlight.setCornerRadius(10*density);
+                highlight.setColor(ProductAppearance.selectionFill(context));
+                highlight.setCornerRadius(rowHeight/2f);
+                highlight.setStroke(Math.max(1,Math.round(density)), ProductAppearance.accent(context));
                 row.setBackground(highlight);
             }
-            ScreenLayout.pressFeedback(row);
+            ScreenLayout.roundedPress(row,rowHeight/2f,rowHeight);
             row.setFocusable(true);
             row.setOnClickListener(view->{popup.dismiss();action.accept(choice);});
             list.addView(row,new LinearLayout.LayoutParams(-1,rowHeight));

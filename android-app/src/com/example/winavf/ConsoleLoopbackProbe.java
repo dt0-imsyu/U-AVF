@@ -127,14 +127,14 @@ final class ConsoleLoopbackProbe {
     }
 
     private Object buildConfig(File kernel) throws Exception {
-        Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
-        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
+        Class<?> imageType = AvfCapabilities.type(AVF + "VirtualMachineCustomImageConfig");
+        Object image = AvfCapabilities.type(imageType.getName() + "$Builder").getConstructor().newInstance();
         set(image, "setName", String.class, VM);
-        set(image, "setOsName", String.class, "winavf-console-binary-echo");
+        AvfCapabilities.optional(image, "setOsName", String.class, "winavf-console-binary-echo");
         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
 
-        Class<?> configType = Class.forName(AVF + "VirtualMachineConfig");
-        Object builder = Class.forName(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
+        Class<?> configType = AvfCapabilities.type(AVF + "VirtualMachineConfig");
+        Object builder = AvfCapabilities.type(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
         set(builder, "setProtectedVm", boolean.class, false);
         set(builder, "setDebugLevel", int.class, 1);
         set(builder, "setCpuTopology", int.class, configType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
@@ -151,11 +151,11 @@ final class ConsoleLoopbackProbe {
     }
 
     private static void set(Object owner, String method, Class<?> type, Object value) throws Exception {
-        owner.getClass().getMethod(method, type).invoke(owner, value);
+        AvfCapabilities.required(owner, method, type, value);
     }
 
     private static Object invoke(Object owner, String method) throws Exception {
-        return owner.getClass().getMethod(method).invoke(owner);
+        return AvfCapabilities.required(owner, method);
     }
 
     private static byte[] pattern() {

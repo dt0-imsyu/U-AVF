@@ -108,7 +108,9 @@ def send_packet(packet):
         except BlockingIOError:
             select.select([],[stream],[],min(.1,max(0,deadline-time.monotonic())))
 def read_input():
-    try: bridge.input_loop(allow_greeter=True)
+    # Reuse the session selected before dropping privileges. The GDM account
+    # cannot reliably rediscover the Xorg processes used by the capture.
+    try: bridge.input_loop(session_env=os.environ.copy())
     finally: stop.set()
 if not ctypes.CDLL('libX11.so.6').XInitThreads():
     raise RuntimeError('Xlib thread initialization failed')
@@ -122,24 +124,32 @@ def current_geometry(modes):
     return tuple(map(int,current.groups()))
 
 modes=subprocess.check_output(['xrandr','--current'],text=True,timeout=5)
-outputs=re.split(r'(?m)(?=^\S+ (?:dis)?connected\b)',modes)
-output=next(section for section in outputs if ' connected primary' in section.splitlines()[0]
-            or ' connected ' in section.splitlines()[0])
-supported=set(re.findall(r'(?m)^\s+(\d+x\d+)\s',output))
-desired='%dx%d'%requested_size
-if desired in supported and current_geometry(modes)!=requested_size:
-    subprocess.run(['xrandr','--output',output.split()[0],'--mode',desired],check=True,timeout=5)
-    modes=subprocess.check_output(['xrandr','--current'],text=True,timeout=5)
 width,height=current_geometry(modes)
-if (width,height) not in DISPLAY_SIZES:
-    if '1920x1200' not in supported: raise RuntimeError('No supported UVF1 screen geometry')
-    subprocess.run(['xrandr','--output',output.split()[0],'--mode','1920x1200'],check=True,timeout=5)
-    width,height=current_geometry(subprocess.check_output(['xrandr','--current'],text=True,timeout=5))
+software_capture=os.environ.get('UAVF_ENCODED_KEEP_NATIVE_MODE') == '1'
+if software_capture:
+    # On AVF platform-default 2D, a RandR mode change can stall Xorg itself.
+    if (width,height) not in DISPLAY_SIZES | {(1024,768)}:
+        raise RuntimeError(f'Unsupported native UVF1 geometry: {width}x{height}')
+    print(f'ENCODED_NATIVE_MODE={width}x{height}',file=sys.stderr,flush=True)
+else:
+    outputs=re.split(r'(?m)(?=^\S+ (?:dis)?connected\b)',modes)
+    output=next(section for section in outputs if ' connected primary' in section.splitlines()[0]
+                or ' connected ' in section.splitlines()[0])
+    supported=set(re.findall(r'(?m)^\s+(\d+x\d+)\s',output))
+    desired='%dx%d'%requested_size
+    if desired not in supported:
+        desired='1920x1200' if (width,height) not in DISPLAY_SIZES else f'{width}x{height}'
+    if desired in supported and desired != f'{width}x{height}':
+        subprocess.run(['xrandr','--output',output.split()[0],'--mode',desired],check=True,timeout=5)
+        width,height=current_geometry(subprocess.check_output(['xrandr','--current'],text=True,timeout=5))
     if (width,height) not in DISPLAY_SIZES: raise RuntimeError('No supported UVF1 screen geometry')
 
+input_format='BGRA' if software_capture else 'I420'
+conversion='! videoconvert ! video/x-raw,format=I420,colorimetry=bt601 ' if software_capture else ''
 pipeline=Gst.parse_launch(
     'appsrc name=source is-live=true format=time block=false max-buffers=1 leaky-type=downstream '
-    f'! video/x-raw,format=I420,width={width},height={height},framerate=0/1,colorimetry=bt601 '
+    f'! video/x-raw,format={input_format},width={width},height={height},framerate=0/1 '
+    + conversion +
     '! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream '
     '! x264enc name=encoder tune=zerolatency speed-preset=ultrafast threads=4 '
     'sliced-threads=true byte-stream=true key-int-max=60 pass=qual quantizer=25 bitrate=32000 '
@@ -189,18 +199,36 @@ def captured(data,stamp):
     counts['captured']+=1
     if source.emit('push-buffer',b)!=Gst.FlowReturn.OK: stop.set()
 def capture():
+    capture_env=os.environ.copy()
+    capture_env['UAVF_CAPTURE_SIZE']=f'{width}x{height}'
+    if software_capture:
+        capture_env['UAVF_CAPTURE_COMPOSITE_OVERLAY']='1'
+    child=bridge.capture_supervisor('raw-session' if software_capture else 'encoded',env=capture_env)
     try:
-        result=runpy.run_path(str(HERE/'uavf-encoded-capture.py'),init_globals={
-            'frame_consumer':captured,'stream_stop_event':stop,
-            'expected_stream_size':(width,height),
-            'damage_sync':True,'async_readback':True,'persistent_stream':True})
-        print('ENCODED_CAPTURE_END='+str(result.get('report')),file=sys.stderr,flush=True)
-    finally: stop.set()
+        while not stop.is_set():
+            if software_capture:
+                if stop.wait(1/30):
+                    break
+                data,stamp=child.next_frame(request=True, wait_for_recovery=False)
+                if len(data)!=8+width*height*4 or struct.unpack_from('<II',data)!=(width,height):
+                    raise RuntimeError('CAPTURE_CHILD_BGRA_GEOMETRY_CHANGED')
+                data=data[8:]
+            else:
+                data,stamp=child.next_frame()
+                if len(data)!=width*height*3//2:
+                    raise RuntimeError('CAPTURE_CHILD_I420_SIZE_INVALID')
+            captured(data,stamp)
+    except Exception as error:
+        print('ENCODED_CAPTURE_ERROR='+str(error),file=sys.stderr,flush=True)
+    finally:
+        child.close()
+        stop.set()
 
 pipeline.set_state(Gst.State.PLAYING)
 worker=threading.Thread(target=capture,name='uavf-gpu-capture')
 worker.start()
-print(f'ENCODED_RUNTIME_READY=GPU_I420_X264_UVF1_{width}x{height}_INPUT_UIN1',file=sys.stderr,flush=True)
+capture_backend='X11_BGRA' if software_capture else 'GPU_I420'
+print(f'ENCODED_RUNTIME_READY={capture_backend}_X264_UVF1_{width}x{height}_INPUT_UIN1',file=sys.stderr,flush=True)
 try:
     previous=dict(counts); before=time.monotonic()
     while not stop.wait(5):

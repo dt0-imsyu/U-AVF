@@ -10,6 +10,11 @@ Status terms used here:
 - **Open:** A requirement has not yet been completed.
 - **Unconfirmed:** The exact source or origin has not been established.
 
+Build 107 and build 105 have the same APK asset and native-library entry
+names, sizes and ZIP checksums. Build 107 contains the six legal documents
+listed in the [integration status](UAVF125-COMPATIBILITY-STATUS.md).
+The source and redistribution checks below still apply to these builds.
+
 ## U-AVF 1.2 additions
 
 - **libudfread 1.2.0** (VLC authors and VideoLAN, LGPL-2.1-or-later) ships as the
@@ -52,7 +57,7 @@ U-AVF installs Windows from an ISO supplied by the user; the ISO is not bundled.
 
 | Bundled component | Identification | Open release check |
 | --- | --- | --- |
-| EDK2 guest firmware (`qemu_efi.fd`) | r11 build; build inputs and SHA-256 recorded in [the firmware checkpoint](../R11_DEBUG_UART_ALIGNMENT_RUNTIME_2026-09-08.md) | Match the release kit to that build and carry its BSD-family notices. |
+| EDK2 guest firmware (`qemu_efi.fd`) | The signed 1.2.5 candidate 96 contains the shared EDK2 with SHA-256 `A38A19AF954EE660095AB886C6A0698881BB213C1B25F6A768101F3C0E8CA13B`. The [r11 checkpoint](../R11_DEBUG_UART_ALIGNMENT_RUNTIME_2026-09-08.md) applies to older builds. | Match the release kit to the current shared firmware and carry its BSD-family notices. |
 | OpenH264 (`openh264.dll`) | Byte-identical to the Windows ARM64 DLL from Cisco OpenH264 2.5.1. [Cisco release](https://github.com/cisco/openh264/releases/tag/2.5.1) | Resolve terms for bundling the codec inside the APK. [Cisco binary terms](https://www.openh264.org/BINARY_LICENSE.txt) |
 | ARM64 VirtIO storage and vsock drivers | Both INFs report `DriverVer=11/10/2025,100.102.104.29300`. Microsoft-signed catalogs verify both INFs and both kernel binaries. | Identify the distribution package that supplied the files and verify the bundled user-mode tools against it. [VirtIO driver license](https://github.com/virtio-win/kvm-guest-drivers-windows/blob/master/LICENSE) |
 | Windows boot configuration patch (`bcd.patch`) | Reconstructs a prepared BCD from the selected ISO's stock BCD | Review the literals carried in the patch. |
@@ -108,6 +113,13 @@ The findings below were recorded from a signed APK. They should not be read as p
   For the latter, the shipped `libgstx264.so` matches, not merely its notice. A
   newer x264 `-2build2` matches only copyright text and is explicitly not
   counted as the binary's source association.
+- Candidate 92's diagnostic initrd contains 65 recorded Ubuntu binary
+  packages. The release APK inventory matched the local package hashes, and
+  all 40 corresponding source package versions were downloaded from the
+  signed Ubuntu archive indexes and checked against their DSC SHA-256 listings.
+  The local evidence is in `D:/uavf125-platform-code92/diagnostic-sources`.
+  This covers the Ubuntu packages in the diagnostic renderer and encoder
+  runtime. The kernel, U-Boot, and other APK payloads have separate provenance.
 - The shipped X0tigervnc scraper matches the `1.13.1+dfsg-2build2` ELF
   (`8CD3BEB524AAFB0D54635EA2E0FF81F3D008BE780DB41961FC6794F10B90624B`) with
   checksum-verified DSC and source components. This is independent of the

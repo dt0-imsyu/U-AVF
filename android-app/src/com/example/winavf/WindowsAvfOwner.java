@@ -8,7 +8,6 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import java.io.File;
-import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.util.function.IntConsumer;
 
@@ -28,72 +27,64 @@ final class WindowsAvfOwner {
 
     static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
                             boolean matchHostCpus, boolean readOnly) throws ReflectiveOperationException {
-        Class<?> custom = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
-        Object customBuilder = Class.forName(custom.getName() + "$Builder").getConstructor().newInstance();
-        set(customBuilder, "setName", String.class, "VmRun");
-        set(customBuilder, "setOsName", String.class, "");
-        set(customBuilder, "setKernelPath", String.class, wrapper.getAbsolutePath());
-        set(customBuilder, "useNetwork", boolean.class, false);
-        set(customBuilder, "useAutoMemoryBalloon", boolean.class, true);
-        Class<?> diskType = Class.forName(custom.getName() + "$Disk");
-        Object guestDisk = diskType.getMethod(readOnly ? "RODisk" : "RWDisk", String.class)
-                .invoke(null, disk.getAbsolutePath());
-        set(customBuilder, "addDisk", diskType, guestDisk);
-        Object image = customBuilder.getClass().getMethod("build").invoke(customBuilder);
+        return rawConfig(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly, null);
+    }
 
-        Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
-        Object builder = Class.forName(config.getName() + "$Builder").getConstructor(Context.class)
-                .newInstance(context);
-        set(builder, "setProtectedVm", boolean.class, false);
-        set(builder, "setMemoryBytes", long.class, memoryBytes);
-        int topology = config.getField(matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU")
-                .getInt(null);
-        set(builder, "setCpuTopology", int.class, topology);
+    static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
+                            boolean matchHostCpus, boolean readOnly, File recovery) throws ReflectiveOperationException {
+        Class<?> custom = AvfConfigAdapter.imageType();
+        Object customBuilder = AvfConfigAdapter.imageBuilder(custom, "VmRun", "", wrapper);
+        AvfConfigAdapter.configureNetwork(customBuilder, false);
+        AvfCapabilities.optional(customBuilder, "useAutoMemoryBalloon", boolean.class, true);
+        Class<?> diskType = AvfCapabilities.type(custom.getName() + "$Disk");
+        if (recovery != null) AvfConfigAdapter.addDisk(customBuilder, diskType, recovery, true);
+        AvfConfigAdapter.addDisk(customBuilder, diskType, disk, readOnly);
+        Object image = AvfCapabilities.required(customBuilder, "build");
+
+        Class<?> config = AvfCapabilities.type("android.system.virtualmachine.VirtualMachineConfig");
+        Object builder = AvfConfigAdapter.vmBuilder(context, memoryBytes,
+                matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU");
         set(builder, "setConsoleInputDevice", String.class, "ttyS0");
         set(builder, "setCustomImageConfig", custom, image);
-        Method toRaw = config.getDeclaredMethod("toVsRawConfig");
-        toRaw.setAccessible(true);
-        Object raw = toRaw.invoke(builder.getClass().getMethod("build").invoke(builder));
-        Class<?> inputDevice = Class.forName("android.system.virtualizationservice.InputDevice");
-        raw.getClass().getField("inputDevices").set(raw, Array.newInstance(inputDevice, 0));
+        Method toRaw = AvfCapabilities.declaredMethod(config, "toVsRawConfig");
+        Object raw = AvfCapabilities.invoke(toRaw, AvfCapabilities.required(builder, "build"));
+        if (!AvfCapabilities.clearRawInputDevices(raw))
+            android.util.Log.i("UAVF-Windows", "AVF inputDevices is unavailable. Keeping framework defaults.");
         return raw;
     }
 
     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
-        Class<?> parcelType = Class.forName("android.system.virtualizationservice.VirtualMachineConfig");
-        parcel = parcelType.getMethod("rawConfig", raw.getClass()).invoke(null, raw);
-        Class<?> owner = Class.forName("android.system.virtualmachine.VirtualizationService");
-        Method instance = owner.getDeclaredMethod("getInstance");
-        instance.setAccessible(true);
-        serviceHolder = instance.invoke(null);
-        Method binder = owner.getDeclaredMethod("getBinder");
-        binder.setAccessible(true);
-        service = binder.invoke(serviceHolder);
+        Class<?> parcelType = AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineConfig");
+        parcel = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(parcelType, "rawConfig", raw.getClass()), null, raw);
+        Class<?> owner = AvfCapabilities.type("android.system.virtualmachine.VirtualizationService");
+        Method instance = AvfCapabilities.declaredMethod(owner, "getInstance");
+        serviceHolder = AvfCapabilities.invoke(instance, null);
+        Method binder = AvfCapabilities.declaredMethod(owner, "getBinder");
+        service = AvfCapabilities.invoke(binder, serviceHolder);
 
-        Class<?> serviceApi = Class.forName("android.system.virtualizationservice.IVirtualizationService");
-        Class<?> vmApi = Class.forName("android.system.virtualizationservice.IVirtualMachine");
-        connectVsock = vmApi.getMethod("connectVsock", int.class);
-        stop = vmApi.getMethod("stop");
-        getState = vmApi.getMethod("getState");
-        deadState = Class.forName("android.system.virtualizationservice.VirtualMachineState")
-                .getField("DEAD").getInt(null);
-        create = serviceApi.getMethod("createVm", parcelType, ParcelFileDescriptor.class,
+        Class<?> serviceApi = AvfCapabilities.type("android.system.virtualizationservice.IVirtualizationService");
+        Class<?> vmApi = AvfCapabilities.type("android.system.virtualizationservice.IVirtualMachine");
+        connectVsock = AvfCapabilities.requiredMethod(vmApi, "connectVsock", int.class);
+        stop = AvfCapabilities.requiredMethod(vmApi, "stop");
+        getState = AvfCapabilities.requiredMethod(vmApi, "getState");
+        deadState = AvfCapabilities.field(AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineState"),
+                "DEAD", false).getInt(null);
+        create = AvfCapabilities.requiredMethod(serviceApi, "createVm", parcelType, ParcelFileDescriptor.class,
                 ParcelFileDescriptor.class, ParcelFileDescriptor.class, ParcelFileDescriptor.class);
-        start = vmApi.getMethod("start");
+        start = AvfCapabilities.requiredMethod(vmApi, "start");
     }
 
     Object create(ParcelFileDescriptor serialOut, ParcelFileDescriptor serialIn,
                   ParcelFileDescriptor log) throws ReflectiveOperationException {
-        return create.invoke(service, parcel, serialOut, serialIn, log, null);
+        return AvfCapabilities.invoke(create, service, parcel, serialOut, serialIn, log, null);
     }
 
-    void start(Object vm) throws ReflectiveOperationException { start.invoke(vm); }
+    void start(Object vm) throws ReflectiveOperationException { AvfCapabilities.invoke(start, vm); }
 
     void observeDeath(Object vm, IntConsumer callback) throws ReflectiveOperationException {
-        Class<?> api = Class.forName("android.system.virtualizationservice.IVirtualMachineCallback");
-        Class<?> stub = Class.forName(api.getName() + "$Stub");
-        var field = stub.getDeclaredField("TRANSACTION_onDied");
-        field.setAccessible(true);
+        Class<?> api = AvfCapabilities.type("android.system.virtualizationservice.IVirtualMachineCallback");
+        Class<?> stub = AvfCapabilities.type(api.getName() + "$Stub");
+        var field = AvfCapabilities.field(stub, "TRANSACTION_onDied", true);
         int onDied = field.getInt(null);
         String descriptor = api.getName();
         lifecycleCallback = new Binder() {
@@ -109,23 +100,25 @@ final class WindowsAvfOwner {
             }
         };
         lifecycleCallback.attachInterface(null, descriptor);
-        Object proxy = stub.getMethod("asInterface", IBinder.class).invoke(null, lifecycleCallback);
-        Class.forName("android.system.virtualizationservice.IVirtualMachine")
-                .getMethod("registerCallback", api).invoke(vm, proxy);
+        Object proxy = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(stub, "asInterface", IBinder.class),
+                null, lifecycleCallback);
+        AvfCapabilities.invoke(AvfCapabilities.requiredMethod(
+                AvfCapabilities.type("android.system.virtualizationservice.IVirtualMachine"),
+                "registerCallback", api), vm, proxy);
     }
 
-    void stop(Object vm) throws ReflectiveOperationException { stop.invoke(vm); }
+    void stop(Object vm) throws ReflectiveOperationException { AvfCapabilities.invoke(stop, vm); }
 
     boolean hasExited(Object vm) throws ReflectiveOperationException {
-        return ((Number) getState.invoke(vm)).intValue() == deadState;
+        return ((Number) AvfCapabilities.invoke(getState, vm)).intValue() == deadState;
     }
 
     ParcelFileDescriptor connectVsock(Object vm, int port) throws ReflectiveOperationException {
-        return (ParcelFileDescriptor) connectVsock.invoke(vm, port);
+        return (ParcelFileDescriptor) AvfCapabilities.invoke(connectVsock, vm, port);
     }
 
     private static void set(Object target, String name, Class<?> type, Object value)
             throws ReflectiveOperationException {
-        target.getClass().getMethod(name, type).invoke(target, value);
+        AvfCapabilities.required(target, name, type, value);
     }
 }

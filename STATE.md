@@ -1,3 +1,284 @@
+## 2026-12-01 Windows video and Ubuntu boot on code 72
+
+Engineering code 79 attached the stopped Windows workspace to Ubuntu Live
+as an AVF read-only disk. The guest saw `vdb3` labeled `UAVFWindows`
+with RO=1 and mounted it with ntfs-3g `ro,norecover`. Its SYSTEM hive has
+Current=Default=ControlSet001, with the U-AVF display service set to
+automatic start. The broker binary SHA-256 matches the APK (`b04e3358…`).
+There is no broker or producer log. Windows System.evtx contains repeated
+`UAVFWindowsDisplay` strings paired with `%%2` (file not found).
+The service ImagePath is `\SystemRoot\System32\uavf-display-broker.exe --display-service`.
+The installer now writes the expandable Win32 path
+`%SystemRoot%\System32\uavf-display-broker.exe --display-service`.
+A local registry fixture verified the literal variable and REG_EXPAND_SZ.
+Signed code 80 packages the installer change and was installed in place on
+SM-X736B. The existing Windows disk still has the old service path. A guarded
+offline repair script was verified against a registry fixture. Applying it
+requires a recovery boot because the app's Setup and preview modes reject an
+installed disk. Windows boot verification is pending.
+
+Local recovery code 81 exposed the separate test disk to Ubuntu Live. The
+NTFS volume was mounted read-only. The broker hash matched, but the SYSTEM
+hive header had unequal transaction sequence numbers. The repair stopped
+before changing the hive. Use native Windows registry recovery with the hive
+and its transaction logs before attempting an offline update. Signed normal
+code 82 was built after restoring the production source guard, then installed
+in place on SM-X736B after shutting down the Live session. DEX packaging now
+preserves the previously compressed guest payloads byte for byte.
+
+The installer already retains its WinPE boot store as `UAVF/BCD-winpe.bak`
+on the Windows partition. The app currently has no boot mode that accepts
+that store on an installed workspace. No changes were made to its ESP. Two
+historical dirty-hive fixtures lacked a transaction sequence replayable by
+YARP 1.0.33, so they do not qualify a replacement for the WinPE workflow.
+Windows AVF config now treats the network-off setter as optional. The
+existing CPU, memory and disabled-network behavior is retained on the
+verified builder. The changed class compiled against Android API 36.
+
+The experimental recovery mode creates a separate sparse GPT/FAT32 disk
+from the selected ISO and inserts it as the first, read-only AVF disk. It
+keeps the existing workspace attached for an explicit WinPE repair and
+requires a verified installed BCD and no pending install approval. The new
+disk carries the boot files and `RECOVER.CMD` without installation WIM/SWM
+payloads or installation-approval markers. Java and ARM64 JNI compiled.
+Tab S11 built a fixture FAT volume and host readback confirmed the recovery
+files and excluded installation assets. The GPT test also verified the
+separate disk identity. Full WinPE boot ordering, repair and Windows display
+remain to be verified against the installed workspace.
+
+Signed local code 83 was installed with the recovery menu enabled. With the
+selected retail ISO, creation and staging reached FAT readback. The original
+installation audit rejected the intentionally absent install.swm, so no VM
+was launched. Recovery now checks EFI and WIM using its own audit entry point;
+the installer still checks the split WIM headers. Code 84 is the retest build.
+
+## 2026-12-02 WinPE recovery on Tab S11
+
+After the tablet update to `X736BXXSACZK3`, signed local code 84 booted the
+selected retail ISO's WinPE with a read-only recovery disk and the existing
+Windows workspace as the second disk. H.264 frames and keyboard input
+worked. WinPE identified the existing Windows installation as `C:\Windows`.
+The repair exited successfully, verified the updated ImagePath and saved
+`UAVF-display-ControlSet001-before.reg`. WinPE shut down normally and the
+ordinary installed Windows boot was started for display verification.
+
+The repaired installed Windows guest (CID 2051) brought eight vCPUs online
+and connected its display about 132 seconds from AVF start. The decoder
+rendered the Windows welcome screen at 1920×1200. The login transition
+closed the stream at 12:02:15.050; a new connection succeeded at
+12:02:27.677 and the desktop was visible. Returning from Android Settings
+reconnected the same guest and continued rendering the desktop. The guest
+was left running. Windows networking remains disabled. A repeat reboot
+and a faster login/display handoff remain unverified.
+
+The next restart attempt stopped in KD on a separate DOS header read before
+the first frame. Code 85 reads the DOS signature and PE offset in one request
+and retains the kernel and preimage checks. The signed APK booted the existing
+Windows workspace with eight vCPUs and rendered a 1920×1200 frame after about
+126 seconds. The stream connected again after the Windows desktop handoff.
+Verified on code 85: the stop controls expanded inside the launch card, a
+short tap did not stop the VM, and Cancel returned to the launch card.
+
+The follow-up source renders hold progress inside a capsule independently of
+the layout's background and adds expandable diagnostics cards. These changes
+are queued for the next combined APK. AVF discovery now treats network,
+read-only disk support and match-host CPU topology as optional for the common
+probe. Windows records its own first-frame-confirmed launch profile, still
+bounded by its existing boot image CPU contract. The Android incident client
+compiled and the Firestore rules passed the demo emulator suite. The rules
+have not been deployed to production.
+
+Code 76 is signed and installed on SM-X736B. Activity pause no longer
+closes H.264 while the Surface remains valid. A destroyed Surface still
+closes it and a replacement Surface reconnects. A cold Windows run on
+code 76 reproduced the port 4055 connect failure after SMP online, so
+the foreground/background change remains unverified on a working stream.
+The Windows guest encoder disconnect fix passed ARM64 syntax checking.
+The native packaging guard requires 50 GiB free and prevented producing
+the replacement helper. Code 76 retains the previously packaged helper.
+
+The code 73 product Live attempt selected ENCODED/virglrenderer despite
+software media being bundled. crosvm exited immediately with `Failed to
+create virtio gpu worker thread: invalid rutabaga build parameters`.
+The Live selector now treats a stored BASELINE the same as an unset mode.
+Explicit graphics choices retain their existing behavior. Java compiled.
+Code 74 packages the selector fix and ordinary-launch permission check.
+On SM-X736B, code 74 started the ordinary Live route as SOFTWARE_X11,
+using the new shared FD and raw RFB. The guest UART reached BOOTAA64.EFI
+without the diagnostic GOP sequence and reported `UAVF_SOFTWARE_RENDERER=llvmpipe`.
+The tablet showed the GNOME desktop with the Ubuntu preparation window.
+Evidence is in `D:/uavf125-software-default-code74/live-serial.log` and
+`live.png`. Existing Ubuntu and Windows disks were kept. The installed
+Windows port 4055 failure remained reproducible before this test.
+
+The running Live session subsequently showed the Ubuntu installer language
+page. The software Xvnc session source now shadows installer autostart
+entries in the temporary user configuration. A local candidate prefix in
+`D:/uavf125-live-no-installer` changes only the Xvnc startup script inside
+the initrd. Offline readback passed. Tablet behavior of the candidate has
+not been verified and code 74 is still installed.
+
+The Windows restart log records EFI runtime mapping and eight online vCPUs,
+followed by zero received H.264 frames. It does not establish whether the
+guest producer listened on vsock 4055. The next receiver logs successful
+connection and the underlying connection exception at bounded intervals.
+On code 73 and the existing Windows disk (dual ACPI/FDT FD), the host
+reported `connectVsock(4055): Failed to connect` even after eight vCPUs
+came online. The failure occurs before H.264 initialization. The receiver
+source limits the faster retry interval to post-frame handoffs again.
+
+The last installed Ubuntu attempt built and ran an AVF VM with 4 GiB and
+MATCH_HOST. Its UART log ends 80 KiB into a 256,000-byte GOP diagnostic
+frame after progress draw zero. The VM stopped after about 72 seconds.
+The earlier successful boot continued through two more progress frames,
+the diagnostic ESC window and then BOOTAA64.EFI. The new shared firmware
+removes these unconditional diagnostic delays. Existing ESPs are preserved.
+
+The code 72 compatibility probe tries 4 GiB / ONE_CPU. It saves a profile
+after guest validation, and Ubuntu can reuse its topology if MATCH_HOST is
+absent and memory matches. Windows still uses its verified fixed profile.
+This is shared AVF construction and a limited fallback, not general
+negotiation across OEMs. Dual ACPI/FDT EDK2 booted installed Windows on
+SM-X736B. The same FD was packaged for Ubuntu and the probe, but the last
+failed installed Ubuntu launch used its existing ESP and does not qualify
+the packaged FD. Other OEMs have not qualified this release.
+
+The ordinary Ubuntu launch source now checks the two launch permissions
+before preparing media. Full AVF API discovery and disposable VM checks
+remain in the first-run or explicitly requested compatibility audit.
+
+## 2026-11-30 Windows display handoff after first boot
+
+The user confirmed Windows 26H2 booted with the shared firmware and passed
+initial setup. A desktop transition temporarily lost the image, which later
+returned. The Android receiver now retries Windows vsock every 200 ms and
+reopens a post-start connection after four seconds without a rendered frame.
+The reconnect overlay ignores stale callbacks and uses the display-reconnect
+state. Java compilation passed. Lock/unlock latency still needs a tablet test.
+
+## 2026-11-30 Shared EDK2 restores Windows Setup
+
+The staged shared EDK2 inherited `KVMTOOL_UBUNTU_DIAGNOSTIC_FORCE_DEVICE_TREE`
+from the recorded baseline. That flag suppressed `gEdkiiPlatformHasAcpiGuid`,
+which the Configuration Manager driver requires. The compat125 overlay now
+publishes ACPI and Device Tree together by default and honors `PcdForceNoAcpi`.
+The Ubuntu compatibility guest still requests `acpi=off` and uses the FDT.
+
+Code 70 changed only the 2 MiB firmware extent of the stopped code 67 Setup
+workspace, with verified readback and an archived preimage. The candidate is
+`282914146949FC6A26D3FEB8AE932A37C2A27C84CC49B3CC858BA25A2F3EE8CD`.
+On SM-X736B, Windows 26H2 ARM64 reached `WINDOWS_SMP_ONLINE=8` and displayed
+DISM applying the Windows image at 4.0%. Evidence is in
+`D:/uavf125-shared-dual-code70/windows-setup-log.txt` and `setup.png`.
+The local test control was compiled into code 70 only and is disabled in the
+source. Installed Windows boot and Ubuntu with this same firmware still need
+device verification. The working Ubuntu disk was not modified.
+
+The code 71 build uses `-SharedCompatibilityFirmware` to package the same FD
+in WinPE, Ubuntu Live, the compatibility Ubuntu installer, and the AVF probe.
+Host readback verified that only the 2 MiB firmware extents changed in the
+three Linux images. The probe manifest and Ubuntu image hashes were updated.
+Code 71 has not been installed on the tablet while code 70 runs Windows Setup.
+
+## 2026-11-30 Shared EDK2 Windows boot regression
+
+On SM-X736B, the previous r11 control booted Windows Setup and reported
+`WINDOWS_SMP_ONLINE=8`. The shared fw-F RELEASE image stopped before the
+Windows kernel handshake. Code 67 substituted a DEBUG build of the same fw-F
+sources in a fresh Windows Setup workspace using the existing 26H2 ARM64 ISO.
+AVF created the VM and the ESP readback matched the DEBUG firmware. UEFI
+found block devices and the filesystem with `BOOTAA64.EFI`. The boot option
+returned `EFI_ABORTED` before the Windows kernel handshake or first frame.
+Changing RELEASE to DEBUG did not fix the regression.
+
+The signed code 69 APK exported the EDK2 image audit from code 67's
+retained UART file without starting another VM. For the `BOOTAA64.EFI`
+attempt, `LoadImage` returned `EFI_SUCCESS` and `StartImage` returned
+`EFI_ABORTED`. Evidence is in `D:/uavf125-shared-debug-code69/diagnostics.txt`.
+Compare the platform contract visible to the boot application, particularly
+installed ACPI tables, against r11 on the Windows VM profile. The fw-F Linux
+diagnostic log alone cannot establish what the Windows VM publishes.
+The existing Ubuntu disk and its firmware path were untouched.
+
+## 2026-11-29 Compatibility Ubuntu display after installation
+
+On 2026-11-30 the user confirmed the installed Ubuntu was usable after the
+local code 63 test. Android's raw recovery fix and the verified LLVM policy
+are now in the release sources. The installer payload still needs rebuilding
+and one clean hardware verification. Code 63 is the hardware checkpoint;
+keep the existing Ubuntu disk and the working Windows baseline.
+
+Release preparation extracted the EDK2 bytes from the packaged compatibility
+Ubuntu installer, Live, and diagnostic ESPs. All three matched SHA-256
+`af8d4ed5059f909794b43bc95544f3ab66ae24266bf07c545b2c505ceafbee11`.
+The current Windows Setup bundle used a different digest. The candidate
+`D:/uavf125-raw-reconnect-code63/windows-shared-edk2-runtime.zip` changes
+only `qemu_efi.fd` out of 20 entries. Pass it to the APK builder through
+`-WindowsIsoBootRuntime`. This does not change an existing Windows ESP.
+Windows Setup and installed boot with the shared firmware remain unverified.
+
+AVF discovery and the compatibility profile already existed. The shared
+`AvfConfigAdapter` now builds the common custom-image, disk, memory and CPU
+configuration for the installed Windows, Ubuntu and compatibility paths.
+Optional `setOsName` and balloon setters can be absent; errors thrown by
+present setters stay visible. Diagnostics still need to persist and reuse
+the boot-confirmed profile for production launches.
+
+The installed test disk was repaired offline from Live, with the original
+`/etc/environment` retained as `/etc/environment.uavf-test-backup`. The test
+adds Live's CPU info fixture, explicit llvmpipe selection, and a disabled Mesa
+shader cache to the PAM environment and the GDM service. The same disk then
+showed the GDM login screen via raw fallback. Pointer and password input
+opened an authenticated GNOME desktop with the Ubuntu welcome window.
+During handoff from `:0` to `:1`, the old raw connection closed after 19
+non-black frames. Android never reconnected because its retry required that
+no frame had ever arrived. The next local APK adds a recovery deadline per
+raw connection and retries after the GDM display handoff. H.264 still needs
+the separately staged child-session context fix. No installer change yet.
+
+Local build 60 booted the software X11 Live desktop with the installed test
+disk attached as a second, AVF read-only disk. The Live guest confirmed
+`/dev/vdb3` is ext4 with `RO=1`; it was mounted with `ro,noload` to read its
+persistent journal. GDM started Xorg on `:0` and the RFB scraper opened at
+1280x800. The greeter's `gnome-shell` then exited twice with signal 4
+(`SIGILL`), and `gnome-session` gave up on the required component. The
+capture error alone had concealed this crash. Xorg lifetime after that crash
+and the faulting instruction are still unverified.
+
+The successful Live desktop runs on Xvnc `:1` with explicit llvmpipe and
+`LLVM_CPUINFO=/run/uavf-xvnc/llvm.cpuinfo`. The installed GDM service sets
+`LIBGL_ALWAYS_SOFTWARE=1` and isolates `/dev/dri`, but its drop-in does not
+provide `LLVM_CPUINFO`. Live and installed versions match for GDM, GNOME
+Shell, Mesa DRI, and LLVM 19/20. Apply and verify the Live LLVM policy for
+the installed greeter before changing the installer. Evidence is in
+`D:/uavf125-readonly-inspection-code60/live-serial.log` (includes binary GOP
+frames) and `terminal.png` from the same run. No reinstall or firmware change
+was performed.
+
+Tab S11, stock Android. Build 53 reached GDM and started the encoder at
+1024x768. The GLX capture child exited twice, then stalled. Build 54 removed
+GLX from the compatibility encoder. It delivered 12 black AVC frames before
+X11 capture stalled. The guest boot and Android decoder were both active.
+
+Before confirming installation in build 55, a temporary authenticated Xorg
+server in the Live overlay hung at its DRM platform probe despite the dummy
+driver and AutoAddGPU=false. With /dev/dri isolated, the same config started
+at 1280x800. A systemd-run probe using InaccessiblePaths=-/dev/dri read back
+real blue pixels through capture_x11 and received the injected XTEST motion
+at (123,234). No write to the Ubuntu target filesystem was used for the probe.
+Evidence is in build-logs/uavf125-post-install-code55-20261129.
+
+Build 56 applies device isolation to GDM in compatibility installs only.
+The installer installed Ubuntu's checksum-verified ARM64 dummy driver and
+completed. After restart, the authenticated greeter and VNC scraper opened
+1280x800. H.264 reached the encoder but its unprivileged child exited with
+`CAPTURE_SESSION_UNAVAILABLE` while rediscovering the already-selected X11
+session. No visible frame was observed. Build 57's guest change gives that
+worker the parent-selected X11 environment and leaves raw-mode discovery in
+place. Eight recovery tests passed, including the new worker regression.
+Installed login and desktop, raw fallback, and common Windows firmware
+remain device-test gates.
+
 ## 2026-11-06 Live34 descriptor template payload isolation
 
 Guest template updates now build per-call image, buffer, view and inline data

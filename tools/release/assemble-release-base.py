@@ -1,11 +1,13 @@
 """Preserve tested APK payloads; generate release-only manifest and package base."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -34,6 +36,11 @@ p.add_argument('--windows-wim-library',type=Path,
                help='ARM64 Windows WIM conversion and WinPE staging library')
 p.add_argument('--windows-iso-boot-runtime',type=Path,help='Small WinPE runtime bundle for ISO-only Setup')
 p.add_argument('--windows-guided-profile',type=Path,help='Directory containing the boot-file fingerprints of previously prepared Windows disks')
+p.add_argument('--compatibility-assets',type=Path,help='Verified additive diagnostic overlay; never replaces a baseline payload')
+p.add_argument('--compatibility-ubuntu-installer',type=Path,help='Audited replacement for the U-AVF 1.2.5 Ubuntu installer')
+p.add_argument('--shared-compatibility-firmware',type=Path,help='Stage the approved WinPE EDK2 in all compatibility ESPs')
+p.add_argument('--compatibility-live-prefix',type=Path,help='Audited software Live prefix with shared EDK2')
+p.add_argument('--compatibility-probe-dir',type=Path,help='Replacement diagnostic assets built from the same base APK')
 a=p.parse_args()
 if a.qa_debuggable and not a.qa_isolated:
     p.error('--qa-debuggable requires --qa-isolated')
@@ -52,6 +59,27 @@ if a.mavk_runtime_dir:
     mavk_entries={'assets/'+prefix.name:prefix,'assets/'+description.name:description,
                   'lib/arm64-v8a/libmavk_runtime_probe.so':a.mavk_native_library}
 repo=Path(__file__).resolve().parents[2]
+compatibility_entries={}
+if a.compatibility_assets or a.shared_compatibility_firmware:
+    spec=importlib.util.spec_from_file_location('compatibility_assets', Path(__file__).with_name('compatibility-assets.py'))
+    compatibility_module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compatibility_module)
+if a.compatibility_assets:
+    compatibility_entries=compatibility_module.validate(a.base,a.compatibility_assets)
+if a.compatibility_ubuntu_installer:
+    name='assets/uavf-compat125-ubuntu-installer.img'
+    if name in compatibility_entries:
+        p.error('Supply the compatibility Ubuntu installer only once')
+    installer=a.compatibility_ubuntu_installer
+    if installer.stat().st_size != 128 * 1024**2:
+        p.error('The compatibility Ubuntu installer must be a 128 MiB prefix')
+    media_source = repo/'android-app/src/com/example/winavf/UbuntuWorkspaceMedia.java'
+    expected, = re.findall(r'COMPATIBILITY_INSTALLER_PREFIX_SHA = "([0-9A-F]{64})"', media_source.read_text(encoding='utf-8'))
+    with installer.open('rb') as stream:
+        actual = hashlib.file_digest(stream, 'sha256').hexdigest().upper()
+    if actual != expected:
+        p.error('The compatibility Ubuntu installer does not match the app fingerprint')
+    compatibility_entries[name]=installer
 windows_runtime='assets/windows-setup/iso-boot-runtime.zip'
 windows_commands={'assets/windows-setup/'+name for name in
                   ('INSTALL.CMD','BASE.CMD','BOOTPREP.CMD','FIRSTBOT.CMD','DISPLAY.CMD')}
@@ -60,6 +88,24 @@ if a.windows_iso_boot_runtime:
     if a.windows_iso_boot_runtime.stat().st_size > 4 * 1024**2:
         p.error('The WinPE runtime bundle exceeds 4 MiB')
     windows_entries[windows_runtime]=a.windows_iso_boot_runtime.read_bytes()
+if (a.compatibility_live_prefix or a.compatibility_probe_dir) and not a.shared_compatibility_firmware:
+    p.error('Compatibility media replacements require shared firmware verification')
+if a.shared_compatibility_firmware:
+    if a.compatibility_assets or a.compatibility_ubuntu_installer:
+        p.error('Shared firmware requires existing compatibility assets in the base APK')
+    firmware_stage = tempfile.TemporaryDirectory(prefix='compatibility-firmware-', dir=a.output.parent)
+    compatibility_entries = compatibility_module.stage_shared_firmware(
+        a.base, a.shared_compatibility_firmware, Path(firmware_stage.name),
+        windows_runtime=windows_entries.get(windows_runtime), live_prefix=a.compatibility_live_prefix,
+        probe_directory=a.compatibility_probe_dir)
+    for name, source, constant in (
+        (compatibility_module.UBUNTU_INSTALLER, 'UbuntuWorkspaceMedia.java', 'COMPATIBILITY_INSTALLER_PREFIX_SHA'),
+        (compatibility_module.UBUNTU_LIVE, 'storage/UbuntuLiveMedia.java', 'SOFTWARE_X11_PREFIX_SHA'),
+    ):
+        java = (repo/'android-app/src/com/example/winavf'/source).read_text(encoding='utf-8')
+        expected, = re.findall(r'\b' + constant + r' = "([0-9A-F]{64})"', java)
+        if compatibility_module.sha(compatibility_entries['assets/' + name]) != expected:
+            p.error('Shared firmware prefix differs from the app fingerprint: ' + name)
 if a.windows_wim_library:
     wim=a.windows_wim_library.read_bytes()
     if wim[:6]!=b'\x7fELF\x02\x01' or wim[18:20]!=b'\xb7\x00':
@@ -72,6 +118,8 @@ if a.windows_setup_fat_library:
     if fat[:6]!=b'\x7fELF\x02\x01' or fat[18:20]!=b'\xb7\x00':
         p.error('The Windows Setup FAT library must be Android ARM64')
     windows_entries['lib/arm64-v8a/libuavf_windows_setup_fat.so']=fat
+    repair = (repo/'tools/windows-reassessment/repair-offline-display-service.cmd').read_bytes()
+    windows_entries['assets/windows-setup/RECOVER.CMD'] = repair.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
 if a.windows_display_broker:
     broker=a.windows_display_broker.read_bytes()
     if not (64<=len(broker)<=71168 and broker[:2]==b'MZ'):
@@ -183,20 +231,25 @@ with zipfile.ZipFile(a.base) as original,zipfile.ZipFile(a.output/'resource-base
     for entry in original.infolist():
         if entry.filename=='assets/windows-setup/guided.delta':
             continue
-        if entry.filename in replaced or entry.filename in product_ui or entry.filename in mavk_entries or entry.filename in windows_entries or entry.filename.startswith(('META-INF/','res/','assets/legal/')) or entry.filename=='classes.dex':continue
+        if entry.filename in replaced or entry.filename in product_ui or entry.filename in mavk_entries or entry.filename in windows_entries or entry.filename in compatibility_entries or entry.filename.startswith(('META-INF/','res/','assets/legal/')) or entry.filename=='classes.dex':continue
         data=original.read(entry.filename);result.writestr(entry,data)
         preserved.append({'path':entry.filename,'sha256':hashlib.sha256(data).hexdigest().upper()})
     for entry in resource.infolist():result.writestr(entry,resource.read(entry.filename))
     for name,path in product_ui.items():result.writestr(name,path.read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
     for name,path in mavk_entries.items():result.writestr(name,path.read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
+    for name,path in compatibility_entries.items():result.writestr(name,path.read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
     for name,data in windows_entries.items():result.writestr(name,data,compress_type=zipfile.ZIP_DEFLATED)
     for name,path in legal.items():result.writestr('assets/legal/'+name,path.read_bytes())
     result.writestr('assets/legal/THIRD_PARTY_NOTICES.txt',notice_text.encode('utf-8'))
 subprocess.run(installer_check,check=True)
-if windows_runtime in windows_assets:
-    subprocess.run([__import__('sys').executable,str(Path(__file__).with_name('verify-windows-iso-runtime.py')),
-                    '--apk',str(a.output/'unsigned.apk'),
-                    '--source',str(repo/'android-app/src/com/example/winavf/WindowsIsoBootRuntime.java')],check=True)
+require_shared_firmware = bool(re.match(r'^1\.2\.5(?:$|[.-])', a.version_name))
+if windows_runtime in windows_assets or require_shared_firmware:
+    command = [__import__('sys').executable, str(Path(__file__).with_name('verify-windows-iso-runtime.py')),
+               '--apk', str(a.output/'unsigned.apk'),
+               '--source', str(repo/'android-app/src/com/example/winavf/WindowsIsoBootRuntime.java')]
+    if require_shared_firmware:
+        command.append('--require-shared-firmware')
+    subprocess.run(command, check=True)
 # A packaged .so with missing JNI methods passed every earlier check and broke
 # Windows ISO selection at runtime. Fail the build instead.
 native_check=[__import__('sys').executable,str(Path(__file__).with_name('verify-native-symbols.py')),

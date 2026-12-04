@@ -14,8 +14,9 @@ public final class WindowsSetupLayoutTest {
         var generated = WindowsSetupLayout.freshGeometry();
         if (WindowsSetupLayout.verify(generated.prefix(), generated.entries(), generated.tail()) != 0)
             throw new AssertionError("generated GPT differs from the verified fresh layout");
+        verifyRecovery(generated);
         if (args.length == 0) {
-            System.out.println("WINDOWS_SETUP_LAYOUT_PASS generatedFresh=1 retainedFixtures=0");
+            System.out.println("WINDOWS_SETUP_LAYOUT_PASS generatedFresh=1 recovery=1 retainedFixtures=0");
             return;
         }
         if (args.length != 3) throw new IllegalArgumentException("Pass the template, geometry and installed metadata");
@@ -57,6 +58,34 @@ public final class WindowsSetupLayoutTest {
         fixHeader(tail, table.length, table);
         reject(prefix, table, tail, "approved space");
         System.out.println("WINDOWS_SETUP_LAYOUT_PASS fresh=1 installedGeometry=1 malformed=3");
+    }
+
+    private static void verifyRecovery(WindowsSetupLayout.Geometry original) {
+        var disk = WindowsSetupLayout.recoveryGeometry();
+        int sector = WindowsSetupLayout.SECTOR;
+        int tableBytes = WindowsSetupLayout.TABLE_BYTES;
+        long lastLba = WindowsSetupLayout.RECOVERY_BYTES / sector - 1;
+        var entries = littleEndian(disk.entries());
+        if (entries.getLong(32) != 2048 || entries.getLong(40) != lastLba - 33
+                || !Arrays.equals(new byte[tableBytes - 128], Arrays.copyOfRange(disk.entries(), 128, tableBytes))) {
+            throw new AssertionError("recovery must contain exactly one partition inside usable space");
+        }
+        if (!Arrays.equals(disk.entries(), Arrays.copyOf(disk.tail(), tableBytes))
+                || Arrays.equals(disk.entries(), original.entries())
+                || Arrays.equals(Arrays.copyOfRange(disk.prefix(), sector + 56, sector + 72),
+                        Arrays.copyOfRange(original.prefix(), sector + 56, sector + 72))) {
+            throw new AssertionError("recovery has a duplicate identity or inconsistent backup table");
+        }
+        byte[] prefix = disk.prefix().clone();
+        fixHeader(prefix, sector, disk.entries());
+        byte[] tail = disk.tail().clone();
+        fixHeader(tail, tableBytes, disk.entries());
+        if (!Arrays.equals(prefix, disk.prefix()) || !Arrays.equals(tail, disk.tail())
+                || littleEndian(prefix).getLong(sector + 32) != lastLba
+                || littleEndian(tail).getLong(tableBytes + 24) != lastLba
+                || littleEndian(tail).getLong(tableBytes + 72) != lastLba - 32) {
+            throw new AssertionError("recovery GPT header mismatch");
+        }
     }
 
     private static void reject(byte[] prefix, byte[] table, byte[] tail, String reason) throws Exception {

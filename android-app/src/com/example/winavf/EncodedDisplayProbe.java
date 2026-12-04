@@ -37,8 +37,15 @@ final class EncodedDisplayProbe {
     private volatile int streamWidth,streamHeight;
     private int requestedWidth=1920,requestedHeight=1200;
     private boolean acceptNativeWindowsMode;
+    private boolean windowsDisplayHandoff;
+    private volatile boolean windowsConnectExhausted;
 
-    void acceptNativeWindowsMode() { acceptNativeWindowsMode = true; }
+    boolean windowsConnectExhausted() { return windowsConnectExhausted; }
+
+    void acceptNativeWindowsMode(boolean handoff) {
+        acceptNativeWindowsMode = true;
+        windowsDisplayHandoff = handoff;
+    }
     private final java.util.concurrent.CountDownLatch surfaceSized=new java.util.concurrent.CountDownLatch(1);
     private volatile boolean sizingSurface;
     private Runnable onStreamGeometry;
@@ -54,7 +61,9 @@ final class EncodedDisplayProbe {
     private String codecName = "connecting";
     private boolean fallbackRestored;
     private volatile boolean sessionStreamEnded;
+    private volatile boolean streamConnected;
     boolean retryableSessionEnd() { return sessionStreamEnded; }
+    boolean streamConnected() { return streamConnected; }
     boolean hasDesktopFrame() { return firstFrame; }
     /*
      * How long the guest may hold an accepted display socket open without
@@ -64,6 +73,7 @@ final class EncodedDisplayProbe {
      * stays in "connecting" forever and the raw fallback is never offered.
      */
     private static final long FIRST_FRAME_TIMEOUT_MS = 20_000;
+    private static final long WINDOWS_HANDOFF_FRAME_TIMEOUT_MS = 4_000;
     /** Absolute deadline for the first frame, or 0 when not armed. */
     private volatile long firstFrameDeadline;
     /** Set when the watchdog ended a stream that never produced a frame. */
@@ -131,15 +141,6 @@ final class EncodedDisplayProbe {
         if(!disposed && stopping && suppressFallback && embeddedSurface!=null &&
                 embeddedSurface.getHolder().getSurface().isValid() &&
                 reconnectPosted.compareAndSet(false,true)) main.post(recreateSurface);
-    }
-
-    void suspendSurface() {
-        // Set suppression before Android invalidates Surface or codec reports EOF.
-        // A foreground reconnect uses a fresh receiver/codec, not the raw backend.
-        if(disposed || !embedded) return;
-        suppressFallback=true;
-        if(inputReady!=null) inputReady.accept(null);
-        stop();
     }
 
     void startEmbedded(SurfaceView surface,
@@ -285,8 +286,9 @@ final class EncodedDisplayProbe {
              * blocked read fail and routes into the normal retry/fallback path.
              */
             long deadline=firstFrameDeadline;
-            if (r==0 && deadline!=0 && now>deadline*1_000_000L && !stopping) {
-                android.util.Log.w("UAVF-H264","no display frame within "+FIRST_FRAME_TIMEOUT_MS+" ms; ending stream");
+            if ((windowsDisplayHandoff ? p == 0 : r == 0) && deadline != 0
+                    && now > deadline * 1_000_000L && !stopping) {
+                android.util.Log.w("UAVF-H264", "Display stream timed out before its first frame");
                 abortStream();
             }
             lastTime=now; lastReceived=r; lastDecoded=d; lastRendered=p; lastBytes=b;
@@ -301,17 +303,36 @@ final class EncodedDisplayProbe {
                 report.println("UVF1 AVC -> MediaCodec -> Surface; callbacks are not display fences"); report.flush();
             }
             Throwable last = null;
-            for (int attempt=0; attempt<(embedded?300:30) && !stopping; attempt++) {
-                try { fd=(ParcelFileDescriptor)vm.getClass().getMethod("connectVsock",long.class).invoke(vm,4055L); break; }
-                catch (Throwable e) { last=e; Thread.sleep(1000); }
+            int connectDelayMs = windowsDisplayHandoff ? 200 : 1000;
+            int connectAttempts = (embedded ? 300_000 : 30_000) / connectDelayMs;
+            for (int attempt=0; attempt<connectAttempts && !stopping; attempt++) {
+                try {
+                    fd = (ParcelFileDescriptor) vm.getClass().getMethod("connectVsock", long.class)
+                            .invoke(vm, 4055L);
+                    streamConnected = true;
+                    if (acceptNativeWindowsMode) android.util.Log.i("UAVF-H264", "Windows display vsock connected");
+                    break;
+                } catch (Exception e) {
+                    last = e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null
+                            ? e.getCause() : e;
+                    if (acceptNativeWindowsMode && attempt % (10_000 / connectDelayMs) == 0) {
+                        android.util.Log.w("UAVF-H264", "Waiting for Windows display vsock: " + last);
+                    }
+                    Thread.sleep(connectDelayMs);
+                }
             }
-            if (fd==null || stopping) throw new IllegalStateException("4055 unavailable",last);
+            if (fd == null && !stopping) {
+                windowsConnectExhausted = acceptNativeWindowsMode;
+                throw new IllegalStateException("4055 unavailable", last);
+            }
+            if (stopping) return;
             try (FileInputStream input=new FileInputStream(fd.getFileDescriptor())) {
                 byte[] header=new byte[40];
                 int generation=-1, lastSequence=-1;
                 boolean negotiatedSize=false;
                 long diagnosticBytes=0;
-                firstFrameDeadline=SystemClock.elapsedRealtime()+FIRST_FRAME_TIMEOUT_MS;
+                firstFrameDeadline = SystemClock.elapsedRealtime() + (windowsDisplayHandoff
+                        ? WINDOWS_HANDOFF_FRAME_TIMEOUT_MS : FIRST_FRAME_TIMEOUT_MS);
                 while (!stopping) {
                     // The watchdog aborts the descriptor when the first frame is
                     // overdue, so this blocking read cannot hang forever.
@@ -352,7 +373,8 @@ final class EncodedDisplayProbe {
                         synchronized(this) { report.println("FIXED_WINDOW start_ns="+windowStart+" end_ns="+windowEnd); report.flush(); }
                         continue;
                     }
-                    if(generation==-1 && type==2 && WorkspaceConfig.supportsDisplay(w,height)
+                    boolean nativeUbuntuSize = negotiatedSize && w == 1024 && height == 768;
+                    if(generation==-1 && type==2 && (WorkspaceConfig.supportsDisplay(w,height) || nativeUbuntuSize)
                             && (negotiatedSize || acceptNativeWindowsMode)) {
                         streamWidth=w;
                         streamHeight=height;

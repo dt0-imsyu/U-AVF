@@ -111,9 +111,29 @@ final class Fat32Volume implements AutoCloseable {
 
     /** Reads a file by path components, for example {@code readFile("EFI", "BOOT", "BCD")}. */
     byte[] readFile(String... path) throws IOException {
+        return readFile(Long.MAX_VALUE, path);
+    }
+
+    byte[] readFile(long maximumBytes, String... path) throws IOException {
         Entry file = findPath(path);
         if (file == null || (file.attributes & ATTRIBUTE_DIRECTORY) != 0) return null;
+        if (file.size > maximumBytes) throw new IOException("FAT file exceeds the read limit");
         return readChain(file.cluster, file.size);
+    }
+
+    long contiguousFileOffset(long expectedBytes, String... path) throws IOException {
+        Entry entry = findPath(path);
+        if (entry == null || (entry.attributes & ATTRIBUTE_DIRECTORY) != 0 || entry.size != expectedBytes) {
+            throw new IOException("Unexpected firmware file size or path");
+        }
+        List<Long> clusters = chain(entry.cluster);
+        if (clusters.size() != (expectedBytes + clusterBytes - 1) / clusterBytes) {
+            throw new IOException("Unexpected firmware FAT chain length");
+        }
+        for (int index = 0; index < clusters.size(); index++) {
+            if (clusters.get(index) != entry.cluster + index) throw new IOException("Firmware file is fragmented");
+        }
+        return dataOffset + (entry.cluster - 2) * clusterBytes;
     }
 
     /** Checks directory entries without allocating memory for the file contents. */

@@ -21,6 +21,7 @@ final class WindowsSetupLayout {
     static final int TABLE_BYTES = 128 * 128;
     static final long MEDIA_BYTES = 9126805504L;
     static final long TARGET_BYTES = MEDIA_BYTES + 64L * 1024 * 1024 * 1024;
+    static final long RECOVERY_BYTES = 3L * 1024 * 1024 * 1024;
     private static final long LAST_LBA = TARGET_BYTES / SECTOR - 1;
     private static final long LAST_USABLE = LAST_LBA - 33;
     private static final long TARGET_START = MEDIA_BYTES / SECTOR;
@@ -45,11 +46,38 @@ final class WindowsSetupLayout {
         Geometry geometry = freshGeometry();
         if (verify(geometry.prefix(), geometry.entries(), geometry.tail()) != 0)
             throw new IOException("Generated Windows Setup GPT is not fresh");
+        createDisk(staging, TARGET_BYTES, geometry);
+    }
+
+    /** A second, uniquely identified disk containing only a Windows recovery ESP. */
+    static void createRecovery(Path staging) throws IOException {
+        createDisk(staging, RECOVERY_BYTES, recoveryGeometry());
+    }
+
+    static Geometry recoveryGeometry() {
+        byte[] entries = new byte[TABLE_BYTES];
+        System.arraycopy(SOURCE_ENTRY, 0, entries, 0, SOURCE_ENTRY.length);
+        var entry = littleEndian(entries);
+        entry.position(16);
+        entry.put(randomGuid()).putLong(2048).putLong(RECOVERY_BYTES / SECTOR - 34);
+        return geometry(entries, RECOVERY_BYTES / SECTOR - 1, randomGuid());
+    }
+
+    private static byte[] randomGuid() {
+        var id = java.util.UUID.randomUUID();
+        return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt((int) (id.getMostSignificantBits() >>> 32))
+                .putShort((short) (id.getMostSignificantBits() >>> 16))
+                .putShort((short) id.getMostSignificantBits())
+                .order(ByteOrder.BIG_ENDIAN).putLong(id.getLeastSignificantBits()).array();
+    }
+
+    private static void createDisk(Path staging, long bytes, Geometry geometry) throws IOException {
         try (FileChannel disk = FileChannel.open(staging, StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE, StandardOpenOption.SPARSE)) {
             write(disk, geometry.prefix());
             write(disk, geometry.entries());
-            disk.position(TARGET_BYTES - geometry.tail().length);
+            disk.position(bytes - geometry.tail().length);
             write(disk, geometry.tail());
             disk.force(true);
         }
@@ -58,26 +86,32 @@ final class WindowsSetupLayout {
     static Geometry freshGeometry() {
         byte[] entries = new byte[TABLE_BYTES];
         System.arraycopy(SOURCE_ENTRY, 0, entries, 0, SOURCE_ENTRY.length);
+        return geometry(entries, LAST_LBA, DISK_GUID);
+    }
+
+    private static Geometry geometry(byte[] entries, long lastLba, byte[] diskGuid) {
         int tableCrc = crc(entries, entries.length);
         byte[] prefix = new byte[2 * SECTOR];
         prefix[448] = 2;
         prefix[450] = (byte) 0xee;
         Arrays.fill(prefix, 451, 454, (byte) 0xff);
-        littleEndian(prefix).putInt(454, 1).putInt(458, (int) LAST_LBA);
+        littleEndian(prefix).putInt(454, 1).putInt(458, (int) lastLba);
         prefix[510] = 0x55;
         prefix[511] = (byte) 0xaa;
-        System.arraycopy(header(1, LAST_LBA, 2, tableCrc), 0, prefix, SECTOR, SECTOR);
+        System.arraycopy(header(1, lastLba, 2, lastLba, diskGuid, tableCrc), 0, prefix, SECTOR, SECTOR);
         byte[] tail = Arrays.copyOf(entries, TABLE_BYTES + SECTOR);
-        System.arraycopy(header(LAST_LBA, 1, LAST_LBA - 32, tableCrc), 0, tail, TABLE_BYTES, SECTOR);
+        System.arraycopy(header(lastLba, 1, lastLba - 32, lastLba, diskGuid, tableCrc),
+                0, tail, TABLE_BYTES, SECTOR);
         return new Geometry(prefix, entries, tail);
     }
 
-    private static byte[] header(long current, long alternate, long entries, int tableCrc) {
+    private static byte[] header(long current, long alternate, long entries,
+                                 long lastLba, byte[] diskGuid, int tableCrc) {
         byte[] sector = new byte[SECTOR];
         var fields = littleEndian(sector);
         fields.put(GPT_SIGNATURE).putInt(0x00010000).putInt(92).position(24);
-        fields.putLong(current).putLong(alternate).putLong(34).putLong(LAST_USABLE);
-        fields.put(DISK_GUID).putLong(entries).putInt(128).putInt(128).putInt(tableCrc);
+        fields.putLong(current).putLong(alternate).putLong(34).putLong(lastLba - 33);
+        fields.put(diskGuid).putLong(entries).putInt(128).putInt(128).putInt(tableCrc);
         fields.putInt(16, crc(sector, 92));
         return sector;
     }

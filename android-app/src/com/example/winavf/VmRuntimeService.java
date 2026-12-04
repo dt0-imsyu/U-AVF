@@ -12,6 +12,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import com.example.winavf.runtime.VmConsole;
+import com.example.winavf.runtime.VmLifecycle;
+import com.example.winavf.runtime.VmStopConfirmation;
+import java.util.concurrent.ForkJoinPool;
+import java.util.function.Consumer;
 
 /** Keeps the AVF-owning process foreground while its user-started VM runs.
  * Display Surfaces belong to the Activity and can be replaced independently. */
@@ -19,8 +23,10 @@ public final class VmRuntimeService extends Service {
     private static volatile Object activeVm;
     private static volatile WindowsSetupRuntime windowsSetup;
     private static final VmConsole ubuntuConsole = new VmConsole();
+    private static final VmStopConfirmation stopConfirmation = new VmStopConfirmation();
+    private static Consumer<String> stoppedListener, errorListener;
+    private static Object observedVm;
     private final Handler handler=new Handler(Looper.getMainLooper());
-    private long started;
 
     static WindowsSetupRuntime windowsSetup() { return windowsSetup; }
     static VmConsole ubuntuConsole() { return ubuntuConsole; }
@@ -55,14 +61,8 @@ public final class VmRuntimeService extends Service {
 
     /** The running handle belongs to the service, not a recreated Activity's manager. */
     static Object runningVm() {
-        Object vm=activeVm;
-        if(vm==null)return null;
-        try {
-            int status=((Number)vm.getClass().getMethod("getStatus").invoke(vm)).intValue();
-            return status==vm.getClass().getField("STATUS_RUNNING").getInt(null)?vm:null;
-        } catch(Exception error) {
-            throw new IllegalStateException("Could not verify retained VM owner",error);
-        }
+        // Unknown/error/stop-requested is still owned until positively stopped.
+        return activeVm;
     }
 
     static synchronized void keepAlive(Context context,Object vm) {
@@ -70,13 +70,70 @@ public final class VmRuntimeService extends Service {
             throw new IllegalStateException("Windows Setup already has an active owner");
         Object running=runningVm();
         if(running!=null && running!=vm)throw new IllegalStateException("A workspace already has a running owner");
+        stopConfirmation.attach(vm);
         activeVm=vm;
-        context.startForegroundService(new Intent(context,VmRuntimeService.class));
+        VmLifecycle.retainRuntimeOwner(vm);
+        try {
+            context.startForegroundService(new Intent(context,VmRuntimeService.class));
+        } catch (RuntimeException failure) {
+            stopConfirmation.arm(vm);
+            throw failure;
+        }
     }
 
-    static void ended(Context context,Object vm) {
+    static synchronized void observe(Context context,Object vm,Consumer<String> stopped,
+                                     Consumer<String> error) throws Exception {
+        boolean fresh=observedVm!=vm;
+        keepAlive(context.getApplicationContext(),vm);
+        stoppedListener=stopped;
+        errorListener=error;
+        if (fresh) {
+            Context app=context.getApplicationContext();
+            try {
+                AvfGuest.observe(vm,ForkJoinPool.commonPool(),
+                        reason -> confirmedStop(app,vm,reason),
+                        detail -> reportError(vm,detail));
+                observedVm=vm;
+            } catch (Exception failure) {
+                // Registration failure does not prove that the VM is stopped.
+                stopConfirmation.arm(vm);
+                throw failure;
+            }
+        }
+    }
+
+    static synchronized void monitor(Object vm) { stopConfirmation.arm(vm); }
+
+    private static void reportError(Object vm,String detail) {
+        Consumer<String> listener;
+        synchronized (VmRuntimeService.class) {
+            listener=activeVm==vm ? errorListener : null;
+        }
+        if (listener!=null) {
+            android.util.Log.e("UAVF-lifecycle","AVF error; ownership retained: "+detail);
+            listener.accept(detail);
+        }
+    }
+
+    private static void confirmedStop(Context context,Object vm,String reason) {
+        Consumer<String> listener;
+        synchronized (VmRuntimeService.class) {
+            if (activeVm!=vm || !stopConfirmation.stopped(vm)) return;
+            listener=stoppedListener;
+            // Release only after callback/status confirmation; UI need not be alive.
+            ended(context,vm);
+        }
+        // Do not hold the service lock while entering the Activity's lifecycle lock.
+        if (listener!=null) listener.accept(reason);
+    }
+
+    private static synchronized void ended(Context context,Object vm) {
         if(activeVm==vm) {
             activeVm=null;
+            VmLifecycle.releaseRuntimeOwner(vm);
+            stoppedListener=null;
+            errorListener=null;
+            observedVm=null;
             context.stopService(new Intent(context,VmRuntimeService.class));
         }
     }
@@ -93,8 +150,7 @@ public final class VmRuntimeService extends Service {
             .setContentText("Your workspace keeps running in the background. Tap to return.")
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build();
         startForeground(4055,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        started=android.os.SystemClock.elapsedRealtime();
-        handler.postDelayed(check,15000);
+        handler.postDelayed(check,1000);
     }
 
     private final Runnable check=new Runnable() {
@@ -106,15 +162,14 @@ public final class VmRuntimeService extends Service {
             Object vm=activeVm;
             if(vm==null) {stopSelf();return;}
             try {
-                int status=((Number)vm.getClass().getMethod("getStatus").invoke(vm)).intValue();
-                int running=vm.getClass().getField("STATUS_RUNNING").getInt(null);
-                if(status!=running && android.os.SystemClock.elapsedRealtime()-started>15000) {
-                    activeVm=null;stopSelf();return;
-                }
+                String reason=stopConfirmation.status(vm,AvfGuest.state(vm),
+                        android.os.SystemClock.elapsedRealtime());
+                if (reason!=null) confirmedStop(VmRuntimeService.this,vm,reason);
             } catch(Exception error) {
+                stopConfirmation.observationFailure(vm);
                 android.util.Log.w("U-AVF-runtime","Could not query VM state",error);
             }
-            handler.postDelayed(this,5000);
+            handler.postDelayed(this,1000);
         }
     };
 

@@ -8,7 +8,7 @@ target=$2
 . "$target/etc/os-release"
 [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ] || exit 1
 dest="$target/usr/local/lib/uavf-encoded"
-for name in uavf-encoded-display.py uavf-encoded-capture.py uavf-encoded.socket uavf-encoded@.service libgstx264.so libx264.so.164 GST_X264_COPYRIGHT X264_COPYRIGHT; do
+for name in uavf-encoded-display.py uavf-encoded-capture.py uavf-capture-supervisor.py uavf-encoded.socket uavf-encoded@.service libgstx264.so libx264.so.164 GST_X264_COPYRIGHT X264_COPYRIGHT; do
   [ -s "$source_dir/$name" ] || { echo "ENCODED_PAYLOAD_MISSING=$name"; exit 1; }
 done
 bridge="$source_dir/winavf-frame-bridge.py"
@@ -20,7 +20,7 @@ copy_readonly() {
   cp "$1" "$2"
   chmod 0644 "$2"
 }
-for name in uavf-encoded-display.py uavf-encoded-capture.py; do
+for name in uavf-encoded-display.py uavf-encoded-capture.py uavf-capture-supervisor.py; do
   copy_readonly "$source_dir/$name" "$dest/$name"
 done
 copy_readonly "$bridge" "$dest/winavf-frame-bridge.py"

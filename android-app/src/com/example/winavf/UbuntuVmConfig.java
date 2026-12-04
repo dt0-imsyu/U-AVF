@@ -11,12 +11,32 @@ import java.io.File;
 final class UbuntuVmConfig {
     private static final String FRAMEWORK = "android.system.virtualmachine.";
     static final String GENERIC_VM = "winavf-generic-ubuntu-24045";
+    static final String SOFTWARE_2D = "linux_gpu_software_2d";
     private static final String[] GFXSTREAM_CONTEXTS = {"gfxstream-gles", "gfxstream-vulkan", "gfxstream-composer"};
 
-    record Media(File kernel, File writableDisk, File iso, File extraDisk) {}
+    record Media(File kernel, File writableDisk, File iso, File extraDisk, boolean writableExtraDisk) {
+        Media(File kernel, File writableDisk, File iso, File extraDisk) {
+            this(kernel, writableDisk, iso, extraDisk, false);
+        }
+    }
 
     record Options(String name, long memoryBytes, String cpuTopology, int width, int height, int refreshHz,
-                   boolean disableUdmabuf, boolean hostVirgl) {}
+                   boolean disableUdmabuf, boolean hostVirgl, boolean software2d, boolean mavk,
+                   GraphicsProfile.Mode graphicsMode) {
+        Options(String name, long memoryBytes, String cpuTopology, int width, int height, int refreshHz,
+                boolean disableUdmabuf, boolean hostVirgl, boolean software2d, boolean mavk) {
+            this(name, memoryBytes, cpuTopology, width, height, refreshHz, disableUdmabuf, hostVirgl, software2d, mavk, null);
+        }
+
+        GraphicsProfile.Effective graphics(SharedPreferences prefs, Intent intent) {
+            var mode = graphicsMode == null ? GraphicsProfile.requested(prefs) : graphicsMode;
+            return GraphicsProfile.resolve(prefs, intent, hostVirgl, mavk, mode);
+        }
+        Options(String name, long memoryBytes, String cpuTopology, int width, int height, int refreshHz,
+                boolean disableUdmabuf, boolean hostVirgl) {
+            this(name, memoryBytes, cpuTopology, width, height, refreshHz, disableUdmabuf, hostVirgl, false, false);
+        }
+    }
 
     private record Gpu(String backend, boolean vulkan, String[] contexts, String features) {}
 
@@ -24,18 +44,37 @@ final class UbuntuVmConfig {
 
     static Object build(Context context, SharedPreferences prefs, Intent intent, Media media, Options options)
             throws Exception {
-        Class<?> imageType = Class.forName(FRAMEWORK + "VirtualMachineCustomImageConfig");
-        Object image = builder(imageType, "");
-        set(image, "setName", String.class, options.name());
-        set(image, "setOsName", String.class, "ubuntu-24.04.5-stock");
-        set(image, "setKernelPath", String.class, media.kernel().getAbsolutePath());
-        set(image, "useNetwork", boolean.class, prefs.getBoolean("linux_internet_enabled", true));
+        Class<?> imageType = AvfConfigAdapter.imageType();
+        Object image = AvfConfigAdapter.imageBuilder(imageType, options.name(), "ubuntu-24.04.5-stock", media.kernel());
+        boolean networkRequested = prefs.getBoolean("linux_internet_enabled", true);
+        if (!AvfConfigAdapter.configureNetwork(image, networkRequested) && networkRequested) {
+            Log.w("UAVF-AVF", "Ubuntu network unavailable: AVF builder has no useNetwork(boolean) method");
+        }
         configureAudio(imageType, image, prefs);
-        set(image, "useAutoMemoryBalloon", boolean.class, false);
+        AvfCapabilities.optional(image, "useAutoMemoryBalloon", boolean.class, false);
         configureDisks(imageType, image, media);
-        configureDisplay(imageType, image, options);
-        configureGpu(imageType, image, gpu(prefs, intent, options));
+        configureGraphics(imageType, image, prefs, intent, options);
         return vmConfig(context, options, imageType, finish(image));
+    }
+
+    static void configureGraphics(Class<?> imageType, Object image, SharedPreferences prefs,
+                                  Intent intent, Options options) throws Exception {
+        var profile = options.graphics(prefs, intent);
+        if (profile.display()) configureDisplay(imageType, image, options);
+        Gpu selected = gpu(prefs, intent, options);
+        Log.i("UAVF-GPU", "Ubuntu GPU profile=" + describeGpu(prefs, intent, options));
+        configureGpu(imageType, image, selected);
+    }
+
+    static boolean software2d(SharedPreferences prefs, boolean hostVirgl, boolean mavk) {
+        return GraphicsProfile.legacy2d(prefs, hostVirgl, mavk);
+    }
+
+    private static boolean explicitGpuOverride(SharedPreferences prefs) {
+        return prefs.getBoolean("linux_gpu_gfxstream_vk_hostmem_experimental", false)
+                || prefs.getBoolean("linux_gpu_gfxstream_system_blob_experimental", false)
+                || prefs.getBoolean("linux_gpu_gfxstream_vulkan_experimental", false)
+                || prefs.getBoolean("linux_gpu_virgl_experimental", false);
     }
 
     private static void configureAudio(Class<?> imageType, Object image, SharedPreferences prefs) throws Exception {
@@ -49,14 +88,11 @@ final class UbuntuVmConfig {
 
     private static void configureDisks(Class<?> imageType, Object image, Media media) throws Exception {
         Class<?> diskType = Class.forName(imageType.getName() + "$Disk");
-        addDisk(image, diskType, media.writableDisk(), "RWDisk");
-        if (media.iso() != null) addDisk(image, diskType, media.iso(), "RODisk");
-        if (media.extraDisk() != null) addDisk(image, diskType, media.extraDisk(), "RODisk");
-    }
-
-    private static void addDisk(Object image, Class<?> diskType, File path, String factory) throws Exception {
-        Object disk = diskType.getMethod(factory, String.class).invoke(null, path.getAbsolutePath());
-        set(image, "addDisk", diskType, disk);
+        AvfConfigAdapter.addDisk(image, diskType, media.writableDisk(), false);
+        if (media.iso() != null) AvfConfigAdapter.addDisk(image, diskType, media.iso(), true);
+        if (media.extraDisk() != null) {
+            AvfConfigAdapter.addDisk(image, diskType, media.extraDisk(), !media.writableExtraDisk());
+        }
     }
 
     private static void configureDisplay(Class<?> imageType, Object image, Options options) throws Exception {
@@ -71,13 +107,24 @@ final class UbuntuVmConfig {
     }
 
     private static Gpu gpu(SharedPreferences prefs, Intent intent, Options options) {
+        var profile = options.graphics(prefs, intent);
+        if (!profile.display() || profile.mode() == GraphicsProfile.Mode.PLATFORM_2D
+                || profile.mode() == GraphicsProfile.Mode.SOFTWARE_X11) return null;
+        if (profile.mode() == GraphicsProfile.Mode.VIRGL) {
+            return new Gpu("virglrenderer", false, new String[]{"virgl2"}, null);
+        }
+        if (profile.mode() == GraphicsProfile.Mode.MAVK) {
+            return options.hostVirgl() ? new Gpu("virglrenderer", false, new String[]{"virgl2"}, null) : null;
+        }
+        boolean alignedRingProbe = intent != null && intent.getBooleanExtra("gfxstream_aligned_ring_probe", false);
+        boolean venusProbe = intent != null && intent.getBooleanExtra("venus_gpu_probe", false);
+        if (options.software2d() && !explicitGpuOverride(prefs) && !alignedRingProbe && !venusProbe) return null;
         if (options.hostVirgl()) {
             // These transient modes are diagnostic overrides of the usual VirGL2 host renderer.
-            if (intent.getBooleanExtra("gfxstream_aligned_ring_probe", false)) {
+            if (alignedRingProbe) {
                 return new Gpu("gfxstream", true, GFXSTREAM_CONTEXTS, "ExternalBlob:disabled");
             }
-            boolean venus = intent.getBooleanExtra("venus_gpu_probe", false);
-            return new Gpu("virglrenderer", venus, venus ? new String[]{"virgl2", "venus"}
+            return new Gpu("virglrenderer", venusProbe, venusProbe ? new String[]{"virgl2", "venus"}
                     : new String[]{"virgl2"}, null);
         }
         if (prefs.getBoolean("linux_gpu_gfxstream_vk_hostmem_experimental", false)) {
@@ -96,32 +143,44 @@ final class UbuntuVmConfig {
         return null;
     }
 
-    private static void configureGpu(Class<?> imageType, Object image, Gpu gpu) throws Exception {
-        Object config = builder(imageType, "$GpuConfig");
-        if (gpu != null) {
-            set(config, "setBackend", String.class, gpu.backend());
-            set(config, "setRendererUseEgl", Boolean.class, true);
-            set(config, "setRendererUseGles", Boolean.class, true);
-            set(config, "setRendererUseGlx", Boolean.class, false);
-            set(config, "setRendererUseSurfaceless", Boolean.class, true);
-            set(config, "setRendererUseVulkan", Boolean.class, gpu.vulkan());
-            set(config, "setContextTypes", String[].class, gpu.contexts());
-            if (gpu.features() != null) set(config, "setRendererFeatures", String.class, gpu.features());
+    static String describeGpu(SharedPreferences prefs, Intent intent, Options options) {
+        return options.graphics(prefs, intent).descriptor()
+                + "," + describe(gpu(prefs, intent, options), options);
+    }
+
+    private static String describe(Gpu gpu, Options options) {
+        if (gpu == null) {
+            if (options.mavk()) return "MAVK_PRESERVED_PLATFORM_DEFAULT";
+            return options.software2d() ? "SOFTWARE_2D_NO_GPU_CONFIG" : "PLATFORM_DEFAULT_NO_GPU_CONFIG";
         }
+        return "backend=" + gpu.backend() + ",vulkan=" + gpu.vulkan()
+                + ",contexts=" + String.join(",", gpu.contexts())
+                + (gpu.features() == null ? "" : ",features=" + gpu.features());
+    }
+
+    private static void configureGpu(Class<?> imageType, Object image, Gpu gpu) throws Exception {
+        // Omit GpuConfig entirely for the platform-default policy. This does not
+        // establish a particular host renderer or prove guest desktop support.
+        if (gpu == null) return;
+        Object config = builder(imageType, "$GpuConfig");
+        set(config, "setBackend", String.class, gpu.backend());
+        set(config, "setRendererUseEgl", Boolean.class, true);
+        set(config, "setRendererUseGles", Boolean.class, true);
+        set(config, "setRendererUseGlx", Boolean.class, false);
+        set(config, "setRendererUseSurfaceless", Boolean.class, true);
+        set(config, "setRendererUseVulkan", Boolean.class, gpu.vulkan());
+        set(config, "setContextTypes", String[].class, gpu.contexts());
+        if (gpu.features() != null) set(config, "setRendererFeatures", String.class, gpu.features());
         attach(image, "setGpuConfig", finish(config));
     }
 
     private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
             throws Exception {
-        Class<?> configType = Class.forName(FRAMEWORK + "VirtualMachineConfig");
-        Object vm = Class.forName(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
-        set(vm, "setProtectedVm", boolean.class, false);
-        set(vm, "setMemoryBytes", long.class, options.memoryBytes());
-        set(vm, "setCpuTopology", int.class, configType.getField(options.cpuTopology()).getInt(null));
+        Object vm = AvfConfigAdapter.vmBuilder(context, options.memoryBytes(), options.cpuTopology());
         set(vm, "setDebugLevel", int.class, 1);
         set(vm, "setConsoleInputDevice", String.class, "ttyS0");
         set(vm, "setVmOutputCaptured", boolean.class, true);
-        set(vm, "setVmConsoleInputSupported", boolean.class, true);
+        AvfCapabilities.optional(vm, "setVmConsoleInputSupported", boolean.class, true);
         set(vm, "setCustomImageConfig", imageType, image);
         return finish(vm);
     }

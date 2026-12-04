@@ -66,7 +66,16 @@ final class UbuntuWorkspaceBoot {
             String recovery = PersistentUbuntuDisk.recoverInstalledEsp(disk, UbuntuIsoImport.BYTES,
                     new File(context.getFilesDir(), "linux-persistent-payload/esp-backups"),
                     Installer.DEFAULT.espSha, Installer.MAVK.espSha, Installer.PLASMA.espSha,
+                    Installer.COMPATIBILITY.espSha,
+                    "C198486BC30F92A047EA1EEF93629C38673BE4EB4DCD50156485FB6905E64675",
+                    "91CDEA620534886A1A7D7945231BE02E916B3BBA188774BF7B2ABB2A5AFD7B20",
                     // Older installer ESPs may still need to restore their installed boot backup.
+                    "DB9A45AA2FE94C3E389608E6DDE18C8234D4979FD0E443A4B91071342771B271",
+                    "6E5BF2D522B7A8FFE6A888226C68E04ACD4B5CDADF8D4DBC1E2C0C383AAD94A8",
+                    "84118D60E74D8B990CDE8C2F995EC570EB015A64362C0AA3E290477A57B2C135",
+                    "9DC9C6A0F0D7B8B468D96C20726C7C5462EC4828CAA4422F255EAD3CD10726E0",
+                    "3800C22B629F4D1A05B9D54915D8CF2224F4FB1B122DED4B14B91566F7DA13A6",
+                    "512E99EFC4D2D305F376C713A30DE8A5D599D6A1326FEE32C4AAF278C2DEB54A",
                     "AE9B2C7DE939D204E749274035BECE03B469C974ECD243272AB18B46E5925824",
                     "5D927DB2E4BCFED509E59F40274AAF077747B3D856891D08898B334E33B94E1C",
                     "8F89D3B492A6157A077BDBCC5A50D18B0572B34F310F5BB489729E83BE1D10A6");
@@ -80,16 +89,26 @@ final class UbuntuWorkspaceBoot {
         AvfGuest.requireStopped(context, AvfGuest.UBUNTU_VM);
         long rootBytes = plan.request() == Request.CREATE ? storage.plannedRootBytes() : 0;
         var prepared = workspaceMedia().prepare(plan.request(), plan.installer(), plan.installing(), rootBytes);
-        if (plan.firstBoot() && prepared.firstBootInstaller() != Installer.DEFAULT
-                && !preferences.getBoolean(DisplaySettings.FIRST_BOOT_OVERRIDE, false)) {
-            Mode mode = prepared.firstBootInstaller() == Installer.H264 ? Mode.H264 : Mode.MAVK;
+        boolean ready = runtimeReady();
+        boolean installed = !plan.reinstall() && (plan.firstBoot() || ready);
+        if (installed && UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences)
+                && !display.hasUserChoice()
+                && !(MavkRuntimeAssets.ENABLED && display.mavkRequested())) {
+            // The installer uses Xvnc/RFB. The installed guest has its own
+            // encoded display service and can use it without a VirGL device.
+            display.select(Mode.H264, false, running);
+        } else if (plan.firstBoot() && prepared.firstBootInstaller() != Installer.DEFAULT
+                && !display.hasUserChoice()) {
+            Mode mode = switch (prepared.firstBootInstaller()) {
+                case DEFAULT, COMPATIBILITY -> Mode.FALLBACK;
+                case H264 -> Mode.H264;
+                case MAVK, PLASMA -> MavkRuntimeAssets.ENABLED ? Mode.MAVK : Mode.H264;
+            };
             display.select(mode, false, running);
         }
         preferences.edit().putBoolean("linux_gpu_virgl_gbm_xvnc_experimental", true)
                 .putBoolean("linux_gpu_virgl_experimental", false)
                 .putBoolean("linux_gpu_gfxstream_vk_hostmem_experimental", false).apply();
-        boolean ready = runtimeReady();
-        boolean installed = !plan.reinstall() && (plan.firstBoot() || ready);
         boolean handoff = plan.reinstall() || (!plan.firstBoot() && !ready);
         boolean mavk = installed && display.mavkRequested() && MavkRuntimeAssets.isBundled(context);
         return new Prepared(prepared, installed, handoff, mavk);
@@ -102,6 +121,8 @@ final class UbuntuWorkspaceBoot {
     private UbuntuWorkspaceMedia workspaceMedia() {
         return new UbuntuWorkspaceMedia(preferences, context.getFilesDir(), context.getExternalFilesDir(null),
                 storage.disk(), new UbuntuWorkspaceMedia.Assets() {
+            @Override public boolean has(String asset) { return files.hasAsset(asset); }
+
             @Override public File verified(String asset, File target, long bytes, String sha) throws IOException {
                 return files.copyVerifiedAsset(asset, target, bytes, sha);
             }
@@ -131,7 +152,9 @@ final class UbuntuWorkspaceBoot {
             log.println("ISO_SHA256=" + UbuntuIsoImport.SHA256);
             log.println("ONE_VIRTIO_BLOCK_DISK=PASS");
             log.println("ESP_PLUS_UNMODIFIED_ISO_PLUS_32G_INSTALL_TARGET=PASS");
-            log.println("INSTALLER_FULLSCREEN_REQUEST=" + (prepared.handoff() ? "PENDING" : "NOT_REQUESTED"));
+            boolean hostStartsInstaller = prepared.handoff()
+                    && prepared.media().firstBootInstaller() != Installer.COMPATIBILITY;
+            log.println("INSTALLER_FULLSCREEN_REQUEST=" + (hostStartsInstaller ? "PENDING" : "NOT_REQUESTED"));
             log.println("PLATFORM_ESP_UPDATE=" + prepared.media().platformUpdate());
             log.println("INSTALLER_WINDOW_VERIFIED=NOT_AVAILABLE_FROM_CURRENT_AVF_API");
             log.println("DISK_BYTES=" + prepared.media().disk().length());

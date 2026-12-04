@@ -39,7 +39,8 @@ final class WindowsSetupSession {
         var phase = setup.phase();
         view.observed(setup);
         if (phase != previous) view.phaseChanged(setup, phase);
-        if (phase == WindowsSetupRuntime.Phase.DISPLAY_UNAVAILABLE && setup.retryDisplay()) {
+        if (phase == WindowsSetupRuntime.Phase.DISPLAY_UNAVAILABLE
+                && !setup.manualDisplayRetry() && setup.retryDisplay()) {
             view.retryDisplay(setup);
         }
         if (setup.active()) {

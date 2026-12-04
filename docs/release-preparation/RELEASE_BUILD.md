@@ -1,4 +1,26 @@
-# U-AVF 1.0 — local release candidate
+# U-AVF release builds
+
+## U-AVF 1.2.5
+
+Use the coordinated base APK and the [Android build instructions](../../android-app/README.md).
+The release assembler verifies the shared EDK2 and preserves the baseline native
+runtime and guest assets unless an explicit build argument replaces one.
+
+To replace only the software Ubuntu installer, pass the audited 128 MiB prefix
+as `-CompatibilityUbuntuInstaller`. Its SHA-256 must match
+`COMPATIBILITY_INSTALLER_PREFIX_SHA` in `UbuntuWorkspaceMedia.java`. The build
+checks the firmware bundled in that prefix against the other media. Keep the
+old prefix recognized for existing workspaces. Updating the host APK preserves
+the installed guest files, including any older display service.
+
+Keep the signed APK and its SHA-256 with the [acceptance results](ACCEPTANCE.md).
+The assembler copies [PRIVACY.md](PRIVACY.md) to `assets/legal/PRIVACY.md`.
+Build 107 predates the note about disk-space errors. Rebuild and compare that
+ZIP entry with the source notice before publishing. Retain build 107 while
+testing the replacement. Store signing materials outside the repository and
+release assets.
+
+## Archive: U-AVF 1.0 local release candidate
 
 Prepared 2026-10-04. Public release/tag/commit: **HOLD**.
 

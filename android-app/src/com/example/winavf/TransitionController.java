@@ -30,11 +30,10 @@ final class TransitionController {
         /** True once a guest VM exists that the user may force-stop. */
         boolean canForceStop();
 
-        /** Runs when the user asks to force-stop from the overlay. */
-        void forceStop(boolean forReboot);
         void stopWindowsLaunch();
         void stopUbuntuBoot();
-        void recoverWindows();
+        void requestUbuntuShutdown();
+        void reportFailure(boolean windows, RuntimeTransition.Mode operation, String detail);
 
         /** Hides the overlay and returns to the mode-selection screen. */
         void dismissed();
@@ -114,12 +113,17 @@ final class TransitionController {
 
     private RuntimeTransitionView createView() {
         return new RuntimeTransitionView(activity, transition, () -> transitionWindows,
-                () -> host.forceStop(transition.operation() == RuntimeTransition.Mode.REBOOT),
                 () -> {
                     if (transitionWindows) host.stopWindowsLaunch();
+                    else if (transition.operation() == RuntimeTransition.Mode.DISPLAY_RECONNECT)
+                        host.requestUbuntuShutdown();
                     else host.stopUbuntuBoot();
-                }, () -> dismiss(host::recoverWindows),
-                () -> dismiss(host::dismissed));
+                },
+                () -> dismiss(host::dismissed), () -> {
+                    if (transition.mode() != RuntimeTransition.Mode.ERROR) return;
+                    host.reportFailure(transitionWindows, transition.operation(), transition.detail());
+                    dismiss(host::dismissed);
+                });
     }
 
     private void dismiss(Runnable destination) {

@@ -37,7 +37,6 @@ final class CompatibilitySession {
     private final String[] checks = new String[CompatibilityChecks.LABELS.size()];
     private CompatibilityStatus status = CompatibilityStatus.INSUFFICIENT_DATA;
     private boolean running;
-    private int completed;
     private static final String[] REPORT_CHECKS = {"arm64", "avf", "permissions", "platform", "created", "boot", "memory", "storage", "vsock"};
 
     CompatibilitySession(Activity activity, Handler ui, VmLifecycle lifecycle, RuntimeDiagnostics diagnostics,
@@ -63,7 +62,18 @@ final class CompatibilitySession {
     boolean sharing() { return preferences.getBoolean(SHARING, false); }
     void setSharing(boolean share) { preferences.edit().putBoolean(SHARING, share).apply(); }
 
-    void bind(CompatibilityScreen view) { view.results(running, completed, checks); }
+    void bind(CompatibilityScreen view) {
+        view.results(running, checks);
+        String tested=preferences.getString("compatibility_tested_at", "");
+        if(!running && !tested.isEmpty() && !"Not checked".equals(checks[0])) {
+            try {
+                tested=java.time.format.DateTimeFormatter.ofLocalizedDateTime(java.time.format.FormatStyle.MEDIUM)
+                        .withLocale(UiLanguage.locale()).withZone(java.time.ZoneId.systemDefault())
+                        .format(java.time.Instant.parse(tested));
+            } catch(java.time.DateTimeException ignored) {}
+            view.summary(tested);
+        }
+    }
 
     void confirmFirstRun() {
         ProductDialog.choosePrimary(activity, "Статистика совместимости",
@@ -109,7 +119,6 @@ final class CompatibilitySession {
 
     private void prepareProgress() {
         running = true;
-        completed = 0;
         status = CompatibilityStatus.INSUFFICIENT_DATA;
         Arrays.fill(checks, "Waiting");
     }
@@ -130,7 +139,6 @@ final class CompatibilitySession {
         ui.post(() -> {
             if (activity.isDestroyed() || !running) return;
             checks[index] = result;
-            completed = index + 1;
             update.run();
         });
     }
@@ -152,7 +160,8 @@ final class CompatibilitySession {
 
     private void readResult() {
         boolean current = preferences.getInt("compatibility_check_schema", 0) == CompatibilityAudit.SCHEMA
-                && Build.FINGERPRINT.equals(preferences.getString("compatibility_checked_build", ""));
+                && Build.FINGERPRINT.equals(preferences.getString("compatibility_checked_build", ""))
+                && CompatibilityAudit.runtimeIdentity().equals(preferences.getString("compatibility_checked_runtime",""));
         status = CompatibilityStatus.INSUFFICIENT_DATA;
         if (current) {
             try {
@@ -163,11 +172,12 @@ final class CompatibilitySession {
         for (int index = 0; index < checks.length; index++) {
             checks[index] = current ? preferences.getString("compatibility_result_" + index, "Not checked") : "Not checked";
         }
-        completed = current ? checks.length : 0;
     }
 
     private void upload(CompatibilityAudit.Result result) {
         if (!sharing()) return;
+        if (result.diagnostics().results().values().stream().anyMatch(stage ->
+                com.example.winavf.runtime.RuntimeTransition.isStorageFailure(stage.detail()))) return;
         String message;
         try {
             var memory = new ActivityManager.MemoryInfo();
@@ -189,21 +199,81 @@ final class CompatibilitySession {
     }
 
     private JSONObject reportFields(CompatibilityAudit.Result result, CompatibilityUpload.Group group) throws Exception {
-        var fields = new JSONObject().put("schemaVersion", CompatibilityUpload.integer(2))
+        var fields = new JSONObject().put("schemaVersion", CompatibilityUpload.integer(CompatibilityReportSchema.VERSION))
                 .put("consent", new JSONObject().put("booleanValue", true))
                 .put("appVersion", CompatibilityUpload.value(bounded(appVersion.get(), 64)))
                 .put("androidRelease", CompatibilityUpload.value(bounded(Build.VERSION.RELEASE, 32)))
-                .put("status", CompatibilityUpload.value(result.status().name()));
+                .put("status", CompatibilityUpload.value(result.status().name()))
+                .put("testedAt", CompatibilityUpload.value(result.diagnostics().timestamp().toString()));
         var reportChecks = new JSONObject();
         for (int index = 0; index < REPORT_CHECKS.length; index++) {
             String check = result.checks()[index];
             reportChecks.put(REPORT_CHECKS[index], CompatibilityUpload.value(
-                    check.startsWith("Passed") ? "pass" : check.startsWith("Failed") ? "fail" : "not_tested"));
+                    check.startsWith("Passed") || check.startsWith("PASS") ? "pass"
+                            : check.startsWith("Failed") || check.startsWith("FAIL") || check.startsWith("TIMEOUT") ? "fail" : "not_tested"));
+        }
+        var stages=new JSONObject();
+        var failureCodes = new java.util.StringJoiner(",");
+        var failureContext = new JSONObject();
+        for(var entry:new java.util.TreeMap<>(result.diagnostics().results()).entrySet()) {
+            String stage = entry.getKey().name().toLowerCase(java.util.Locale.ROOT);
+            var detail = entry.getValue();
+            stages.put(stage, CompatibilityUpload.value(detail.status().name().toLowerCase(java.util.Locale.ROOT)));
+            if (detail.status() != com.example.winavf.diagnostics.DiagnosticRun.Status.PASS
+                    && detail.status() != com.example.winavf.diagnostics.DiagnosticRun.Status.NOT_TESTED
+                    && detail.code().matches("[A-Z0-9_]{1,64}")) {
+                failureCodes.add(stage + ":" + detail.code());
+                if (!failureContext.has("stage")) {
+                    failureContext.put("stage", CompatibilityUpload.value(stage));
+                    failureContext.put("code", CompatibilityUpload.value(detail.code()));
+                    recordFailureOrigin(failureContext, detail.detail());
+                }
+            }
+        }
+        var profile=result.profile();
+        var effective=new JSONObject()
+                .put("buildHash",CompatibilityUpload.value(profile.buildHash()))
+                .put("runtimeHash",CompatibilityUpload.value(profile.runtimeHash()))
+                .put("confidence",CompatibilityUpload.value(profile.confidence()))
+                .put("memoryMiB",CompatibilityUpload.integer(profile.recommendedMemoryBytes()/(1L<<20)))
+                .put("cpuCount",CompatibilityUpload.integer(profile.recommendedTopology().isEmpty()?0:1))
+                .put("protectedVm",new JSONObject().put("booleanValue",false));
+        if(!profile.recommendedBackend().isEmpty()) {
+            effective.put("recommendedBackend",CompatibilityUpload.value(profile.recommendedBackend()))
+                    .put("recommendedRenderer",CompatibilityUpload.value(profile.recommendedRenderer()))
+                    .put("recommendedTransport",CompatibilityUpload.value(profile.recommendedTransport()))
+                    .put("recommendedTopology",CompatibilityUpload.value(profile.recommendedTopology()));
+        }
+        if (failureContext.length() != 0) {
+            if (result.requestedMemoryBytes() > 0)
+                failureContext.put("requestedMemoryMiB", CompatibilityUpload.integer(result.requestedMemoryBytes() >> 20));
+            fields.put("failureContext", CompatibilityUpload.map(failureContext));
         }
         return fields.put("checks", CompatibilityUpload.map(reportChecks))
+                .put("failureCodes", CompatibilityUpload.value(failureCodes.toString()))
+                .put("stages",CompatibilityUpload.map(stages))
+                .put("effectiveProfile",CompatibilityUpload.map(effective))
+                .put("platform",CompatibilityUpload.map(new JSONObject()
+                        .put("device",CompatibilityUpload.value(bounded(Build.DEVICE,128)))
+                        .put("socManufacturer",CompatibilityUpload.value(bounded(Build.SOC_MANUFACTURER,128)))
+                        .put("socModel",CompatibilityUpload.value(bounded(Build.SOC_MODEL,128)))
+                        .put("gpu",CompatibilityUpload.value("NOT_TESTED"))
+                        .put("hostMemoryBytes",CompatibilityUpload.integer(profile.hostMemoryBytes()))
+                        .put("hostCpuCount",CompatibilityUpload.integer(profile.hostCpuCount()))))
                 .put("device", CompatibilityUpload.map(group.deviceFields()))
                 .put("avf", CompatibilityUpload.map(new JSONObject()
                         .put("guestMemoryMiB", CompatibilityUpload.integer(result.guestMemoryBytes() / (1L << 20)))));
+    }
+
+    private static void recordFailureOrigin(JSONObject context, String detail) throws Exception {
+        // Extract identifiers only. Runtime exception text can contain paths or user data.
+        var exception = java.util.regex.Pattern.compile("\\b([A-Za-z][A-Za-z0-9]{0,55}(?:Exception|Error))\\b")
+                .matcher(detail);
+        if (exception.find()) context.put("exception", CompatibilityUpload.value(exception.group(1)));
+        var operation = java.util.regex.Pattern.compile(
+                "\\bandroid\\.system\\.(?:virtualmachine|virtualizationservice)\\.[A-Za-z][A-Za-z0-9$]{0,64}\\.[A-Za-z][A-Za-z0-9]{0,46}\\b")
+                .matcher(detail);
+        if (operation.find()) context.put("apiOperation", CompatibilityUpload.value(operation.group()));
     }
 
     private static String bounded(String value, int length) {

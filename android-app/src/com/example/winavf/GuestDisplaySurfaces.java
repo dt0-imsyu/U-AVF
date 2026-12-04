@@ -47,10 +47,6 @@ final class GuestDisplaySurfaces {
         if (decoder != null) decoder.resumeSurface();
     }
 
-    void suspendDecoder() {
-        if (decoder != null) decoder.suspendSurface();
-    }
-
     void closeEncoded() {
         EncodedDisplayProbe oldDecoder = decoder;
         SurfaceView oldSurface = encodedSurface;

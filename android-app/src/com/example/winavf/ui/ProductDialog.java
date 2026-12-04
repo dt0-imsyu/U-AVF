@@ -22,6 +22,72 @@ import java.util.function.Consumer;
 public final class ProductDialog {
     private static final int TEXT=0xfff5f5f7, MUTED=0xffa6a7af, ACCENT=0xff0a84ff;
     private static final int CARD=0xff27282c, SECONDARY=0xff34363b, OUTLINE=0xff3a3c42;
+    public enum QuickAction {
+        RENAME("Переименовать…", StrokeIcon.Kind.RENAME), SETTINGS("Параметры", StrokeIcon.Kind.SETTINGS),
+        DIAGNOSTICS("Диагностика", StrokeIcon.Kind.CHECKLIST), REINSTALL("Переустановить…", StrokeIcon.Kind.REINSTALL),
+        DELETE("Удалить…", StrokeIcon.Kind.DELETE),
+        START("Запустить", StrokeIcon.Kind.PLAY), PICK_ISO("Выбрать ISO…", StrokeIcon.Kind.FOLDER),
+        DOWNLOAD_ISO("Скачать ISO", StrokeIcon.Kind.DOWNLOAD), RESOURCES("Ресурсы", StrokeIcon.Kind.SETTINGS),
+        MEMORY("Память", StrokeIcon.Kind.MEMORY), CPU("Процессор", StrokeIcon.Kind.CPU);
+
+        final String label;
+        final StrokeIcon.Kind icon;
+        QuickAction(String label, StrokeIcon.Kind icon) { this.label = label; this.icon = icon; }
+    }
+
+    public static void quickMenu(Context context, String title, String detail, java.util.List<QuickAction> actions,
+                                 Consumer<QuickAction> select) {
+        Panel panel = new Panel(context, title);
+        panel.description(detail);
+        for (QuickAction action : actions) {
+            int color = action == QuickAction.DELETE ? 0xffffb3a5 : TEXT;
+            int fill = action == QuickAction.START ? ACCENT : 0x17ffffff;
+            Button row = panel.button(action.label, fill, color);
+            row.setBackground(panel.background(fill, action == QuickAction.START ? ACCENT : 0x24ffffff, 96));
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            actionIcon(panel, row, action.icon, color);
+            var size = new LinearLayout.LayoutParams(-1, -2);
+            if (panel.content.getChildCount() != 0) size.topMargin = panel.dp(8);
+            panel.content.addView(row, size);
+            row.setOnClickListener(view -> { panel.dialog.dismiss(); select.accept(action); });
+        }
+        Button close = panel.button("Закрыть", 0x17ffffff, TEXT);
+        actionIcon(panel, close, StrokeIcon.Kind.CLOSE, TEXT);
+        panel.actions().addView(close, new LinearLayout.LayoutParams(-1, -2));
+        close.setOnClickListener(view -> panel.dialog.dismiss());
+        panel.open(410);
+    }
+
+    public static void confirmRemoval(Context context, String title, String message, Runnable remove) {
+        Panel panel = new Panel(context, title);
+        panel.description(message);
+        LinearLayout row = panel.actions();
+        Button cancel = panel.button("Отмена", 0x17ffffff, TEXT);
+        actionIcon(panel, cancel, StrokeIcon.Kind.CLOSE, TEXT);
+        row.addView(cancel, new LinearLayout.LayoutParams(0, -2, 1));
+        cancel.setOnClickListener(view -> panel.dialog.dismiss());
+        var hold = new HoldToConfirm.Label(context);
+        hold.setText(UiLanguage.text("Удерживайте для удаления"));
+        hold.setTextColor(TEXT);
+        hold.setTextSize(15);
+        hold.setMinHeight(panel.dp(52));
+        hold.setPadding(panel.dp(16), panel.dp(8), panel.dp(16), panel.dp(8));
+        hold.setGravity(Gravity.CENTER);
+        hold.setBackground(panel.background(0x9955222d, 0x75ffb3a5, 96));
+        actionIcon(panel, hold, StrokeIcon.Kind.DELETE, TEXT);
+        var size = new LinearLayout.LayoutParams(0, -2, 2f);
+        size.setMarginStart(panel.dp(10));
+        row.addView(hold, size);
+        new HoldToConfirm(hold, () -> { panel.dialog.dismiss(); remove.run(); });
+        panel.open(460);
+    }
+
+    private static void actionIcon(Panel panel, TextView control, StrokeIcon.Kind kind, int color) {
+        var icon = new StrokeIcon(kind, color);
+        icon.setBounds(0, 0, panel.dp(19), panel.dp(19));
+        control.setCompoundDrawablesRelative(icon, null, null, null);
+        control.setCompoundDrawablePadding(panel.dp(12));
+    }
     public static Dialog show(Context context,String title,String message,String confirm,boolean destructive,Runnable action) {
         Panel panel=new Panel(context,title);panel.description(message);
         LinearLayout actions=panel.actions();
@@ -86,6 +152,7 @@ public final class ProductDialog {
         for(int i=0;i<options.length;i++) {
             final int index=i;
             Button row=panel.button(options[i],CARD,TEXT);
+            actionIcon(panel,row,StrokeIcon.Kind.CHOICE,TEXT);
             row.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
             row.setElevation(0);
             row.setStateListAnimator(null);
@@ -119,9 +186,12 @@ public final class ProductDialog {
         Panel panel=new Panel(context,title);panel.description(message);
         for(int i=0;i<options.length;i++) {
             final int index=i;
-            Button row=panel.button(UiLanguage.text(options[i])+(i==selected?"  ✓":""),i==selected?SECONDARY:CARD,TEXT);
+            int fill = i == selected ? ProductAppearance.selectionFill(context) : 0x17ffffff;
+            Button row=panel.button(options[i],fill,TEXT);
+            actionIcon(panel,row,i==selected?StrokeIcon.Kind.CHECK:StrokeIcon.Kind.CHOICE,TEXT);
             row.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-            row.setBackground(panel.background(i==selected?SECONDARY:CARD,i==selected?ACCENT:OUTLINE,14));
+            row.setBackground(panel.background(fill,i==selected?ACCENT:0x24ffffff,96));
+            row.setSelected(i == selected);
             LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(-1,-2);size.topMargin=panel.dp(10);
             panel.content.addView(row,size);row.setOnClickListener(v->{panel.dialog.dismiss();action.accept(index);});
         }
@@ -139,7 +209,7 @@ public final class ProductDialog {
             if (decisionIcons) {
                 button.setCompoundDrawablesRelativeWithIntrinsicBounds(new ChoiceIcon(context, i==0),null,null,null);
                 button.setCompoundDrawablePadding(panel.dp(12));
-            }
+            } else actionIcon(panel,button,primary?StrokeIcon.Kind.CHECK:StrokeIcon.Kind.CHOICE,TEXT);
             button.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
             var size=new LinearLayout.LayoutParams(-1,-2);
             size.topMargin=panel.dp(10);
@@ -156,7 +226,7 @@ public final class ProductDialog {
         panel.card.removeView(panel.scroll);
         int padding=panel.dp(12);
         panel.card.setPadding(padding,padding,padding,padding);
-        panel.card.setBackground(panel.background(CARD,OUTLINE,16));
+        panel.card.setBackground(panel.glassBackground(16));
         panel.heading.setTextSize(14);
         panel.heading.setIncludeFontPadding(false);
 
@@ -172,7 +242,8 @@ public final class ProductDialog {
         int left=fitsBesideCard ? cardRight+padding : Math.max(visible.left+padding,cardRight-width);
         int top=fitsBesideCard ? anchorPosition[1] : position[1]+Math.round(card.getHeight()*card.getScaleY())+padding;
 
-        PopupWindow popup=new PopupWindow(panel.card,width,-2,true);
+        View contents = GlassBackdrop.wrap(anchor.getContext(), panel.card, panel.dp(16));
+        PopupWindow popup=new PopupWindow(contents,width,-2,true);
         popup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
         popup.setOutsideTouchable(true);
         popup.setAnimationStyle(0);
@@ -187,10 +258,10 @@ public final class ProductDialog {
             button.setMinHeight(panel.dp(44));
             button.setPadding(panel.dp(4),panel.dp(6),panel.dp(4),panel.dp(6));
         }
-        panel.card.setAlpha(0f);
-        panel.card.setTranslationX(-panel.dp(18));
+        contents.setAlpha(0f);
+        contents.setTranslationX(-panel.dp(18));
         popup.showAsDropDown(anchor,left-anchorPosition[0],top-anchorPosition[1]-anchor.getHeight(),Gravity.LEFT);
-        panel.card.animate().alpha(1f).translationX(0f).setDuration(200)
+        contents.animate().alpha(1f).translationX(0f).setDuration(200)
                 .setInterpolator(new DecelerateInterpolator()).start();
         return popup;
     }
@@ -238,7 +309,7 @@ public final class ProductDialog {
             dialog=new Dialog(context);dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
             card=new LinearLayout(context);card.setOrientation(LinearLayout.VERTICAL);
             card.setPadding(dp(24),dp(24),dp(24),dp(24));
-            card.setBackground(background(CARD,OUTLINE,24));card.setElevation(dp(16));
+            card.setBackground(glassBackground(24));card.setElevation(dp(16));
             heading=new TextView(context);heading.setText(UiLanguage.text(title));heading.setTextSize(23);
             heading.setTextColor(TEXT);heading.setTypeface(Typeface.create(font,600,false));card.addView(heading);
             content=new LinearLayout(context);content.setOrientation(LinearLayout.VERTICAL);
@@ -253,7 +324,11 @@ public final class ProductDialog {
         }
         int dp(int value) {return Math.round(value*context.getResources().getDisplayMetrics().density);}
         GradientDrawable background(int fill,int stroke,int radius) {
-            GradientDrawable shape=new GradientDrawable();shape.setColor(ProductAppearance.tint(context,fill));shape.setCornerRadius(dp(radius));
+            boolean matte = ProductAppearance.matteSurface(fill);
+            GradientDrawable shape = matte ? ProductAppearance.matte(ProductAppearance.theme(context), fill)
+                    : new GradientDrawable();
+            if (!matte) shape.setColor(ProductAppearance.tint(context,fill));
+            shape.setCornerRadius(dp(radius));
             shape.setStroke(dp(1),ProductAppearance.tint(context,stroke));return shape;
         }
         void description(String message) {
@@ -306,9 +381,9 @@ public final class ProductDialog {
             Button button=new Button(context);button.setText(UiLanguage.text(label));button.setAllCaps(false);
             button.setTypeface(font);button.setTextSize(15);button.setTextColor(color);
             button.setMinHeight(dp(52));button.setMinimumWidth(0);button.setMinWidth(0);
-            button.setPadding(dp(18),dp(10),dp(18),dp(10));button.setBackground(background(fill,fill,14));
+            button.setPadding(dp(18),dp(10),dp(18),dp(10));button.setBackground(background(fill,fill,128));
             button.setStateListAnimator(null);
-            ScreenLayout.pressFeedback(button);
+            ScreenLayout.roundedPress(button,26,52);
             return button;
         }
         LinearLayout actions() {
@@ -318,23 +393,45 @@ public final class ProductDialog {
         void action(LinearLayout buttons,String label,boolean primary,boolean destructive,Runnable action) {
             int fill=primary?(destructive?0xff522b2b:ACCENT):SECONDARY;
             Button button=button(label,fill,destructive?0xffffb3a5:TEXT);
-            button.setBackground(background(fill,fill,28));
+            StrokeIcon.Kind icon=switch(label) {
+                case "Отмена","Закрыть" -> StrokeIcon.Kind.CLOSE;
+                case "Открыть Issues" -> StrokeIcon.Kind.EXTERNAL;
+                case "Сохранить" -> StrokeIcon.Kind.CHECK;
+                default -> destructive?StrokeIcon.Kind.DELETE:primary?StrokeIcon.Kind.CHECK:StrokeIcon.Kind.CHOICE;
+            };
+            actionIcon(this,button,icon,destructive?0xffffb3a5:TEXT);
             LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(0,-2,1);
             if(buttons.getChildCount()>0)size.leftMargin=dp(12);
             buttons.addView(button,size);button.setOnClickListener(v->action.run());
         }
         void open() { open(560); }
 
+        private GradientDrawable glassBackground(int radius) {
+            GradientDrawable panel = ProductAppearance.matte(ProductAppearance.theme(context), CARD);
+            panel.setCornerRadius(dp(radius));
+            panel.setStroke(dp(1), 0x34ffffff);
+            return panel;
+        }
+
         void open(int maxWidth) {
-            dialog.setContentView(card);dialog.setCanceledOnTouchOutside(true);dialog.show();
+            View content = GlassBackdrop.wrap(context, card, dp(24));
+            dialog.setContentView(content);
+            dialog.setCanceledOnTouchOutside(true);
+            dialog.show();
             Window window=dialog.getWindow();
             if(window!=null) {
-                window.setBackgroundDrawableResource(android.R.color.transparent);
+                GradientDrawable blurOutline = new GradientDrawable();
+                blurOutline.setColor(0x01000000);
+                blurOutline.setCornerRadius(dp(24));
+                window.setBackgroundDrawable(blurOutline);
+                if (content == card) window.setBackgroundBlurRadius(dp(20));
                 window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-                WindowManager.LayoutParams params=window.getAttributes();params.dimAmount=0.62f;window.setAttributes(params);
+                WindowManager.LayoutParams params=window.getAttributes();params.dimAmount=0.46f;window.setAttributes(params);
                 window.setLayout(Math.max(dp(200),Math.min(context.getResources().getDisplayMetrics().widthPixels-dp(32),dp(maxWidth))),-2);
             }
             PageMotion.showPanel(card);
         }
+
+
     }
 }

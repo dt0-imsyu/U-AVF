@@ -144,6 +144,36 @@ final class UbuntuAudioBridge {
         }
     }
 
+    /** Plays a known test waveform silently through the production PCM output path. */
+    static void verifyTestPcm(byte[] packet) throws Exception {
+        var input = new java.io.ByteArrayInputStream(packet);
+        checkHeader(input);
+        byte[] samples = IoUtil.readExactly(input, 960 * FRAME_BYTES);
+        var waveform = ByteBuffer.wrap(samples).order(ByteOrder.LITTLE_ENDIAN);
+        for (int frame = 0; frame < 960; frame++) {
+            int expected = (frame % 96 - 48) * 32;
+            if (waveform.getShort() != expected || waveform.getShort() != -expected) {
+                throw new IllegalStateException("PCM sample mismatch");
+            }
+        }
+        AudioTrack track = newTrack();
+        try {
+            if (track.getState() != AudioTrack.STATE_INITIALIZED)
+                throw new IllegalStateException("Android AudioTrack initialization failed");
+            track.setVolume(0f);
+            track.play();
+            writeFrames(track, samples, samples.length);
+            long deadline = SystemClock.elapsedRealtime() + 1000;
+            while (track.getPlaybackHeadPosition() == 0 && SystemClock.elapsedRealtime() < deadline) {
+                Thread.sleep(20);
+            }
+            if (track.getPlaybackHeadPosition() == 0)
+                throw new IllegalStateException("Android audio playback did not advance");
+        } finally {
+            release(track);
+        }
+    }
+
     private static void release(AudioTrack track) {
         try {
             if (track.getState() == AudioTrack.STATE_INITIALIZED) {

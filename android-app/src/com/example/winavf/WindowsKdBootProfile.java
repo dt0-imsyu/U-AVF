@@ -87,11 +87,14 @@ final class WindowsKdBootProfile {
         if ((base >>> 48) != 0xffff || (base & 4095) != 0 || Long.compareUnsigned(stoppedPc, base) < 0) {
             throw new IOException("Windows KD is not stopped in the pinned kernel image");
         }
-        expect(memory, base, hex("4d5a"));
-        byte[] dosOffset = memory.read(base + 60, 4);
+        // Both fields are in the same mapped header page. Read them in one KD transaction.
+        byte[] dos = memory.read(base, 64);
+        if (dos.length != 64 || WindowsKdWire.littleEndian(dos).getShort(0) != 0x5a4d
+                || WindowsKdWire.littleEndian(dos).getInt(60) != PE_OFFSET) {
+            throw new IOException("Unexpected Windows kernel header");
+        }
         byte[] pe = memory.read(base + PE_OFFSET, 84);
-        if (dosOffset.length != 4 || pe.length != 84
-                || WindowsKdWire.littleEndian(dosOffset).getInt() != PE_OFFSET) {
+        if (pe.length != 84) {
             throw new IOException("Unexpected Windows kernel header");
         }
         var header = WindowsKdWire.littleEndian(pe);

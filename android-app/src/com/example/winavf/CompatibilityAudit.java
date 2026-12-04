@@ -20,18 +20,24 @@ import java.util.function.BooleanSupplier;
 import java.util.function.BiConsumer;
 import com.example.winavf.diagnostics.CompatibilityChecks;
 import com.example.winavf.diagnostics.CompatibilityStatus;
+import com.example.winavf.diagnostics.DiagnosticRun;
+import com.example.winavf.diagnostics.DeviceCompatibilityProfile;
 
 /** Checks the local AVF prerequisites, runs the VM proof, and records its result. */
 final class CompatibilityAudit {
-    static final int SCHEMA = 3;
+    static final int SCHEMA = DiagnosticRun.SCHEMA;
     static final String WAITING_FOR_PERMISSIONS = "compatibility_waiting_for_permissions";
     static final String PERMISSION_REQUIRED = "Failed · permission required";
     private static final String PERMISSION_GRANTED = "Passed · granted";
     private final Context context;
     private final SharedPreferences preferences;
     private final BooleanSupplier permissions;
+    private DiagnosticRun diagnosticRun = new DiagnosticRun();
+    private long testedRequestedMemory;
+    private String avfInterfaceReport = "";
 
-    record Result(String id, CompatibilityStatus status, String[] checks, long guestMemoryBytes) {
+    record Result(String id, CompatibilityStatus status, String[] checks, long guestMemoryBytes,
+                  DiagnosticRun diagnostics, DeviceCompatibilityProfile profile, long requestedMemoryBytes) {
         boolean permissionGranted() {
             return PERMISSION_GRANTED.equals(checks[CompatibilityChecks.AVF_PERMISSIONS]);
         }
@@ -50,33 +56,78 @@ final class CompatibilityAudit {
         try {
             evidence = collectEvidence(checks, progress);
         } catch (Exception error) {
+            diagnosticRun.record(DiagnosticRun.Stage.VM_CREATE, DiagnosticRun.Status.FAIL,
+                    "DIAGNOSTIC_ABORTED", error.getClass().getSimpleName());
             evidence = unavailable(IoUtil.rootMessage(error));
         }
-        String readable = formatReport(checks, evidence);
+        for (int index = 4; index < checks.length; index++) {
+            var stage = CompatibilityChecks.STAGES[index];
+            if (stage == null) continue;
+            var observed = diagnosticRun.result(stage);
+            checks[index] = describe(observed);
+            progress.accept(index, checks[index]);
+        }
+        var memory = new android.app.ActivityManager.MemoryInfo();
+        context.getSystemService(android.app.ActivityManager.class).getMemoryInfo(memory);
+        DeviceCompatibilityProfile profile = DeviceCompatibilityProfile.observed(
+                Build.MANUFACTURER, Build.MODEL, Build.DEVICE, Build.VERSION.SDK_INT, Build.FINGERPRINT,
+                appVersion(context), runtimeIdentity(), Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL,
+                "NOT_TESTED", memory.totalMem, Runtime.getRuntime().availableProcessors(),
+                diagnosticRun, testedRequestedMemory);
+        String readable = formatReport(checks, evidence) + avfInterfaceReport + diagnosticRun.report() + profile.report();
         writeReport("uavf-avf-compatibility.txt", readable);
         String id = UUID.randomUUID().toString().replace("-", "");
         save(id, checks, evidence.status(), readable);
-        return new Result(id, evidence.status(), checks, evidence.guestMemoryBytes());
+        AvfLaunchProfile.save(context, profile);
+        preferences.edit().putString("compatibility_profile_report_v4", profile.report())
+                .putString("compatibility_diagnostic_report_v4", diagnosticRun.report())
+                .putString("compatibility_recommended_backend", profile.recommendedBackend())
+                .putString("compatibility_checked_app_version", appVersion(context))
+                .putString("compatibility_checked_runtime", runtimeIdentity())
+                .putString("compatibility_tested_at", diagnosticRun.timestamp().toString()).apply();
+        return new Result(id, evidence.status(), checks, evidence.guestMemoryBytes(), diagnosticRun, profile,
+                testedRequestedMemory);
     }
 
     private Evidence collectEvidence(String[] checks, BiConsumer<Integer, String> progress) {
+        boolean permissionGranted = permissions.getAsBoolean();
+        setCheck(checks, progress, CompatibilityChecks.AVF_PERMISSIONS,
+                permissionGranted ? PERMISSION_GRANTED : PERMISSION_REQUIRED);
         boolean arm64 = Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a");
         setCheck(checks, progress, 0, arm64 ? "Passed · Android " + Build.VERSION.RELEASE + " / ARM64"
                 : "Failed · ARM64 required");
         String managerError = managerError();
+        diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF,
+                managerError.isEmpty() ? DiagnosticRun.Status.PASS : DiagnosticRun.Status.UNSUPPORTED,
+                managerError.isEmpty() ? "API_AVAILABLE" : "AVF_API_UNAVAILABLE", managerError);
         setCheck(checks, progress, 1, managerError.isEmpty() ? "Passed · AVF API available"
                 : "Failed · AVF manager unavailable");
-        boolean permissionGranted = permissions.getAsBoolean();
-        setCheck(checks, progress, CompatibilityChecks.AVF_PERMISSIONS,
-                permissionGranted ? PERMISSION_GRANTED : PERMISSION_REQUIRED);
+        if (!arm64) return new Evidence(CompatibilityStatus.INCOMPATIBLE, "The Android device does not expose an ARM64 ABI.", "", 0);
+        if (!permissionGranted) {
+            diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF, DiagnosticRun.Status.UNSUPPORTED,
+                    "PERMISSION_DENIED", "Custom VM permission was not granted; no VM was attempted.");
+            return unavailable("Custom VM permission was not granted.");
+        }
+        if (!managerError.isEmpty()) return unavailable(managerError);
+        var api=AvfCapabilities.commonPreflight(context);
+        avfInterfaceReport = api + AvfCapabilities.windowsPreflight(context).toString();
+        setCheck(checks, progress, CompatibilityChecks.AVF_INTERFACES,
+                api.available() ? "Passed · Required AVF methods and signatures are available."
+                        : "Failed · " + api.failures.get(0).getMessage());
+        if(!api.available()) {
+            var failure=api.failures.get(0);
+            diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF,DiagnosticRun.Status.UNSUPPORTED,
+                    failure.kind.name(),failure.getMessage());
+            return unavailable(api.toString());
+        }
         String platformError = platformError();
         setCheck(checks, progress, 3, platformError.isEmpty() ? "Passed · SHA-256 verified" : platformError);
-
-        if (!arm64) return new Evidence(CompatibilityStatus.INCOMPATIBLE, "The Android device does not expose an ARM64 ABI.", "", 0);
-        if (!permissionGranted) return unavailable("Custom VM permission was not granted.");
-        if (!platformError.isEmpty()) return unavailable(platformError);
-        if (!managerError.isEmpty()) return unavailable(managerError);
-        return runVmProof(checks);
+        if (!platformError.isEmpty()) {
+            diagnosticRun.record(DiagnosticRun.Stage.UEFI, DiagnosticRun.Status.FAIL,
+                    "PLATFORM_ASSET_INTEGRITY", platformError);
+            return unavailable(platformError);
+        }
+        return runVmProof(checks, progress);
     }
 
     private String managerError() {
@@ -115,9 +166,27 @@ final class CompatibilityAudit {
         }
     }
 
-    private Evidence runVmProof(String[] checks) {
-        var probe = new AvfCompatibilityProbe(context);
+    private static String describe(DiagnosticRun.Result observed) {
+        return observed.status().name() + " · " + observed.code()
+                + (observed.detail().isEmpty() ? "" : " · " + observed.detail());
+    }
+
+    private Evidence runVmProof(String[] checks, BiConsumer<Integer, String> progress) {
+        var probe = new AvfCompatibilityProbe(context, (stage, result) -> {
+            for (int index = 4; index < CompatibilityChecks.STAGES.length; index++) {
+                if (CompatibilityChecks.STAGES[index] == stage) {
+                    progress.accept(index, describe(result));
+                    break;
+                }
+            }
+        });
         var result = probe.run();
+        testedRequestedMemory=probe.requestedMemoryBytes();
+        for (var entry : result.diagnostics().results().entrySet()) {
+            if (entry.getValue().status() == DiagnosticRun.Status.NOT_TESTED) continue;
+            var r = entry.getValue();
+            diagnosticRun.record(entry.getKey(), r.status(), r.code(), r.detail());
+        }
         checks[4] = result.created() ? "Passed" : "Failed · VM creation was not confirmed";
         checks[5] = proof(result.booted(), result.created(), "Kernel marker absent");
         checks[6] = proof(result.memory(), result.booted(), "Memory proof absent");
@@ -171,7 +240,9 @@ final class CompatibilityAudit {
         File directory = context.getExternalFilesDir(null);
         if (directory == null) return;
         try {
-            Files.writeString(new File(directory, filename).toPath(), content);
+            // Same Android 36.0 fix as villager1314/0987dd4b5ac161370971245e33c46331e75b970a.
+            Files.write(new File(directory, filename).toPath(),
+                    content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException error) {
             Log.w("UAVF-Compat", "Could not save " + filename, error);
         }
@@ -189,5 +260,19 @@ final class CompatibilityAudit {
 
     private static Evidence unavailable(String reason) {
         return new Evidence(CompatibilityStatus.INSUFFICIENT_DATA, reason, "", 0);
+    }
+
+    static String appVersion(Context context) {
+        try { return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName; }
+        catch (android.content.pm.PackageManager.NameNotFoundException error) { return "unknown"; }
+    }
+
+    static String runtimeIdentity() {
+        var identity=new StringBuilder();
+        for(String name:BundledPlatformAssets.NAMES) {
+            if(name.contains("compat")||name.equals("u-boot-wrapper-v24.Image"))
+                identity.append(name).append(':').append(BundledPlatformAssets.sha256(name)).append('\n');
+        }
+        return DeviceCompatibilityProfile.hash(identity.toString());
     }
 }

@@ -4,8 +4,10 @@ param([Parameter(Mandatory)][string]$BaseApk,[Parameter(Mandatory)][string]$Outp
       [string]$MavkRuntimeDir='',[string]$MavkNativeLibrary='',[switch]$RequireUbuntuDesktopChoices,
       [string]$WindowsDisplayBroker='',[string]$WindowsSetupFatLibrary='',[string]$WindowsGuidedProfile='',
       [string]$WindowsIsoLibrary='',[string]$UdfreadLibrary='',[string]$WindowsWimLibrary='',
-      [string]$WindowsIsoBootRuntime='',
-      [string]$JdkDir=$env:JAVA_HOME,[string]$SdkDir=$env:ANDROID_HOME,[string]$Python='python')
+      [string]$WindowsIsoBootRuntime='',[string]$CompatibilityAssets='',[string]$CompatibilityUbuntuInstaller='',
+      [string]$SharedCompatibilityFirmware='',[string]$CompatibilityLivePrefix='',[string]$CompatibilityProbeDir='',
+      [string]$JdkDir=$env:JAVA_HOME,[string]$SdkDir=$env:ANDROID_HOME,[string]$Python='python',
+      [switch]$DiscardIntermediateApks)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $JdkDir) { $JdkDir = Join-Path $env:ProgramFiles 'Android\Android Studio\jbr' }
@@ -33,6 +35,11 @@ if($WindowsIsoLibrary){$qaArgs+=@('--windows-iso-library',$WindowsIsoLibrary)}
 if($UdfreadLibrary){$qaArgs+=@('--udfread-library',$UdfreadLibrary)}
 if($WindowsWimLibrary){$qaArgs+=@('--windows-wim-library',$WindowsWimLibrary)}
 if($WindowsIsoBootRuntime){$qaArgs+=@('--windows-iso-boot-runtime',$WindowsIsoBootRuntime)}
+if($CompatibilityAssets){$qaArgs+=@('--compatibility-assets',$CompatibilityAssets)}
+if($CompatibilityUbuntuInstaller){$qaArgs+=@('--compatibility-ubuntu-installer',$CompatibilityUbuntuInstaller)}
+if($SharedCompatibilityFirmware){$qaArgs+=@('--shared-compatibility-firmware',$SharedCompatibilityFirmware)}
+if($CompatibilityLivePrefix){$qaArgs+=@('--compatibility-live-prefix',$CompatibilityLivePrefix)}
+if($CompatibilityProbeDir){$qaArgs+=@('--compatibility-probe-dir',$CompatibilityProbeDir)}
 & $python (Join-Path $root '..\tools\release\assemble-release-base.py') --base $BaseApk --output $OutputDir --aapt2 "$bt\aapt2.exe" --android-jar $androidJar --version-name $VersionName --version-code $VersionCode @qaArgs
 if($LASTEXITCODE -ne 0){throw 'Release base failed'}
 & $python (Join-Path $root '..\tools\release\generate-platform-integrity.py') --apk "$OutputDir\unsigned.apk" --generated "$OutputDir\generated"
@@ -45,10 +52,23 @@ $env:JAVA_HOME=Split-Path -Parent $java
 if($LASTEXITCODE -ne 0){throw 'Release class archive failed'}
 & "$bt\d8.bat" --min-api 36 --lib $androidJar --output "$OutputDir\dex" "$OutputDir\classes.jar"
 if($LASTEXITCODE -ne 0){throw 'Release dex failed'}
-& "$java\jar.exe" uf "$OutputDir\unsigned.apk" -C "$OutputDir\dex" classes.dex
+# Append the new DEX without recompressing the packaged VM images.
+$appendDex = @'
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+
+apk, dex = sys.argv[1:]
+with ZipFile(apk, "a", compression=ZIP_DEFLATED) as archive:
+    if "classes.dex" in archive.namelist():
+        raise SystemExit("Unsigned APK already contains classes.dex")
+    archive.write(dex, "classes.dex")
+'@
+# Pass the script through stdin so Windows PowerShell cannot strip Python quotes.
+$appendDex | & $Python - "$OutputDir\unsigned.apk" "$OutputDir\dex\classes.dex"
 if($LASTEXITCODE -ne 0){throw 'Release dex packaging failed'}
 & "$bt\zipalign.exe" -f -P 16 4 "$OutputDir\unsigned.apk" "$OutputDir\aligned.apk"
 if($LASTEXITCODE -ne 0){throw 'Release alignment failed'}
+if($DiscardIntermediateApks){Remove-Item -LiteralPath "$OutputDir\unsigned.apk"}
 
 # Private signing material stays outside the repository and the release kit.
 $keyDir=Join-Path $env:USERPROFILE '.android\uavf-release'
@@ -77,6 +97,7 @@ try {
 } finally {Remove-Item Env:\UAVF_RELEASE_STORE_PASSWORD -ErrorAction SilentlyContinue}
 & "$bt\apksigner.bat" verify --verbose --print-certs "$OutputDir\U-AVF-$VersionName-release.apk"
 if($LASTEXITCODE -ne 0){throw 'Release signature verification failed'}
+if($DiscardIntermediateApks){Remove-Item -LiteralPath "$OutputDir\aligned.apk"}
 & "$bt\zipalign.exe" -c -P 16 4 "$OutputDir\U-AVF-$VersionName-release.apk"
 if($LASTEXITCODE -ne 0){throw 'Release alignment verification failed'}
 Get-FileHash -Algorithm SHA256 "$OutputDir\U-AVF-$VersionName-release.apk"

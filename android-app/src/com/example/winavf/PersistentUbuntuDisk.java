@@ -131,34 +131,11 @@ final class PersistentUbuntuDisk {
             throw new SecurityException("U-AVF platform ESP payload failed its SHA-256 check.");
         if (currentSha.equalsIgnoreCase(candidateSha)) return "UNCHANGED SHA256=" + currentSha;
 
-        if (!backupDirectory.isDirectory() && !backupDirectory.mkdirs())
-            throw new IllegalStateException("Cannot create the platform ESP backup directory.");
-        File backup = new File(backupDirectory, "platform-esp-backup-" + currentSha + ".bin");
-        if (!backup.isFile()) copyRangeToFile(disk, ESP_PARTITION_OFFSET, ESP_PARTITION_BYTES, backup);
-        if (backup.length() != ESP_PARTITION_BYTES
-                || !currentSha.equalsIgnoreCase(sha256(backup)))
-            throw new SecurityException("Platform ESP rollback backup failed verification.");
-
-        try {
-            copyRange(prefix, ESP_PARTITION_OFFSET, disk, ESP_PARTITION_OFFSET, ESP_PARTITION_BYTES);
-            String readbackSha = sha256Range(disk, ESP_PARTITION_OFFSET, ESP_PARTITION_BYTES);
-            if (!candidateSha.equalsIgnoreCase(readbackSha))
-                throw new IllegalStateException("Platform ESP readback SHA-256 mismatch.");
-            if (!audit(disk, isoBytes, TARGET_BYTES))
-                throw new IllegalStateException("Persistent disk GPT audit failed after platform update.");
-            return "UPDATED OLD_SHA256=" + currentSha + " NEW_SHA256=" + readbackSha
-                    + " BACKUP=" + backup.getAbsolutePath();
-        } catch (Exception failure) {
-            try {
-                copyRange(backup, 0L, disk, ESP_PARTITION_OFFSET, ESP_PARTITION_BYTES);
-                String restored = sha256Range(disk, ESP_PARTITION_OFFSET, ESP_PARTITION_BYTES);
-                if (!currentSha.equalsIgnoreCase(restored))
-                    failure.addSuppressed(new IllegalStateException("ESP rollback SHA-256 mismatch."));
-            } catch (Exception rollbackFailure) {
-                failure.addSuppressed(rollbackFailure);
-            }
-            throw failure;
-        }
+        String result = new com.example.winavf.storage.VerifiedRegionUpdate().update(
+                disk, prefix, ESP_PARTITION_OFFSET, ESP_PARTITION_BYTES, expectedEspSha, backupDirectory);
+        if (!audit(disk, isoBytes, TARGET_BYTES))
+            throw new IllegalStateException("Persistent disk GPT audit failed after platform update.");
+        return result;
     }
 
     static boolean audit(File disk, long isoBytes, long targetBytes) throws Exception {

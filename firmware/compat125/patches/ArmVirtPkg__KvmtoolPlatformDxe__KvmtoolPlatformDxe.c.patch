@@ -1,0 +1,40 @@
+--- a/ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c
++++ b/ArmVirtPkg/KvmtoolPlatformDxe/KvmtoolPlatformDxe.c
+@@ -16,16 +16,7 @@
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Protocol/FdtClient.h>
+ 
+-//
+-// Ubuntu/FDT diagnostic build only.  Select the normal Device-Tree handoff
+-// during DXE so FdtClientDxe publishes the PEI HOB FDT through gFdtTableGuid.
+-// This is intentionally a firmware-only A/B and is never applied to the
+-// Windows product baseline.
+-//
+-#define KVMTOOL_UBUNTU_DIAGNOSTIC_FORCE_DEVICE_TREE  TRUE
+-
+-/** Decide if the firmware should expose ACPI tables or Device Tree and
+-    install the appropriate protocol interface.
++/** Publish the hardware description protocols for this platform.
+ 
+   Note: This function is derived from "ArmVirtPkg/PlatformHasAcpiDtDxe",
+         by dropping the word size check, and the fw_cfg check.
+@@ -44,12 +35,15 @@
+   IN EFI_HANDLE  ImageHandle
+   )
+ {
+-  if (!KVMTOOL_UBUNTU_DIAGNOSTIC_FORCE_DEVICE_TREE && !PcdGetBool (PcdForceNoAcpi)) {
+-    // Expose ACPI tables
+-    return gBS->InstallProtocolInterface (
++  if (!PcdGetBool (PcdForceNoAcpi)) {
++    // Windows uses ACPI. The Ubuntu compatibility guest boots with acpi=off
++    // and needs the FDT configuration table from FdtClientDxe.
++    return gBS->InstallMultipleProtocolInterfaces (
+                   &ImageHandle,
+                   &gEdkiiPlatformHasAcpiGuid,
+-                  EFI_NATIVE_INTERFACE,
++                  NULL,
++                  &gEdkiiPlatformHasDeviceTreeGuid,
++                  NULL,
+                   NULL
+                   );
+   }

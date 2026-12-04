@@ -8,17 +8,26 @@ import java.util.Map;
 
 /** Observations plus proven prerequisites, with provenance (not invented serial timestamps). */
 public final class RuntimeTransition {
+    private static final java.util.regex.Pattern STORAGE_FAILURE = java.util.regex.Pattern.compile(
+            "\\benospc\\b|no space left|(?:not enough|insufficient|low) (?:android |free |disk )?(?:storage|space)"
+            + "|storage reserve|disk(?: is)? full|недостаточно места|не хватает места");
+
+    public static boolean isStorageFailure(String detail) {
+        return detail != null && STORAGE_FAILURE.matcher(detail.toLowerCase(java.util.Locale.ROOT)).find();
+    }
+    private static final long WAIT_AGAIN_MS = 60_000;
     public enum Mode { NONE, BOOT, DISPLAY_RECONNECT, SHUTDOWN, REBOOT, COMPLETE, ERROR }
     private Mode mode=Mode.NONE;
     private Mode operation=Mode.NONE;
     private long started,lastEvent;
+    private long waitUntil;
     private int generation;
     private boolean windowsPostInstall;
     private String detail="";
     private final LinkedHashMap<String,String> events=new LinkedHashMap<>();
     private final StringBuilder tail=new StringBuilder();
     public synchronized int begin(Mode next,long now) {
-        mode=operation=next; started=lastEvent=now; generation++; events.clear(); tail.setLength(0); detail="";
+        mode=operation=next; started=lastEvent=now; waitUntil=0; generation++; events.clear(); tail.setLength(0); detail="";
         windowsPostInstall=false;
         event(switch(next) {
             case BOOT -> "Start requested";
@@ -83,16 +92,16 @@ public final class RuntimeTransition {
     }
     public synchronized boolean finishDesktop(int expected) {if(generation!=expected || mode!=Mode.COMPLETE)return false;mode=Mode.NONE;return true;}
     public synchronized void dismiss() { mode=Mode.NONE; }
-    public synchronized void keepWaiting(long now) { lastEvent=now; }
+    public synchronized void keepWaiting(long now) { waitUntil=now+WAIT_AGAIN_MS; }
     public synchronized long elapsed(long now) { return Math.max(0,now-started)/1000; }
     public synchronized void setWindowsPostInstall(boolean postInstall) { windowsPostInstall=postInstall; }
     public synchronized boolean windowsPostInstall() { return windowsPostInstall; }
     public synchronized boolean waiting(long now) { return waiting(now,false); }
     public synchronized boolean waiting(long now,boolean windows) {
-        boolean windowsStartup=windows && (operation==Mode.BOOT || operation==Mode.REBOOT);
-        long minimum=windowsStartup?(windowsPostInstall?300_000:120_000):60_000;
+        boolean startup=operation==Mode.BOOT || operation==Mode.REBOOT;
+        long minimum = startup ? (windows ? (windowsPostInstall ? 480_000 : 240_000) : 360_000) : 60_000;
         return mode!=Mode.NONE && mode!=Mode.COMPLETE && mode!=Mode.ERROR
-                && now-started>=minimum && now-lastEvent>=30_000;
+                && now>=waitUntil && now-started>=minimum && now-lastEvent>=30_000;
     }
     public synchronized String detail() { return detail; }
     public synchronized Map<String,String> events() { return new LinkedHashMap<>(events); }

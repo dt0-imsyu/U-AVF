@@ -14,6 +14,8 @@ ASSETS = {
     'p7-platform-prefix-virgl-gbm-linux-first-cu120-xdamage-composite-overlay.img': 134217728,
     'p7-platform-prefix-virgl-gbm-linux-first-cu120-xdamage-real-gnome.img': 134217728,
     'p33-gpt-trailer.bin': 16896,
+    'u-boot-wrapper-v24.Image': 1430912,
+    'uavf-compat-boot.img': 134217728,
 }
 
 def inventory(apk):
@@ -28,10 +30,20 @@ def inventory(apk):
                 for block in iter(lambda: data.read(1024 * 1024), b''):
                     digest.update(block)
             results[name] = digest.hexdigest().upper()
+        # Candidate-only diagnostic assets are also pinned in signed bytecode.
+        for entry in package.infolist():
+            name = entry.filename.removeprefix('assets/')
+            if (entry.filename.startswith('assets/uavf-compat125-')
+                    and name not in results):
+                if entry.file_size <= 0 or entry.file_size > 134217728:
+                    raise ValueError('Invalid diagnostic asset size: ' + name)
+                results[name] = hashlib.sha256(package.read(entry)).hexdigest().upper()
     return results
 
 def generate(apk, output):
     hashes = inventory(apk)
+    with zipfile.ZipFile(apk) as package:
+        sizes = {name: package.getinfo('assets/' + name).file_size for name in hashes}
     source = ['// Generated from packaged assets; do not edit.',
               'package com.example.winavf;', 'final class BundledPlatformAssets {',
               '  static final String[] NAMES = {']
@@ -40,7 +52,7 @@ def generate(apk, output):
     source += [f'    case "{name}" -> "{digest}";' for name, digest in hashes.items()]
     source += ['    default -> throw new IllegalArgumentException("Unknown platform asset: " + name);',
                '  }; }', '  static long size(String name) { return switch(name) {']
-    source += [f'    case "{name}" -> {size}L;' for name, size in ASSETS.items()]
+    source += [f'    case "{name}" -> {size}L;' for name, size in sizes.items()]
     source += ['    default -> throw new IllegalArgumentException("Unknown platform asset: " + name);',
                '  }; }', '}']
     target = Path(output) / 'com/example/winavf/BundledPlatformAssets.java'

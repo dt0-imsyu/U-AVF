@@ -11,6 +11,14 @@ public final class VmLifecycle {
     private Install install=Install.NONE;
     private Object owner;
     private boolean storageMutation;
+    private boolean confirmedStopped;
+    private boolean failureReported;
+    private static volatile Object runtimeOwner;
+    /** Service-held ownership also excludes a newly recreated Activity. */
+    public static void retainRuntimeOwner(Object vm) { runtimeOwner=vm; }
+    public static void releaseRuntimeOwner(Object vm) {
+        synchronized (VmLifecycle.class) { if (runtimeOwner==vm) runtimeOwner=null; }
+    }
     private static final java.util.concurrent.atomic.AtomicBoolean COMPATIBILITY_PROBE =
             new java.util.concurrent.atomic.AtomicBoolean();
     private String error="", stopReason="Unknown";
@@ -20,12 +28,20 @@ public final class VmLifecycle {
     public synchronized String stopReason() { return stopReason; }
     public synchronized Object owner() { return owner; }
     public synchronized boolean owns(Object vm) { return owner==vm; }
-    public synchronized void attach(Object vm) { owner=vm; }
+    public synchronized void attach(Object vm) {
+        if (owner!=null && owner!=vm && !confirmedStopped)
+            throw new IllegalStateException("VM ownership has not been released");
+        if (owner!=vm) { confirmedStopped=false; failureReported=false; }
+        owner=vm;
+    }
     public synchronized boolean beginStart() {
         if (busy() || storageMutation || compatibilityProbeActive()) return false;
-        owner=null; state=State.STARTING; error=""; return true;
+        owner=null; confirmedStopped=false; failureReported=false; state=State.STARTING; error=""; return true;
     }
-    public synchronized boolean busy() { return state==State.STARTING || state==State.RUNNING || state==State.STOPPING; }
+    public synchronized boolean busy() {
+        return runtimeOwner!=null || owner!=null && !confirmedStopped
+                || state==State.STARTING || state==State.RUNNING || state==State.STOPPING;
+    }
     public synchronized boolean beginStorageMutation() {
         if(busy() || storageMutation || compatibilityProbeActive())return false;
         storageMutation=true;return true;
@@ -42,24 +58,32 @@ public final class VmLifecycle {
         state = State.STOPPING;
         return true;
     }
-    public synchronized void failStart(String detail) { state=State.ERROR; error=detail; }
+    public synchronized void failStart(String detail) {
+        state=State.ERROR; error=detail; failureReported=true;
+    }
     public synchronized void install(Install value) { install=value; }
     public synchronized boolean stopped(Object vm,String reason) {
-        if (!owns(vm)) return false;
-        state=State.STOPPED; stopReason=reason; return true;
+        if (!owns(vm) || confirmedStopped) return false;
+        confirmedStopped=true; state=State.STOPPED; stopReason=reason; return true;
     }
     public synchronized boolean failed(Object vm,String detail) {
-        if (!owns(vm)) return false;
-        state=State.ERROR; error=detail; return true;
+        if (!owns(vm) || confirmedStopped || failureReported) return false;
+        failureReported=true; state=State.ERROR; error=detail; return true;
     }
     public synchronized void reconcile(Object vm,String avf,boolean configured) {
-        owner=vm;
+        if (owner!=null && !confirmedStopped && owner!=vm) return;
+        if (owner==vm && confirmedStopped) return;
+        attach(vm);
         String value=avf==null?"":avf.toUpperCase(java.util.Locale.ROOT);
         if (value.equals("RUNNING")) {
-            if (state!=State.STOPPING) state=State.RUNNING;
+            if (state!=State.STOPPING && state!=State.ERROR) state=State.RUNNING;
         } else if (value.equals("STARTING")) state=State.STARTING;
-        else if (value.equals("STOPPED") || value.equals("DELETED") || vm==null)
-            state=configured?State.READY:State.NOT_CONFIGURED;
+        else if (value.equals("STOPPED") || value.equals("DELETED")) {
+            // The service arbitrates status versus onStopped's reboot reason.
+            if (vm!=null && runtimeOwner==vm) return;
+            if (vm!=null) stopped(vm,"AVF_STATUS_"+value);
+            else state=configured?State.READY:State.NOT_CONFIGURED;
+        } else if (vm==null) state=configured?State.READY:State.NOT_CONFIGURED;
         else { state=State.ERROR; error="Unknown AVF state: "+avf; }
     }
 }

@@ -29,6 +29,10 @@ final class UbuntuWorkspaceStorage {
     }
 
     File disk() {
+        return disk(context);
+    }
+
+    static File disk(Context context) {
         return new File(new File(context.getFilesDir(), "linux-persistent"), DISK_NAME);
     }
 

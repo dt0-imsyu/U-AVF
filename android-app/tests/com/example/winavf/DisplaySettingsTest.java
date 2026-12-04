@@ -22,7 +22,9 @@ public final class DisplaySettingsTest {
         settings.select(Mode.FALLBACK, true, true);
         check(settings.selected(() -> false) == Mode.FALLBACK);
         check(settings.runningReceivesEncoded());
-        check(Boolean.TRUE.equals(keys.get(DisplaySettings.FIRST_BOOT_OVERRIDE)));
+        check(settings.hasUserChoice());
+        keys.remove(DisplaySettings.FIRST_BOOT_MODE);
+        check(new DisplaySettings(preferences(keys)).hasUserChoice());
 
         settings.setResolution(Mode.MAVK, "1920x1080");
         settings.select(Mode.MAVK, true, true);
@@ -30,6 +32,13 @@ public final class DisplaySettingsTest {
         check(settings.resolution(Mode.H264).equals("1920x1200"));
         check(settings.selected(() -> false) == Mode.H264);
         check(settings.selected(() -> true) == Mode.MAVK);
+        keys.clear();
+        settings.select(Mode.H264, false, false);
+        check(!settings.hasUserChoice());
+        settings.select(Mode.FALLBACK, true, false);
+        var reopened = new DisplaySettings(preferences(keys));
+        check(reopened.hasUserChoice());
+        check(reopened.selected(() -> false) == Mode.FALLBACK);
         for (int hz : new int[]{60, 90, 120}) check(DisplaySettings.requireDiagnosticRefresh(hz) == hz);
         try {
             DisplaySettings.requireDiagnosticRefresh(144);

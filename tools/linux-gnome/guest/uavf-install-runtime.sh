@@ -13,6 +13,85 @@ say() {
   printf '%s\n' "$line" >/dev/console 2>/dev/null || true
 }
 
+stage_encoded() {
+  [ -s /usr/local/sbin/stage-uavf-encoded-runtime.sh ] || return 0
+  sh /usr/local/sbin/stage-uavf-encoded-runtime.sh /usr/local/lib/uavf-encoded-payload "$target"
+  if [ -s /usr/local/sbin/uavf-software-xvnc.sh ]; then
+    # Give the authenticated GDM session a framebuffer independent of
+    # virtio-gpu KMS. The installer already uses a virtual Xvnc screen.
+    (
+      package=$(mktemp "$target/var/lib/uavf/xorg-dummy.XXXXXX")
+      trap 'rm -f "$package"' EXIT
+      install -m 0644 /usr/local/sbin/uavf-xorg-dummy-arm64.deb "$package"
+      chroot "$target" /usr/bin/dpkg --install "${package#"$target"}"
+    )
+    test -s "$target/usr/lib/xorg/modules/drivers/dummy_drv.so"
+    install -d "$target/etc/X11/xorg.conf.d"
+    cat > "$target/etc/X11/xorg.conf.d/90-uavf-software-display.conf" <<'XORG'
+Section "ServerFlags"
+    Option "AutoAddGPU" "false"
+    Option "AutoBindGPU" "false"
+EndSection
+
+Section "Device"
+    Identifier "U-AVF Software Display"
+    Driver "dummy"
+    VideoRam 16384
+EndSection
+
+Section "Monitor"
+    Identifier "U-AVF Virtual Monitor"
+    HorizSync 30-90
+    VertRefresh 50-75
+    Modeline "1280x800" 83.50 1280 1352 1480 1680 800 803 809 831 -HSync +VSync
+    Option "PreferredMode" "1280x800"
+EndSection
+
+Section "Screen"
+    Identifier "U-AVF Screen"
+    Device "U-AVF Software Display"
+    Monitor "U-AVF Virtual Monitor"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Modes "1280x800"
+    EndSubSection
+EndSection
+XORG
+    # Xorg enumerates DRM nodes even with AutoAddGPU disabled. Keep them
+    # outside the GDM mount namespace in this software-only profile.
+    install -d "$target/etc/systemd/system/gdm.service.d"
+    printf '[Service]\nInaccessiblePaths=-/dev/dri\nEnvironment=LIBGL_ALWAYS_SOFTWARE=1\n' \
+      > "$target/etc/systemd/system/gdm.service.d/90-uavf-software-display.conf"
+    # Match Live: keep the guest ISA flags and omit the physical CPU model.
+    features=$(awk '/^Features[[:space:]]*:/ { print; exit }' /proc/cpuinfo)
+    test -n "$features"
+    install -d "$target/etc/uavf"
+    printf 'processor : 0\n%s\nCPU architecture : 8\n' "$features" \
+      > "$target/etc/uavf/llvm.cpuinfo"
+    chmod 0644 "$target/etc/uavf/llvm.cpuinfo"
+    cat > "$target/etc/systemd/system/gdm.service.d/95-uavf-llvm.conf" <<'EOF'
+[Service]
+Environment=LLVM_CPUINFO=/etc/uavf/llvm.cpuinfo
+Environment=GALLIUM_DRIVER=llvmpipe
+Environment=MESA_SHADER_CACHE_DISABLE=true
+EOF
+    if ! grep -Fqx '# U-AVF software renderer' "$target/etc/environment"; then
+      cat >> "$target/etc/environment" <<'EOF'
+
+# U-AVF software renderer
+LLVM_CPUINFO=/etc/uavf/llvm.cpuinfo
+GALLIUM_DRIVER=llvmpipe
+MESA_SHADER_CACHE_DISABLE=true
+EOF
+    fi
+    install -d "$target/etc/systemd/system/uavf-encoded@.service.d"
+    printf '[Service]\nEnvironment=UAVF_ENCODED_KEEP_NATIVE_MODE=1\n' \
+      > "$target/etc/systemd/system/uavf-encoded@.service.d/90-uavf-native-mode.conf"
+  fi
+  say ENCODED_STAGE_V3_INSTALLED
+}
+
 stage_mavk() {
   if [ -e /usr/local/lib/uavf-installer/mavk-installed-addon.tar.gz ]; then
     if ! sh /usr/local/sbin/stage-uavf-installer-mavk.sh --stage; then
@@ -86,9 +165,7 @@ ACCOUNT_PY
             && cmp -s /usr/local/sbin/uavf-control@.service "$target/etc/systemd/system/uavf-control@.service" \
             && [ -L "$target/etc/systemd/system/sockets.target.wants/uavf-control.socket" ] \
             && [ -s "$target/usr/share/doc/tigervnc-scraping-server/copyright" ]; then
-          if [ -s /usr/local/sbin/stage-uavf-encoded-runtime.sh ]; then
-            sh /usr/local/sbin/stage-uavf-encoded-runtime.sh /usr/local/lib/uavf-encoded-payload "$target"
-          fi
+          stage_encoded
           stage_mavk
           say RUNTIME_V5_ALREADY_PRESENT
           exit 0
@@ -121,6 +198,46 @@ ACCOUNT_PY
           "$target/etc/systemd/system/graphical.target.wants" \
           "$target/etc/systemd/system/sockets.target.wants" "$target/var/lib/uavf"
         install -m 0755 "$bridge" "$target/usr/local/sbin/winavf-frame-bridge.py"
+        supervisor=/usr/local/lib/uavf-encoded-payload/uavf-capture-supervisor.py
+        if [ -s "$supervisor" ]; then
+          install -m 0644 "$supervisor" "$target/usr/local/sbin/uavf-capture-supervisor.py"
+        fi
+        if [ -s /usr/local/sbin/uavf-llvmpipe-env.sh ]; then
+          install -m 0644 /usr/local/sbin/uavf-llvmpipe-env.sh "$target/usr/local/sbin/uavf-llvmpipe-env.sh"
+          install -d "$target/usr/share/xsessions"
+          cat > "$target/usr/share/xsessions/uavf-software.desktop" <<'EOF'
+[Desktop Entry]
+Name=Ubuntu (U-AVF software rendering)
+Comment=Run Ubuntu on X11 with LLVMpipe
+Exec=/usr/local/sbin/uavf-gnome-software-session
+TryExec=/usr/local/sbin/uavf-gnome-software-session
+Type=Application
+DesktopNames=ubuntu;GNOME;
+EOF
+          cat > "$target/usr/local/sbin/uavf-gnome-software-session" <<'EOF'
+#!/bin/sh
+set -eu
+umask 077
+runtime="$XDG_RUNTIME_DIR/uavf-llvmpipe"
+mkdir -p "$runtime"
+. /usr/local/sbin/uavf-llvmpipe-env.sh
+if ! uavf_configure_llvmpipe "$runtime"; then
+    echo 'UAVF_SOFTWARE_FALLBACK=LLVMPIPE_ENVIRONMENT_FAILED' >&2
+    uavf_configure_softpipe
+fi
+export GNOME_SHELL_SESSION_MODE=ubuntu
+clear_renderer_environment() {
+    LIBGL_ALWAYS_SOFTWARE= GALLIUM_DRIVER= LLVM_CPUINFO= MESA_SHADER_CACHE_DIR= \
+        dbus-update-activation-environment --systemd LIBGL_ALWAYS_SOFTWARE \
+        GALLIUM_DRIVER LLVM_CPUINFO MESA_SHADER_CACHE_DIR || true
+    systemctl --user unset-environment LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER \
+        LLVM_CPUINFO MESA_SHADER_CACHE_DIR || true
+}
+trap clear_renderer_environment EXIT
+uavf_run_software_gnome
+EOF
+          chmod 0755 "$target/usr/local/sbin/uavf-gnome-software-session"
+        fi
 
         # Additive UCTL v1 service. Root/ESP validation above remains mandatory.
         # No boot/display modification is needed for this independent channel.
@@ -159,10 +276,7 @@ ACCOUNT_PY
 
         # Same production capture/encoder/socket as Live; configure offline.
         # First boot systemd starts the socket, never a second desktop session.
-        if [ -s /usr/local/sbin/stage-uavf-encoded-runtime.sh ]; then
-          sh /usr/local/sbin/stage-uavf-encoded-runtime.sh /usr/local/lib/uavf-encoded-payload "$target"
-          say ENCODED_STAGE_V3_INSTALLED
-        fi
+        stage_encoded
 
         # Share the genuine GDM/Xorg session. The scraper is deliberately
         # given the session discovered at service start; it never starts Xorg,
@@ -501,9 +615,13 @@ EOF
 #!/bin/sh
 set -eu
 mkdir -p /var/log/uavf
+greeter_uid=$(id -u gdm)
+# The greeter's GNOME and Xorg processes can write under a separate session
+# scope. Include that UID so an early crash is visible on the guest console.
 exec timeout 900 journalctl -b -f -o short-monotonic \
-  -u gdm.service -u winavf-xvnc.service -u systemd-logind.service \
-  -u systemd-coredump.service | tee -a /var/log/uavf/session-journal.log
+  _SYSTEMD_UNIT=gdm.service + _SYSTEMD_UNIT=winavf-xvnc.service \
+  + _SYSTEMD_UNIT=systemd-logind.service + SYSLOG_IDENTIFIER=systemd-coredump \
+  + "_UID=$greeter_uid" | tee -a /var/log/uavf/session-journal.log
 EOF
         chmod 0755 "$target/usr/local/sbin/uavf-session-journal-follow.sh"
         cat > "$target/etc/systemd/system/uavf-session-journal-follow.service" <<'EOF'

@@ -44,6 +44,16 @@ public final class UiLanguage {
     static {
         String data0="""
             Язык|Language|Idioma|Sprache|语言|言語
+            Разрешения|Permissions|Permisos|Berechtigungen|权限|権限
+            Виртуализация|Virtualization|Virtualización|Virtualisierung|虚拟化|仮想化
+            Интерфейсы AVF|AVF interfaces|Interfaces de AVF|AVF-Schnittstellen|AVF 接口|AVF インターフェース
+            Гостевая система|Guest system|Sistema invitado|Gastsystem|客户机系统|ゲストシステム
+            Звук и ввод|Audio and input|Audio y entrada|Audio und Eingabe|音频和输入|音声と入力
+            Не проверено|Not tested|Sin comprobar|Nicht geprüft|未测试|未検証
+            Частично проверено|Partially tested|Comprobación parcial|Teilweise geprüft|部分已测试|一部検証済み
+            Передача звука|Audio transport|Transporte de audio|Audioübertragung|音频传输|音声転送
+            Передача ввода|Input transport|Transporte de entrada|Eingabeübertragung|输入传输|入力転送
+            H.264 требует графического сеанса гостя.|H.264 requires a graphical guest session.|H.264 requiere una sesión gráfica del invitado.|H.264 erfordert eine grafische Gastsitzung.|H.264 需要客户机图形会话。|H.264 にはゲストのグラフィカルセッションが必要です。
             Статистика совместимости|Compatibility statistics|Estadísticas de compatibilidad|Kompatibilitätsstatistik|兼容性统计|互換性の統計
             Разрешите отправить результат этого теста в Firebase. Это поможет нам расширить список поддерживаемых устройств. Передаются модель, конфигурация и результаты проверки AVF.|Allow this test result to be sent to Firebase to help us support more devices. It includes the device model, configuration and AVF check results.|Permite enviar este resultado a Firebase para ayudarnos a ampliar la compatibilidad. Incluye el modelo, la configuración y los resultados de AVF.|Erlaube, dieses Testergebnis an Firebase zu senden, damit wir mehr Geräte unterstützen können. Übermittelt werden Gerätemodell, Konfiguration und AVF-Prüfergebnisse.|允许将本次测试结果发送到 Firebase，帮助我们支持更多设备。数据包含设备型号、配置和 AVF 检查结果。|対応端末を増やすため、このテスト結果の Firebase への送信を許可してください。送信内容は端末モデル、構成、AVF の検証結果です。
             Продолжить без отправки|Continue without sharing|Continuar sin compartir|Ohne Teilen fortfahren|继续但不发送|送信せずに続行
@@ -58,6 +68,15 @@ public final class UiLanguage {
             Автоматическая установка недоступна для этого диска.|Automatic installation is unavailable for this disk.|La instalación automática no está disponible para este disco.|Die automatische Installation ist für diesen Datenträger nicht verfügbar.|此磁盘不支持自动安装。|このディスクでは自動インストールを利用できません。
             Первые запуски после установки могут занять 5–10 минут.|The first starts after installation may take 5–10 minutes.|Los primeros arranques tras la instalación pueden tardar entre 5 y 10 minutos.|Die ersten Starts nach der Installation können 5–10 Minuten dauern.|安装后的前几次启动可能需要 5–10 分钟。|インストール後の最初の数回の起動には 5～10 分かかることがあります。
             Остановить запуск|Stop startup|Detener el arranque|Start stoppen|停止启动|起動を停止
+            Удерживайте для остановки|Hold to stop|Mantén pulsado para detener|Zum Stoppen gedrückt halten|按住以停止|長押しで停止
+            Удерживайте для удаления|Hold to delete|Mantén pulsado para eliminar|Zum Löschen gedrückt halten|按住以删除|長押しで削除
+            Выйти|Exit|Salir|Verlassen|退出|終了
+            Сообщить и выйти|Report and exit|Informar y salir|Melden und verlassen|报告并退出|報告して終了
+            Отчёт содержит код ошибки и анонимный ID установки.|The report includes the error code and an anonymous installation ID.|El informe incluye el código de error y un ID de instalación anónimo.|Der Bericht enthält den Fehlercode und eine anonyme Installations-ID.|报告包含错误代码和匿名安装 ID。|レポートにはエラーコードと匿名のインストール ID が含まれます。
+            Отчёт об ошибке отправлен|Error report sent|Se envió el informe de error|Fehlerbericht gesendet|错误报告已发送|エラーレポートを送信しました
+            Не удалось отправить отчёт об ошибке|Could not send the error report|No se pudo enviar el informe de error|Fehlerbericht konnte nicht gesendet werden|无法发送错误报告|エラーレポートを送信できませんでした
+            Подключаем экран %s|Connecting the %s display|Conectando la pantalla de %s|Anzeige für %s wird verbunden|正在连接 %s 的画面|%s の画面に接続中
+            Подключение экрана занимает больше времени|The display is taking longer to connect|La pantalla tarda más en conectarse|Die Anzeige braucht länger zum Verbinden|连接画面所需的时间较长|画面への接続に時間がかかっています
             Вы хотите остановить запуск?|Do you want to stop startup?|¿Quieres detener el arranque?|Möchtest du den Start stoppen?|要停止启动吗？|起動を停止しますか？
             Остановить Windows?|Stop Windows?|¿Detener Windows?|Windows stoppen?|停止 Windows？|Windows を停止しますか？
             Скопировать ошибку|Copy error details|Copiar detalles del error|Fehlerdetails kopieren|复制错误详情|エラーの詳細をコピー
@@ -87,6 +106,7 @@ public final class UiLanguage {
             Ubuntu 24.04.5 Desktop ARM64 · запуск без установки|Ubuntu 24.04.5 Desktop ARM64 · run without installing|Ubuntu 24.04.5 Desktop ARM64 · ejecutar sin instalar|Ubuntu 24.04.5 Desktop ARM64 · ohne Installation starten|Ubuntu 24.04.5 Desktop ARM64 · 无需安装即可运行|Ubuntu 24.04.5 Desktop ARM64 · インストールせずに実行
             Вернуться в Ubuntu Live|Return to Ubuntu Live|Volver a Ubuntu Live|Zurück zu Ubuntu Live|返回 Ubuntu Live|Ubuntu Live に戻る
             Скачать ISO ↗|Download ISO ↗|Descargar ISO ↗|ISO herunterladen ↗|下载 ISO ↗|ISO をダウンロード ↗
+            Скачать ISO|Download ISO|Descargar ISO|ISO herunterladen|下载 ISO|ISO をダウンロード
             Поддерживаются: 26H2 en-US ARM64 (сейчас на сайте Microsoft) и 25H2 ru-RU ARM64 (26200.6584).|Supported: 26H2 en-US ARM64 (currently available from Microsoft) and 25H2 ru-RU ARM64 (26200.6584).|Compatibles: 26H2 en-US ARM64 (disponible en Microsoft) y 25H2 ru-RU ARM64 (26200.6584).|Unterstützt: 26H2 en-US ARM64 (derzeit bei Microsoft erhältlich) und 25H2 ru-RU ARM64 (26200.6584).|支持 26H2 en-US ARM64（目前由 Microsoft 提供）和 25H2 ru-RU ARM64（26200.6584）。|対応：26H2 en-US ARM64（Microsoft で配布中）と 25H2 ru-RU ARM64（26200.6584）。
             Диск Windows сохранён|Windows disk saved|Disco de Windows guardado|Windows-Datenträger gespeichert|Windows 磁盘已保存|Windows ディスクを保存済み
             Не удалось проверить разметку диска Windows. Подробности доступны в журнале.|The Windows disk layout could not be verified. See the log for details.|No se pudo verificar la estructura del disco de Windows. Consulta el registro para más detalles.|Das Layout des Windows-Datenträgers konnte nicht geprüft werden. Details stehen im Protokoll.|无法验证 Windows 磁盘分区。详情请参阅日志。|Windows ディスクの構成を確認できませんでした。詳細はログを参照してください。
@@ -119,7 +139,9 @@ public final class UiLanguage {
             Это отключит питание VM. По возможности сначала завершите работу в Windows.|This cuts power to the VM. Shut down from Windows first when possible.|Esto apaga la VM de forma forzada. Si es posible, apaga Windows primero.|Die VM wird hart ausgeschaltet. Fahre Windows nach Möglichkeit zuerst herunter.|这会强制关闭虚拟机。如果可以，请先在 Windows 中关机。|仮想マシンの電源を強制的に切ります。可能であれば先に Windows からシャットダウンしてください。
             Для запуска нужны разрешения AVF.|AVF permissions are required to start.|Se necesitan permisos de AVF para iniciar.|Zum Start sind AVF-Berechtigungen erforderlich.|启动需要 AVF 权限。|起動には AVF の権限が必要です。
             Ядро Windows|Windows kernel|Kernel de Windows|Windows-Kernel|Windows 内核|Windows カーネル
+            Ожидание запуска Windows…|Waiting for Windows to boot…|Esperando el inicio de Windows…|Warten auf den Windows-Start…|正在等待 Windows 启动…|Windows の起動を待っています…
             Ожидание изображения Windows…|Waiting for the Windows display…|Esperando la imagen de Windows…|Warte auf die Windows-Anzeige…|正在等待 Windows 画面…|Windows の画面を待機中…
+            Видеопоток Windows ещё не подключён|Windows display stream is not connected yet|La transmisión de pantalla de Windows aún no está conectada|Der Windows-Bildschirmstream ist noch nicht verbunden|Windows 视频流尚未连接|Windows の画面ストリームはまだ接続されていません
             Экран установки подключён|Setup display connected|Pantalla de instalación conectada|Setup-Anzeige verbunden|安装界面已连接|セットアップ画面に接続しました
             Экран Windows подключён|Windows display connected|Pantalla de Windows conectada|Windows-Anzeige verbunden|Windows 画面已连接|Windows の画面に接続しました
             Установка Windows|Installing Windows|Instalando Windows|Windows wird installiert|正在安装 Windows|Windows をインストールしています
@@ -527,6 +549,7 @@ public final class UiLanguage {
             Резервный|Fallback|Alternativo|Ersatz|备用|代替
             Резервный вывод. Ниже частота кадров, можно выбрать разрешение.|Fallback display. Lower frame rate and a choice of resolution.|Pantalla alternativa. Menor frecuencia y resolución ajustable.|Ersatzanzeige. Geringere Bildrate, Auflösung wählbar.|备用显示。帧率较低，可选择分辨率。|代替画面。フレームレートは低めで、解像度を選択できます。
             Аппаратный OpenGL (VirGL) и передача видео H.264.|Hardware OpenGL (VirGL) with H.264 video.|OpenGL por hardware (VirGL) con vídeo H.264.|Hardware-OpenGL (VirGL) mit H.264-Video.|硬件 OpenGL (VirGL) 与 H.264 视频。|ハードウェア OpenGL (VirGL) と H.264 ビデオ。
+            Программный рендеринг Ubuntu (llvmpipe, резервный softpipe) и передача видео H.264.|Ubuntu software rendering (llvmpipe with softpipe fallback) and H.264 video.|Renderizado por software de Ubuntu (llvmpipe con softpipe de respaldo) y vídeo H.264.|Ubuntu-Softwarerendering (llvmpipe mit softpipe als Ersatz) und H.264-Video.|Ubuntu 软件渲染（llvmpipe，备用 softpipe）和 H.264 视频。|Ubuntu のソフトウェア描画（llvmpipe、予備は softpipe）と H.264 映像。
             GPU Mali и прямой вывод на экран без видеокодека. Экспериментально.|Mali GPU and direct display without a video codec. Experimental.|GPU Mali y salida directa sin códec de vídeo. Experimental.|Mali-GPU und direkte Anzeige ohne Videocodec. Experimentell.|Mali GPU 与无视频编解码器的直接显示。实验性。|Mali GPU とビデオコーデックなしの直接表示。試験的。
             Завершите Ubuntu перед сменой режима вывода.|Shut down Ubuntu before changing the display mode.|Apaga Ubuntu antes de cambiar el modo de pantalla.|Fahre Ubuntu vor dem Wechsel des Anzeigemodus herunter.|切换显示模式前请关闭 Ubuntu。|表示モードを変更する前に Ubuntu をシャットダウンしてください。
             Открыть панель VM|Open VM controls|Abrir controles de VM|VM-Steuerung öffnen|打开 VM 控制|VM コントロールを開く
@@ -697,7 +720,19 @@ public final class UiLanguage {
             Гость не подтвердил запрос питания. Принудительная остановка не выполнялась — можно повторить запрос.|The guest did not confirm the power request. No forced stop was performed — you can retry the request.|El invitado no confirmó la solicitud de energía. No se forzó la detención — puedes reintentar la solicitud.|Der Gast hat die Energieanforderung nicht bestätigt. Es wurde kein hartes Stoppen ausgeführt — die Anforderung kann wiederholt werden.|客户机未确认电源请求。未执行强制停止——可以重试该请求。|ゲストが電源要求を確認しませんでした。強制停止は行っていません。要求を再試行できます。
             Запуск прервался до появления рабочего стола. Подробности ниже; их можно приложить к отчёту.|The launch stopped before the desktop appeared. Details are below and can be attached to a report.|El inicio se detuvo antes de que apareciera el escritorio. Los detalles están abajo y pueden adjuntarse a un informe.|Der Start brach vor dem Desktop ab. Details stehen unten und können einem Bericht beigelegt werden.|启动在桌面出现前中断。详情见下，可附在报告中。|デスクトップが表示される前に起動が中断しました。詳細は下にあり、レポートに添付できます。
             """;
-        String data=String.join("",data0,data1,data2,data3,data4);
+        String compatibility125="""
+            Проверенные возможности доступны|Tested features available|Funciones probadas disponibles|Getestete Funktionen verfügbar|已测试的功能可用|検証済みの機能を利用可能
+            Проверка AVF и загрузочной платформы|AVF and boot platform diagnostics|Diagnóstico de AVF y arranque|AVF- und Bootplattform-Diagnose|AVF 与启动平台诊断|AVF と起動プラットフォームの診断
+            Windows и графика требуют отдельных проверок|Windows and graphics require separate tests|Windows y gráficos requieren pruebas separadas|Windows und Grafik erfordern eigene Tests|Windows 和图形需单独测试|Windows とグラフィックスは個別の検証が必要
+            Не поддерживается|Unsupported|No compatible|Nicht unterstützt|不支持|未対応
+            Время истекло|Timed out|Tiempo agotado|Zeitüberschreitung|超时|タイムアウト
+            Выключение|Shutdown|Apagado|Herunterfahren|关机|シャットダウン
+            Перезапуск|Restart|Reinicio|Neustart|重启|再起動
+            Восстановление lifecycle|Lifecycle recovery|Recuperación del ciclo de vida|Lebenszyklus-Wiederherstellung|生命周期恢复|ライフサイクル復旧
+            Виртуальный экран|Virtual display|Pantalla virtual|Virtueller Bildschirm|虚拟显示|仮想ディスプレイ
+            Программный рабочий стол|Software desktop|Escritorio por software|Software-Desktop|软件桌面|ソフトウェアデスクトップ
+            """;
+        String data=String.join("",data0,data1,data2,data3,data4,compatibility125);
         for(String line:data.split("\n")) {
             String[] values=line.split("\\|",-1);
             if(values.length!=6)continue;

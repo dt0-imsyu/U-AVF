@@ -34,6 +34,7 @@ import com.example.winavf.workspace.DisplaySettings;
 import com.example.winavf.workspace.DisplaySettings.Mode;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
@@ -131,9 +132,20 @@ public final class MainActivity extends Activity {
       this.setContentView(this.page);
       this.page.setFocusableInTouchMode(true);
       this.page.requestFocus();
-      this.diagnosticCommands.handle(this.getIntent());
+      if (!this.windowsSetup.handleFirmwareControl(this.getIntent(), this.lifecycle))
+         this.diagnosticCommands.handle(this.getIntent());
       this.restoreProductNavigation(savedState);
       guestSession.reconnectRunningFrameVmIfPresent();
+      if (savedState == null) {
+         var app = this.getApplicationContext();
+         new Thread(() -> {
+            try {
+               WindowsSetupDisk.removeInterruptedPreparation(app);
+            } catch (IOException error) {
+               Log.w("UAVF-Windows-Setup", "Could not remove interrupted ISO preparation", error);
+            }
+         }, "U-AVF-ISO-cleanup").start();
+      }
    }
 
    private void initializeControllers() {
@@ -172,28 +184,46 @@ public final class MainActivity extends Activity {
       return new TransitionController(this, this.transition, this.uiHandler,
             new TransitionController.Host() {
                @Override public boolean canForceStop() { return isManagedVmRunning(); }
-               @Override public void forceStop(boolean forReboot) {
-                  guestSession.confirmForceStop(PowerAction.SHUTDOWN);
-               }
                @Override public void stopUbuntuBoot() {
                   beginRuntimeTransition(RuntimeTransition.Mode.SHUTDOWN);
                   guestSession.stopBoot();
+               }
+               @Override public void requestUbuntuShutdown() {
+                  sessionControls.closeImmediately();
+                  new Thread(MainActivity.this::stopSelectedProfile, "U-AVF-stop-confirmed").start();
                }
                @Override public void stopWindowsLaunch() {
                   WindowsSetupRuntime setup = VmRuntimeService.windowsSetup();
                   if (setup != null && VmRuntimeService.windowsSetupBusy())
                      requestWindowsStop(setup);
                }
-               @Override public void recoverWindows() {
-                  WindowsSetupRuntime setup = VmRuntimeService.windowsSetup();
-                  if (setup != null && setup.active()) returnToRunningVm();
-                  else renderProductScreen(ProductScreen.WINDOWS_HOME);
-               }
                @Override public void dismissed() { renderProductScreen(ProductScreen.MODE_SELECTION); }
+               @Override public void reportFailure(boolean windows, RuntimeTransition.Mode operation, String detail) {
+                  sendRuntimeFailure(windows, operation, detail);
+               }
                @Override public void recordEvents() { recordObservedRuntimeEvents(); }
                @Override public void desktopRevealed() { showRunningDesktop(); }
                @Override public boolean isWindows() { return selectedProfile == LaunchProfile.WINDOWS; }
             });
+   }
+   private void sendRuntimeFailure(boolean windows, RuntimeTransition.Mode operation, String detail) {
+      if (RuntimeTransition.isStorageFailure(detail)) return;
+      Context app = getApplicationContext();
+      String reportId = CompatibilityReportSchema.testId(java.time.Instant.now());
+      new Thread(() -> {
+         String result;
+         try {
+            CompatibilityUpload.sendRuntimeIncident(app, reportId, windows ? "WINDOWS" : "UBUNTU",
+                  operation.name(), detail);
+            result = "Отчёт об ошибке отправлен";
+         } catch (Exception failure) {
+            android.util.Log.w("UAVF-Report", "Runtime incident submission failed", failure);
+            result = "Не удалось отправить отчёт об ошибке";
+         }
+         String message = result;
+         uiHandler.post(() -> android.widget.Toast.makeText(app, UiLanguage.text(message),
+               android.widget.Toast.LENGTH_SHORT).show());
+      }, "U-AVF-runtime-report").start();
    }
    private UbuntuGuestServices createUbuntuGuestServices() {
       return new UbuntuGuestServices(this, lifecycle, transition, new UbuntuGuestServices.Host() {
@@ -453,7 +483,6 @@ public final class MainActivity extends Activity {
    }
 
    @Override protected void onPause() {
-      this.displaySurfaces.suspendDecoder();
       VmKeyboardAccessibilityService.background(this);
       this.guestInput.releaseKeys();
       super.onPause();
@@ -735,7 +764,7 @@ public final class MainActivity extends Activity {
       WindowsSetupRuntime setup=VmRuntimeService.windowsSetup();
       if(setup!=null && setup.retryDisplay()) {
          if(this.windowsSession.viewing(setup)) {
-            this.beginRuntimeTransition(RuntimeTransition.Mode.BOOT);
+            this.beginRuntimeTransition(RuntimeTransition.Mode.DISPLAY_RECONNECT);
             this.windowsSession.retryDisplay(setup);
          }
          else this.windowsSession.attach(setup);
@@ -755,12 +784,16 @@ public final class MainActivity extends Activity {
    }
 
    private com.example.winavf.ui.ProductAppearance.Color wallpaperTheme;
+   private android.graphics.drawable.Drawable themedWallpaper;
 
    private void applyWallpaper() {
       var theme=com.example.winavf.ui.ProductAppearance.theme(this);
       if (theme==this.wallpaperTheme) return;
       this.wallpaperTheme=theme;
-      this.homePanel.setBackground(ScreenLayout.wallpaper(this));
+      var next=ScreenLayout.wallpaper(this);
+      this.homePanel.setBackground(next);
+      ScreenLayout.fadeWallpaper(next,themedWallpaper);
+      themedWallpaper=next;
    }
 
    private void renderProductScreen(ProductScreen screen) {
@@ -1096,7 +1129,6 @@ public final class MainActivity extends Activity {
 
          @Override public void clipboardPreferenceChanged() { ubuntuServices.syncClipboard(); }
 
-         @Override public void showDisplayTab() { openWorkspaceSettingsTab("Display"); }
 
          @Override public void refresh(WorkspaceSettingsScreen view) {
             if (view == workspaceSettingsView && view.getParent() == homePanel
@@ -1441,10 +1473,14 @@ public final class MainActivity extends Activity {
    }
 
    @Override public android.content.SharedPreferences getPreferences(int mode) {
+      return workspacePreferences(this, mode);
+   }
+
+   static android.content.SharedPreferences workspacePreferences(Context context, int mode) {
       // Retain the original preferences file even when Android delivers a launcher alias.
       String name=MainActivity.class.getName();
-      String prefix=getPackageName()+".";
-      return getSharedPreferences(name.startsWith(prefix)?name.substring(prefix.length()):name,mode);
+      String prefix=context.getPackageName()+".";
+      return context.getSharedPreferences(name.startsWith(prefix)?name.substring(prefix.length()):name,mode);
    }
 
    private void selectProfile(LaunchProfile profile) {
@@ -1482,7 +1518,8 @@ public final class MainActivity extends Activity {
       super.onNewIntent(intent);
       this.setIntent(intent);
       Log.i("UAVF-H264", "New intent: encoded=" + intent.getBooleanExtra("encoded_display_probe", false));
-      this.diagnosticCommands.handle(intent);
+      if (!this.windowsSetup.handleFirmwareControl(intent, this.lifecycle))
+         this.diagnosticCommands.handle(intent);
       this.resumePermissionCheck();
    }
 

@@ -21,7 +21,6 @@ final class CompatibilityUpload {
     private static final String PROJECT="u-avf-7481c",ALIAS="uavf.compatibility.auth.v1";
     private static final String DOCUMENTS="projects/"+PROJECT+"/databases/(default)/documents";
     private static final String FIRESTORE="https://firestore.googleapis.com/v1/"+DOCUMENTS;
-    private static final int SLOT_LIMIT=32;
 
     record Group(String manufacturer, String model, int androidApi, int ramGiB, int cpuCount) {
         static Group forDevice(String manufacturer, String model, int api, long memory, int cpus) {
@@ -47,9 +46,114 @@ final class CompatibilityUpload {
         return key.isEmpty()?"unknown":key.substring(0,Math.min(limit,key.length()));
     }
 
+    private static String devicePath(String manufacturer, String model, String uid, boolean direct) throws IOException {
+        if (!uid.matches("[A-Za-z0-9]{13,128}")) throw new IOException("Unexpected anonymous identity format");
+        return "/manufacturers/" + manufacturer + (direct ? "/" + model + "/" : "/models/" + model + "/devices/")
+                + uid.substring(0, 12);
+    }
+
     static synchronized String send(Context context,boolean consent,String run,Group group,JSONObject fields) throws Exception {
         if(!consent)return "Sharing is off";
-        if(!run.matches("[a-f0-9]{32}"))throw new IOException("Missing compatibility run ID");
+        JSONObject details=new JSONObject();
+        for(String name:new String[]{"stages","effectiveProfile"}) {
+            JSONObject typed=fields.optJSONObject(name);
+            if(typed!=null) {
+                JSONObject plain=new JSONObject();
+                JSONObject values=typed.getJSONObject("mapValue").getJSONObject("fields");
+                for(java.util.Iterator<String> it=values.keys();it.hasNext();) {
+                    String key=it.next();JSONObject item=values.getJSONObject(key);
+                    if(item.has("stringValue"))plain.put(key,item.getString("stringValue"));
+                    else if(item.has("integerValue"))plain.put(key,Long.parseLong(item.getString("integerValue")));
+                    else if(item.has("booleanValue"))plain.put(key,item.getBoolean("booleanValue"));
+                    else throw new IOException("Unsupported compatibility detail type");
+                }
+                details.put(name,plain);
+            }
+        }
+        return send(context,consent,run,group,fields,details);
+    }
+
+    /** details uses plain JSON, not Firestore REST wrappers. Only bounded enumerated fields survive. */
+    static synchronized String send(Context context,boolean consent,String run,Group group,JSONObject fields,JSONObject details) throws Exception {
+        if(!consent)return "Sharing is off";
+        if(run==null||run.isEmpty()||run.length()>128)throw new IOException("Missing compatibility run ID");
+        Auth identity = authenticate(context);
+        SharedPreferences auth = identity.preferences();
+        String uid = identity.uid(), token = identity.token();
+        String key="v3_"+CompatibilityReportSchema.sha256(run);
+        String saved=auth.getString(key,null);
+        String groupedKey=key+"_grouped";
+        String pathVersionKey=key+"_device_path";
+        String directPathKey=key+"_direct_model";
+        boolean usesShortDevicePath=saved==null||auth.getBoolean(pathVersionKey,false);
+        boolean directModel=saved==null||auth.getBoolean(directPathKey,false);
+        // A report staged by an earlier APK keeps its original destination on retry.
+        String collection=usesShortDevicePath ? devicePath(group.manufacturer(), group.model(), uid, directModel) + "/runs/"
+                : auth.getBoolean(groupedKey, false) ? "/compatibility_devices/"+group.manufacturer()+"/"+group.model()+"/"+uid+"/tests/"
+                : "/compatibility_devices/"+CompatibilityReportSchema.deviceId(group.manufacturer(),group.model(),
+                        group.configuration())+"/tests/";
+        // Persist before the request: retries (including a lost success response) use one immutable path.
+        java.time.Instant testedAt=fields.has("testedAt")
+                ?java.time.Instant.parse(fields.getJSONObject("testedAt").getString("stringValue")):java.time.Instant.now();
+        String testId=saved==null?CompatibilityReportSchema.testId(testedAt):saved;
+        if(saved==null&&!auth.edit().putString(key,testId).putBoolean(pathVersionKey,true)
+                .putBoolean(directPathKey,true).commit())
+            throw new IOException("Report identity storage failed");
+        String report=collection+testId;
+        JSONObject payload=new JSONObject();
+        for(String name:new String[]{"consent","appVersion","androidRelease","status","checks","device","avf","platform"})
+            if(fields.has(name))payload.put(name,fields.get(name));
+        if (usesShortDevicePath && fields.has("failureCodes")) payload.put("failureCodes", fields.get("failureCodes"));
+        if (usesShortDevicePath && fields.has("failureContext")) payload.put("failureContext", fields.get("failureContext"));
+        payload.put("schemaVersion",integer(CompatibilityReportSchema.VERSION))
+                .put("owner",value(uid)).put("testId",value(testId))
+                .put("timestamp",value(testId.substring(0,23)))
+                .put("manufacturer",value(group.manufacturer())).put("model",value(group.model()))
+                .put("configuration",value(group.configuration()))
+                .put("buildFingerprintSha256",value(CompatibilityReportSchema.sha256(android.os.Build.FINGERPRINT==null?"":android.os.Build.FINGERPRINT)))
+                .put("stages",map(safeDetails(details.optJSONObject("stages"),true)))
+                .put("effectiveProfile",map(safeDetails(details.optJSONObject("effectiveProfile"),false)));
+        for(int collisionAttempt=0;collisionAttempt<3;collisionAttempt++) {
+            JSONObject write=create(report,payload).put("updateTransforms",new JSONArray().put(
+                    new JSONObject().put("fieldPath","submittedAt").put("setToServerValue","REQUEST_TIME")));
+            try {
+                post(FIRESTORE+":commit","application/json",new JSONObject().put("writes",new JSONArray().put(write)).toString(),token);
+                if (usesShortDevicePath) rememberSharedRun(auth, testId, directModel);
+                return "Report sent to developers";
+            } catch(IOException error) {
+                // A lost response is success only if the immutable content matches.
+                // The existence of some other report at this ID is not a delivery receipt.
+                JSONObject existing=null;
+                try {
+                    JSONObject document=getDocument(report,token);
+                    if(document!=null) existing=document.getJSONObject("fields");
+                } catch(Exception confirmationError) { error.addSuppressed(confirmationError); }
+                if(existing==null) throw error;
+                existing.remove("submittedAt");
+                if(sameFields(existing,payload)) {
+                    if (usesShortDevicePath) rememberSharedRun(auth, testId, directModel);
+                    return "Compatibility report already sent";
+                }
+                if(collisionAttempt==2) throw new IOException("Compatibility report ID collision; no document overwritten",error);
+                testId=CompatibilityReportSchema.testId(testedAt);
+                if(!auth.edit().putString(key,testId).commit()) throw new IOException("Report identity storage failed",error);
+                report=collection+testId;
+                payload.put("testId",value(testId)).put("timestamp",value(testId.substring(0,23)));
+            }
+        }
+        throw new IOException("Compatibility report was not sent");
+    }
+
+    private record Auth(SharedPreferences preferences, String uid, String token) {}
+
+    private static final String LATEST_SHARED_RUN = "latest_device_run";
+
+    private static void rememberSharedRun(SharedPreferences auth, String testId, boolean direct) {
+        if (testId.compareTo(auth.getString(LATEST_SHARED_RUN, "")) > 0)
+            auth.edit().putString(LATEST_SHARED_RUN, testId).putBoolean(LATEST_SHARED_RUN + "_direct", direct).apply();
+    }
+
+    private static Auth authenticate(Context context) throws Exception {
         SharedPreferences auth=context.getSharedPreferences("compatibility_auth",Context.MODE_PRIVATE);
         String refresh=auth.getString("refresh",null),token,uid;
         if(refresh==null) {
@@ -63,40 +167,95 @@ final class CompatibilityUpload {
             if(!uid.equals(auth.getString("uid","")))throw new IOException("Identity mismatch");
             if(!auth.edit().putString("refresh",seal(a.getString("refresh_token"))).commit())throw new IOException("Identity storage failed");
         }
-        String owner="/compatibility_reporters/"+uid;
-        String receipt=owner+"/receipts/"+run;
-        if(getDocument(receipt,token)!=null)return "Compatibility report already sent";
-        for(int next=Math.max(0,auth.getInt("next_v2",0));next<SLOT_LIMIT;next++) {
-            String slot=Integer.toString(next);
-            String slotPath=owner+"/slots/"+slot;
-            if(getDocument(slotPath,token)!=null) {
-                auth.edit().putInt("next_v2",next+1).apply();
-                continue;
-            }
-            String report="/compatibility_devices/"+group.manufacturer()+"/"+group.model()
-                    +"/"+group.configuration()+"/reporters/"+uid+"/tests/"+run;
-            JSONObject metadata=new JSONObject().put("manufacturer",value(group.manufacturer()))
-                    .put("model",value(group.model())).put("configuration",value(group.configuration()))
-                    .put("slot",value(slot)).put("layout",value("direct"));
-            JSONObject write=create(report,fields.put("slot",value(slot)));
-            write.put("updateTransforms",new JSONArray().put(
-                    new JSONObject().put("fieldPath","submittedAt").put("setToServerValue","REQUEST_TIME")));
-            JSONArray writes=new JSONArray().put(write).put(create(receipt,metadata))
-                    .put(create(slotPath,new JSONObject().put("run",value(run))));
-            try {
-                post(FIRESTORE+":commit","application/json",new JSONObject().put("writes",writes).toString(),token);
-            } catch(IOException error) {
-                try {
-                    if(getDocument(receipt,token)!=null)return "Compatibility report already sent";
-                } catch(Exception confirmationError) {
-                    error.addSuppressed(confirmationError);
-                }
-                throw error;
-            }
-            auth.edit().putInt("next_v2",next+1).apply();
-            return "Report sent to developers";
+        return new Auth(auth, uid, token);
+    }
+
+    static synchronized void sendRuntimeIncident(Context context, String reportId, String guest,
+                                                 String operation, String detail) throws Exception {
+        if (com.example.winavf.runtime.RuntimeTransition.isStorageFailure(detail)) return;
+        Auth identity = authenticate(context);
+        String manufacturer = slug(android.os.Build.MANUFACTURER, 48);
+        String model = slug(android.os.Build.MODEL, 64);
+        String uid = identity.uid();
+        String latest = identity.preferences().getString(LATEST_SHARED_RUN, "");
+        boolean linked = latest.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{3}_[a-f0-9]{12}");
+        String device = devicePath(manufacturer, model, uid,
+                !linked || identity.preferences().getBoolean(LATEST_SHARED_RUN + "_direct", false));
+        if (linked) device += "/runs/" + latest;
+        String report = device + "/errors/" + reportId;
+        String kind = incidentKind(detail);
+        JSONObject payload = new JSONObject().put("consent", new JSONObject().put("booleanValue", true))
+                .put("owner", value(uid)).put("reportId", value(reportId))
+                .put("guest", value(guest)).put("operation", value(operation))
+                .put("kind", value(kind)).put("appVersion", value(CompatibilityAudit.appVersion(context)))
+                .put("androidApi", integer(android.os.Build.VERSION.SDK_INT));
+        if ("KD_MEMORY_REPLY".equals(kind)) {
+            var status = java.util.regex.Pattern.compile("\\bstatus 0x([a-f0-9]{8})\\b").matcher(detail);
+            if (status.find()) payload.put("status", value(status.group(1)));
         }
-        return "Report limit reached";
+        JSONObject write = create(report, payload).put("updateTransforms", new JSONArray().put(
+                new JSONObject().put("fieldPath", "submittedAt").put("setToServerValue", "REQUEST_TIME")));
+        post(FIRESTORE + ":commit", "application/json",
+                new JSONObject().put("writes", new JSONArray().put(write)).toString(), identity.token());
+    }
+
+    private static String incidentKind(String message) {
+        String detail = message.toLowerCase(Locale.ROOT);
+        if (detail.contains("kd memory")) return "KD_MEMORY_REPLY";
+        if (detail.contains("vsock") || detail.contains("first windows frame") || detail.contains("display")) {
+            return "DISPLAY_CONNECTION";
+        }
+        if (detail.contains("avf") || detail.contains("virtualmachine")) return "AVF_RUNTIME";
+        return "GUEST_RUNTIME";
+    }
+    private static boolean sameFields(JSONObject left,JSONObject right)throws JSONException {
+        if(left.length()!=right.length())return false;
+        for(java.util.Iterator<String> it=right.keys();it.hasNext();) {
+            String key=it.next();
+            if(!left.has(key))return false;
+            Object a=left.get(key),b=right.get(key);
+            if(a instanceof JSONObject && b instanceof JSONObject) {
+                if(!sameFields((JSONObject)a,(JSONObject)b))return false;
+            } else if(!a.equals(b))return false;
+        }
+        return true;
+    }
+
+    private static JSONObject safeDetails(JSONObject input,boolean stages)throws Exception {
+        JSONObject output=new JSONObject();
+        if(input==null)return output;
+        var profileFields=java.util.Set.of("memoryMiB","cpuCount","protectedVm","network","storage","gpu","share",
+                "recommendedBackend","recommendedRenderer","recommendedTransport","recommendedTopology","confidence","buildHash","runtimeHash");
+        for(java.util.Iterator<String> it=input.keys();it.hasNext();) {
+            String name=it.next();
+            if(!(stages ? CompatibilityReportSchema.supportsStage(name) : profileFields.contains(name)))
+                throw new IOException("Unsupported compatibility field: " + name);
+            Object item=input.get(name);
+            if(stages) {
+                if(!(item instanceof String)||!java.util.Set.of("pass","fail","not_tested","not_selected","blocked","unsupported","timeout").contains(item))
+                    throw new IOException("Invalid stage result");
+                output.put(name,value((String)item));
+            } else if(name.equals("memoryMiB")||name.equals("cpuCount")) {
+                if(!(item instanceof Integer||item instanceof Long))throw new IOException("Invalid profile number");
+                long number=((Number)item).longValue();
+                if(number<0||number>(name.equals("cpuCount")?999:1048576))throw new IOException("Profile number out of range");
+                output.put(name,integer(number));
+            } else if(name.equals("protectedVm")) {
+                if(!(item instanceof Boolean))throw new IOException("Invalid profile boolean");
+                output.put(name,new JSONObject().put("booleanValue",item));
+            } else if(name.equals("buildHash")||name.equals("runtimeHash")) {
+                if(!(item instanceof String)||!((String)item).matches("[a-f0-9]{64}"))throw new IOException("Invalid profile hash");
+                output.put(name,value((String)item));
+            } else if(name.startsWith("recommended")||name.equals("confidence")) {
+                if(!(item instanceof String)||!((String)item).matches("[A-Za-z0-9_. -]{1,64}"))throw new IOException("Invalid recommendation");
+                output.put(name,value((String)item));
+            } else {
+                if(!(item instanceof String)||!java.util.Set.of("unknown","disabled","enabled","unsupported","unavailable","software","virgl","venus","nat","shared","private").contains(item))
+                    throw new IOException("Invalid profile mode");
+                output.put(name,value((String)item));
+            }
+        }
+        return output;
     }
     private static JSONObject create(String path,JSONObject fields)throws JSONException {
         return new JSONObject().put("update",new JSONObject().put("name",DOCUMENTS+path).put("fields",fields))

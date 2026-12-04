@@ -6,10 +6,7 @@ package com.example.winavf.ui;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
-import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -31,16 +28,18 @@ public class ScreenLayout extends ViewGroup {
     private final Typeface regular,medium;
     private final ProductAppearance.Color theme;
     static final int OUTLINE_STROKE=0x80e6eef9;
-    private static final int OUTLINE_FILL=0x33101419;
+    static final int OUTLINE_FILL=0x33101419;
     private float scale,offsetX,offsetY;
     private final TextView notice;
 
     public final TextView notice() { return notice; }
     private static final class Slot {
         final View view;final float x,y,w,h,font,radius;final int fill,end,border;
+        final boolean glass;
         float appliedScale=-1;
         Slot(View v,float x,float y,float w,float h,float font,int fill,int end,int border,float radius) {
             view=v;this.x=x;this.y=y;this.w=w;this.h=h;this.font=font;this.fill=fill;this.end=end;this.border=border;this.radius=radius;
+            glass = fill == end && ProductAppearance.matteSurface(fill);
         }
     }
     enum Surface { PAGE, OVERLAY }
@@ -86,9 +85,18 @@ public class ScreenLayout extends ViewGroup {
         slot(t,x,y,w,h,size,0,0,0,0);return t;
     }
     final TextView button(String value,float x,float y,float w,float h,float size,int color,int fill,int border,float radius,Runnable action) {
+        return button(new TextView(getContext()), value,x,y,w,h,size,color,fill,border,action);
+    }
+
+    final <T extends TextView> T button(T t,String value,float x,float y,float w,float h,float size,
+                                      int color,int fill,int border,Runnable action) {
         if(fill==0xffff8a47) {fill=0xf538d185;border=0xcc38d185;color=0xff05140f;}
-        TextView t=new TextView(getContext());t.setText(UiLanguage.text(value));t.setTextColor(themedColor(color));t.setTypeface(regular);t.setGravity(Gravity.CENTER);t.setIncludeFontPadding(false);t.setMaxLines(2);
-        slot(t,x,y,w,h,size,fill,fill==0xffff8a47?0xffe36e35:fill,border,radius);click(t,action);return t;
+        t.setText(UiLanguage.text(value));t.setTextColor(themedColor(color));t.setTypeface(regular);t.setGravity(Gravity.CENTER);t.setIncludeFontPadding(false);t.setMaxLines(2);
+        float capsuleRadius = Math.min(w,h)/2;
+        slot(t,x,y,w,h,size,fill,fill,border,capsuleRadius);
+        click(t,action);
+        roundedPress(t,capsuleRadius,h);
+        return t;
     }
     final void click(View view,Runnable action) {
         if(view.getContentDescription()!=null)view.setContentDescription(UiLanguage.text(view.getContentDescription().toString()));
@@ -120,9 +128,8 @@ public class ScreenLayout extends ViewGroup {
     }
 
     final void outlineAction(String title,int x,int y,int width,int height,int font,Runnable action) {
-        TextView target=button(title,x,y,width,height,font,ProductAppearance.Color.BLUE.accent,
+        button(title,x,y,width,height,font,ProductAppearance.Color.BLUE.accent,
                 OUTLINE_FILL,OUTLINE_STROKE,height/2f,action);
-        roundedPress(target,height/2f,height);
     }
     public static void roundedPress(View view,float radius,float height) {
         view.addOnLayoutChangeListener((v,l,t,r,b,oldL,oldT,oldR,oldB)->{
@@ -130,27 +137,11 @@ public class ScreenLayout extends ViewGroup {
         });
     }
     public static Drawable wallpaper(Context context) {
-        Bitmap bitmap=bitmap(context,ProductAppearance.wallpaper(context));
-        var wallpaper=new BitmapDrawable(context.getResources(),bitmap) {
-            private final RectF area=new RectF();
-
-            @Override public void draw(Canvas canvas) {
-                var bounds=getBounds();
-                float scale = Math.max((float) bounds.width() / bitmap.getWidth(),
-                        (float) bounds.height() / bitmap.getHeight());
-                float width = bitmap.getWidth() * scale;
-                float height = bitmap.getHeight() * scale;
-                float left=bounds.exactCenterX()-width/2, top=bounds.exactCenterY()-height/2;
-                area.set(left,top,left+width,top+height);
-                canvas.drawColor(0xff101113);
-                int saved = canvas.save();
-                canvas.clipRect(bounds);
-                canvas.drawBitmap(bitmap, null, area, getPaint());
-                canvas.restoreToCount(saved);
-            }
-        };
-        wallpaper.setFilterBitmap(true);
-        return wallpaper;
+        return new GlassWallpaper(context, bitmap(context, ProductAppearance.wallpaper(context)));
+    }
+    public static void fadeWallpaper(Drawable next,Drawable previous) {
+        if (next instanceof GlassWallpaper wallpaper && previous instanceof GlassWallpaper old
+                && android.animation.ValueAnimator.areAnimatorsEnabled()) wallpaper.fadeFrom(old.getBitmap());
     }
     private static void pressFeedback(View view,float radius) {
         view.setDefaultFocusHighlightEnabled(false);
@@ -189,6 +180,14 @@ public class ScreenLayout extends ViewGroup {
     }
     private void slot(View view,float x,float y,float w,float h,float font,int fill,int end,int border,float radius) {slots.add(new Slot(view,x,y,w,h,font,fill,end,border,radius));addView(view);}
     final void widget(View view,float x,float y,float w,float h) {slot(view,x,y,w,h,0,0,0,0,0);}
+
+    // A scroll repositions the display lists. Re-record glass that samples the fixed wallpaper.
+    final void refreshGlass() {
+        for (Slot slot : slots) {
+            if (slot.glass) slot.view.invalidate();
+        }
+    }
+
     protected void onMeasure(int widthSpec,int heightSpec) {
         int w=MeasureSpec.getSize(widthSpec),h=MeasureSpec.getSize(heightSpec);setMeasuredDimension(w,h);
         scale=Math.min(w/2560f,h/1600f);offsetX=(w-2560*scale)/2;offsetY=(h-1600*scale)/2;
@@ -197,11 +196,14 @@ public class ScreenLayout extends ViewGroup {
                 s.appliedScale=scale;
                 if(s.font>0)((TextView)s.view).setTextSize(TypedValue.COMPLEX_UNIT_PX,s.font*scale);
                 if(s.fill!=0) {
-                    GradientDrawable background=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                            new int[]{themedColor(s.fill),themedColor(s.end)});
+                    boolean matte = s.glass;
+                    GradientDrawable background = matte ? ProductAppearance.matte(theme, s.fill)
+                            : new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                                    new int[]{themedColor(s.fill),themedColor(s.end)});
                     background.setCornerRadius(s.radius*scale);
-                    if(s.border!=0)background.setStroke(Math.max(1,Math.round(1.5f*scale)),themedColor(s.border));
-                    s.view.setBackground(background);
+                    if(s.border!=0 || matte)background.setStroke(Math.max(1,Math.round(1.5f*scale)),
+                            matte && (s.border==0 || s.border==0xff3a3c42) ? 0x34ffffff : themedColor(s.border));
+                    s.view.setBackground(matte ? GlassWallpaper.behind(s.view, background, s.radius * scale) : background);
                 }
             }
             s.view.measure(MeasureSpec.makeMeasureSpec(Math.round(s.w*scale),MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(Math.round(s.h*scale),MeasureSpec.EXACTLY));

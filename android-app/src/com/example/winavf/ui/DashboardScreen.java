@@ -101,6 +101,7 @@ public final class DashboardScreen extends ScreenLayout {
         private void position(float position) {
             this.position=position;
             indicator.setTranslationX(position*348*indicator.getWidth()/340f);
+            indicator.invalidate();
         }
 
         void follow(float offset) { position(offset); }
@@ -165,7 +166,14 @@ public final class DashboardScreen extends ScreenLayout {
 
         @Override protected void onScrollChanged(int x,int y,int oldX,int oldY) {
             super.onScrollChanged(x,y,oldX,oldY);
-            if(getWidth()>0)navigation.follow(x/(float)getWidth());
+            int width = getWidth();
+            if (width == 0) return;
+            navigation.follow(x / (float) width);
+            for (DashboardScreen page : pages) {
+                if (page != null && page.getLeft() < x + width && page.getRight() > x) {
+                    page.refreshGlass();
+                }
+            }
         }
 
         @Override public boolean onInterceptTouchEvent(MotionEvent event) {

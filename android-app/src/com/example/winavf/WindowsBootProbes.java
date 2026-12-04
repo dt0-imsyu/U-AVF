@@ -39,7 +39,8 @@ final class WindowsBootProbes {
                 String marker = readMarker(disk);
                 if (marker != null) {
                     File report = new File(directory, "winpe-userland-marker.txt");
-                    Files.writeString(report.toPath(), marker, StandardCharsets.US_ASCII);
+                    // API compatibility fix from villager1314, 0987dd4b5ac161370971245e33c46331e75b970a.
+                    Files.write(report.toPath(), marker.getBytes(StandardCharsets.US_ASCII));
                     show.accept("WINPE_USERLAND marker found: " + marker.replace("\r", " ").replace("\n", " | "));
                     return;
                 }

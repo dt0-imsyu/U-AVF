@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parent
 
@@ -35,7 +35,8 @@ class DiscoveryTest(unittest.TestCase):
             _,pid,kind=path.rsplit('/',2);comm,_,e,cmd=rows[pid]
             return io.BytesIO({'comm':comm.encode(),'environ':b'\0'.join((k+'='+v).encode() for k,v in e.items()),'cmdline':cmd}[kind])
         with patch.object(b.os,'listdir',return_value=list(rows)),patch.object(b.os,'stat',side_effect=lambda p:SimpleNamespace(st_uid=rows[p.rsplit('/',1)[1]][1])),patch('builtins.open',opening),patch.object(b.os.path,'exists',return_value=True),patch.object(b.os.path,'isfile',return_value=True),patch.object(b.os.path,'isdir',return_value=True),patch.object(b.os,'access',return_value=True):
-            with patch.object(b.pwd,'getpwuid',return_value=SimpleNamespace(pw_name=account)):
+            with patch.object(b.Path, 'is_file', return_value=False), \
+                 patch.object(b.pwd,'getpwuid',return_value=SimpleNamespace(pw_name=account)):
                 return b.find_display(allow_greeter=allow_greeter)
     def test_logged_in_compositors(self):
         for name in ('gnome-shell','kwin_x11'):self.assertEqual(self.discover(name)['DISPLAY'],':2')
@@ -50,16 +51,33 @@ class DiscoveryTest(unittest.TestCase):
         self.assertIsNone(self.discover('gnome-shell',uid=120,allow_greeter=True,xorg=False))
         self.assertIsNone(self.discover('gnome-shell',uid=0,allow_greeter=True))
 
-def verify_installer(apk, zstd):
+    def test_encoded_input_reuses_the_selected_session(self):
+        session = {'DISPLAY': ':2', 'XAUTHORITY': '/run/user/120/gdm/Xauthority'}
+        x11, xtst = Mock(), Mock()
+        auth_at_open = []
+
+        def open_display(display):
+            auth_at_open.append(b.os.environ.get('XAUTHORITY'))
+            return 1
+
+        x11.XOpenDisplay.side_effect = open_display
+        xtst.XTestQueryExtension.return_value = False
+        with patch.object(b.ctypes, 'CDLL', side_effect=[x11, xtst]), \
+             patch.object(b, 'find_display') as discover, \
+             patch.dict(b.os.environ, {'XAUTHORITY': '/wrong/session'}), \
+            patch.object(sys, 'stderr', io.StringIO()):
+            b.input_loop(session_env=session)
+
+        discover.assert_not_called()
+        x11.XOpenDisplay.assert_called_once_with(b':2')
+        self.assertEqual(auth_at_open, [session['XAUTHORITY']])
+        xtst.XTestQueryExtension.assert_called_once()
+
+def verify_installer(apk, zstd, prefixes):
     from pyfatfs.PyFatFS import PyFatFS
 
     global b
     cpio = load_source(ROOT.parent / 'generic-ubuntu/compare-p7-clean-p9.py')
-    prefixes = (
-        'uavf-install-platform-prefix-gdm-share.img',
-        'uavf-install-platform-mavk-r2.img',
-        'uavf-install-platform-plasma-r2.img',
-    )
     with zipfile.ZipFile(apk) as archive, tempfile.TemporaryDirectory() as directory:
         prefix = Path(directory) / 'prefix.img'
         for asset in prefixes:
@@ -81,7 +99,7 @@ def verify_installer(apk, zstd):
             compile(producer, 'uavf-encoded-display.py', 'exec')
             if not all(call in producer for call in (
                     b'bridge.find_display(allow_greeter=True)',
-                    b'bridge.input_loop(allow_greeter=True)')):
+                    b'bridge.input_loop(session_env=os.environ.copy())')):
                 raise SystemExit(f'{asset}: encoded display does not enable the GDM greeter')
             print(f'PACKAGED_GDM_DISCOVERY=PASS {asset}')
 
@@ -90,8 +108,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Test GDM X11 discovery in source or packaged installer payloads.')
     parser.add_argument('--apk', type=Path)
     parser.add_argument('--zstd', default='zstd')
+    parser.add_argument('--prefix', action='append',
+                        help='APK asset filename. Defaults to the software installer.')
     args = parser.parse_args()
     if args.apk:
-        verify_installer(args.apk, args.zstd)
+        verify_installer(args.apk, args.zstd,
+                         args.prefix or ['uavf-compat125-ubuntu-installer.img'])
     else:
         unittest.main(argv=[sys.argv[0]])

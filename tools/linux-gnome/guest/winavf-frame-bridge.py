@@ -18,10 +18,10 @@ from pathlib import Path
 _CAPTURE_BACKEND_LOGGED = set()
 
 
-def _diag_run(argv, timeout=6):
+def _diag_run(argv, timeout=6, env=None):
     try:
         done = subprocess.run(argv, capture_output=True, text=True,
-                              timeout=timeout, errors="replace")
+                              timeout=timeout, errors="replace", env=env)
         return (done.stdout or done.stderr or "").strip()
     except (OSError, subprocess.SubprocessError) as error:
         return "ERROR:" + type(error).__name__
@@ -58,10 +58,19 @@ def graphics_diagnostics(env):
         _diag_log("XWAYLAND=" + (_diag_run(["pgrep", "-a", "Xwayland"])[:160] or "none"))
         _diag_log("GNOME_SHELL_CMDLINE=" + _diag_run(
             ["sh", "-c", "ps -o args= -p $(pgrep -n gnome-shell) 2>/dev/null"])[:240])
+        for pid in _diag_run(["pgrep", "-x", "Xorg"]).split()[:4]:
+            if not pid.isdecimal():
+                continue
+            for entry in ("wchan", "stack"):
+                try:
+                    details = Path("/proc", pid, entry).read_text()[:500].strip()
+                except OSError as error:
+                    details = type(error).__name__
+                _diag_log("XORG_%s pid=%s %s" % (entry.upper(), pid, details.replace("\n", " | ")))
         display = env.get("DISPLAY", ":0")
-        _diag_log("XDPYINFO=" + _diag_run(["xdpyinfo", "-display", display])[:400].replace("\n", " | "))
+        _diag_log("XDPYINFO=" + _diag_run(["xdpyinfo", "-display", display], env=env)[:400].replace("\n", " | "))
         _diag_log("XWININFO=" + _diag_run(
-            ["xwininfo", "-display", display, "-root", "-tree"])[:700].replace("\n", " | "))
+            ["xwininfo", "-display", display, "-root", "-tree"], env=env)[:700].replace("\n", " | "))
         _diag_log("JOURNAL_SHELL=" + _diag_run(
             ["journalctl", "-b", "_COMM=gnome-shell", "--no-pager", "-n", "25"],
             timeout=8).replace("\n", " | ")[:800])
@@ -73,6 +82,8 @@ def graphics_diagnostics(env):
 
 
 def software_profile_selected():
+    if Path("/run/uavf-xvnc-enabled").is_file():
+        return False  # Use the Xvnc RFB stream instead of capturing a DRM screen.
     # /run is preferred; the control unit may only be able to publish to /dev/shm.
     for directory in ("/run/uavf", "/dev/shm/uavf"):
         try:
@@ -91,6 +102,13 @@ def capture_supervisor(mode, **options):
     return module.CaptureProcess(mode, **options)
 
 def find_display(verbose=False, *, allow_greeter=False):
+    authority = Path("/run/uavf-xvnc/Xauthority")
+    if (Path("/run/uavf-xvnc-enabled").is_file() and authority.is_file()
+            and Path("/tmp/.X11-unix/X1").exists()):
+        env = dict(os.environ, DISPLAY=":1", XAUTHORITY=str(authority), XDG_SESSION_TYPE="x11")
+        if verbose:
+            _diag_log("DISPLAY_SOURCE=SOFTWARE_XVNC")
+        return env
     # Match a logged-in X11 compositor to its GDM Xorg launcher, not to a
     # guessed display number (or an independently started Xvnc desktop).
     processes = []
@@ -1316,7 +1334,7 @@ def frame(sequence, encoder):
 INPUT_PACKET = struct.Struct("<4sBBHii")
 
 
-def input_loop(*, allow_greeter=False):
+def input_loop(*, allow_greeter=False, session_env=None):
     """Read only host-owned fixed-size input records from the socket stdin."""
     try:
         x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
@@ -1335,7 +1353,7 @@ def input_loop(*, allow_greeter=False):
                                             ctypes.c_int, ctypes.c_ulong]
         display = None
         for _ in range(180):
-            env = find_display(allow_greeter=allow_greeter)
+            env = session_env if session_env is not None else find_display(allow_greeter=allow_greeter)
             if env and env.get("DISPLAY"):
                 if "XAUTHORITY" in env:
                     os.environ["XAUTHORITY"] = env["XAUTHORITY"]
@@ -1454,7 +1472,7 @@ if __name__ == "__main__":
                 direct_x11_capture = True
                 print("GRAPHICS_PROFILE=software-x11 TRANSPORT=WAVF_RAW CAPTURE=ISOLATED_X11",
                       file=os.sys.stderr, flush=True)
-            if direct_x11_capture:
+            if direct_x11_capture and rfb is None:
                 env = find_display(sequence == 1, allow_greeter=True)
                 if env is None or not env.get("DISPLAY"):
                     raise RuntimeError("DISPLAY_RUNTIME_NOT_FOUND")
@@ -1467,7 +1485,8 @@ if __name__ == "__main__":
                           file=os.sys.stderr, flush=True)
                 if not diagnostics_done:
                     diagnostics_done = True
-                    graphics_diagnostics(env)
+                    threading.Thread(target=graphics_diagnostics, args=(env,),
+                                     name="uavf-graphics-diagnostics", daemon=True).start()
                 if isolated_capture is None:
                     # XOpenDisplay reads XAUTHORITY from the child's own
                     # environment. Without the discovered session the isolated
@@ -1477,7 +1496,17 @@ if __name__ == "__main__":
                     child_env = dict(env)
                     child_env["UAVF_CAPTURE_COMPOSITE_OVERLAY"] = "1"
                     isolated_capture = capture_supervisor("raw", env=child_env)
-                raw, _stamp = isolated_capture.next_frame(request=True)
+                try:
+                    raw, _stamp = isolated_capture.next_frame(
+                        request=True, wait_for_recovery=sequence != 1)
+                except (OSError, ValueError, EOFError):
+                    if sequence == 1:
+                        # A blocked XGetImage need not make the existing GDM
+                        # screen share unreachable. Test it before retrying X11.
+                        rfb = RfbIncrementalCapture()
+                        print("CAPTURE_FALLBACK=RFB_BEFORE_FIRST_FRAME", file=os.sys.stderr, flush=True)
+                        continue
+                    raise
                 if len(raw) < 8:
                     raise ValueError("CAPTURE_CHILD_RAW_HEADER")
                 width, height = struct.unpack_from("<II", raw)

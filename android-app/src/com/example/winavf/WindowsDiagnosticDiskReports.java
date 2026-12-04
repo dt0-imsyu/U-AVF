@@ -67,7 +67,7 @@ final class WindowsDiagnosticDiskReports {
                 log.println("diskSha256=" + Digest.hex(Digest.sha256File(disk)));
                 boolean setupActivity = exportSetupLog(volume, "SETUPACT", "persistent-witness-setupact.log", log);
                 boolean setupError = exportSetupLog(volume, "SETUPERR", "persistent-witness-setuperr.log", log);
-                String result = setupActivity || setupError ? "PASS" : "NOT_OBSERVED";
+                String result = setupActivity || setupError ? "PASS" : "NO_SETUP_ACTIVITY_OBSERVED";
                 log.println("PERSISTENT_WINDOWS_SETUP_WITNESS=" + result);
                 log.println("WINDOWS_KERNEL_EXECUTION_AFTER_EBS=" + result);
                 log.println("NEGATIVE_INTERPRETATION=NO_PERSISTENT_ARTIFACT_DOES_NOT_PROVE_NO_KERNEL_EXECUTION");

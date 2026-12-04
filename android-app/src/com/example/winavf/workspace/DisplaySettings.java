@@ -16,7 +16,8 @@ public final class DisplaySettings {
         };
     }
     public static final String FIRST_BOOT_MODE = "ubuntu_first_boot_display_mode";
-    public static final String FIRST_BOOT_OVERRIDE = "ubuntu_first_boot_display_override";
+    // Keep the stored key used by previous builds when the user overrode first boot.
+    public static final String USER_DISPLAY_OVERRIDE = "ubuntu_first_boot_display_override";
     private static final String ENCODED_ENABLED = "linux_installed_encoded_display";
     private static final String MAVK_ENABLED = "linux_mavk_experimental";
     private static final String RUNNING_RECEIVES_ENCODED = "linux_current_boot_receive_encoded";
@@ -47,10 +48,16 @@ public final class DisplaySettings {
     }
 
     public boolean mavkRequested() {
-        return prefs.getBoolean(MAVK_ENABLED, false);
+        var profile = com.example.winavf.GraphicsProfile.requested(prefs);
+        return profile == com.example.winavf.GraphicsProfile.Mode.MAVK
+                || profile == com.example.winavf.GraphicsProfile.Mode.BASELINE && prefs.getBoolean(MAVK_ENABLED, false);
     }
 
     public boolean encodedEnabled() {
+        var profile = com.example.winavf.GraphicsProfile.requested(prefs);
+        if (profile == com.example.winavf.GraphicsProfile.Mode.HEADLESS
+                || profile == com.example.winavf.GraphicsProfile.Mode.PLATFORM_2D
+                || profile == com.example.winavf.GraphicsProfile.Mode.SOFTWARE_X11) return false;
         return prefs.getBoolean(ENCODED_ENABLED, true);
     }
 
@@ -66,15 +73,17 @@ public final class DisplaySettings {
         return prefs.contains(mode.resolutionKey);
     }
 
+    public boolean hasUserChoice() {
+        return prefs.getBoolean(USER_DISPLAY_OVERRIDE, false);
+    }
+
     public void setResolution(Mode mode, String resolution) {
         prefs.edit().putString(mode.resolutionKey, resolution).apply();
     }
 
     public void select(Mode mode, boolean userChoice, boolean running) {
         SharedPreferences.Editor change = prefs.edit();
-        if (userChoice && prefs.contains(FIRST_BOOT_MODE)) {
-            change.putBoolean(FIRST_BOOT_OVERRIDE, true);
-        }
+        if (userChoice) change.putBoolean(USER_DISPLAY_OVERRIDE, true);
         if (running && !prefs.contains(RUNNING_RECEIVES_ENCODED)) {
             change.putBoolean(RUNNING_RECEIVES_ENCODED, encodedEnabled());
         }

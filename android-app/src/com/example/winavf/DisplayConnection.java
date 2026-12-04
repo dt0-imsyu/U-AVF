@@ -101,7 +101,7 @@ final class DisplayConnection implements AutoCloseable {
         }
     }
 
-    private static byte[] packet(int kind, int state, int first, int second) {
+    static byte[] packet(int kind, int state, int first, int second) {
         return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).put(MAGIC)
                 .put((byte) kind).put((byte) state).putShort((short) 0).putInt(first).putInt(second).array();
     }

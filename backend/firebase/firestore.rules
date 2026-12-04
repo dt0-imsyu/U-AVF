@@ -2,6 +2,8 @@ rules_version = '2';
 // v2 reports are grouped by normalized manufacturer, model and device configuration.
 // Each immutable report has a UUID receipt and one of 32 immutable slots per reporter.
 // The three documents must be created atomically. Historical v1 reports keep their rules.
+// Runtime incidents are immutable, opt-in summaries keyed by manufacturer, model,
+// anonymous installation identity and timestamped report ID.
 service cloud.firestore {
   match /databases/{database}/documents {
     function state(value) {
@@ -49,9 +51,12 @@ service cloud.firestore {
     function slotId(slot) {
       return slot is string && slot.matches('^([0-9]|[12][0-9]|3[01])$');
     }
-    function group(manufacturer, model, config) {
+    function deviceFamily(manufacturer, model) {
       return manufacturer is string && manufacturer.matches('^[a-z0-9][a-z0-9-]{0,47}$')
-        && model is string && model.matches('^[a-z0-9][a-z0-9-]{0,63}$')
+        && model is string && model.matches('^[a-z0-9][a-z0-9-]{0,63}$');
+    }
+    function group(manufacturer, model, config) {
+      return deviceFamily(manufacturer, model)
         && config is string && config.matches('^api[0-9]{2,3}-ram[0-9]{1,3}-cpu[0-9]{1,3}$');
     }
     function receiptPath(owner, run) {
@@ -74,17 +79,13 @@ service cloud.firestore {
         && checks.values().hasOnly(['pass','fail','not_tested']);
     }
     function validReportDetails(data) {
-      let deviceFields = ['androidApi','ramGiB','cpuCount'];
       return !data.keys().hasAny(['device','avf']) ||
-        (data.keys().hasAll(['device','avf'])
-          && data.device is map && data.device.keys().hasAll(deviceFields)
-          && data.device.keys().hasOnly(deviceFields)
-          && data.device.androidApi is int && data.device.androidApi >= 36 && data.device.androidApi <= 999
-          && data.device.ramGiB is int && data.device.ramGiB >= 0 && data.device.ramGiB <= 999
-          && data.device.cpuCount is int && data.device.cpuCount >= 1 && data.device.cpuCount <= 999
-          && data.avf is map && data.avf.keys().hasOnly(['guestMemoryMiB'])
-          && data.avf.guestMemoryMiB is int && data.avf.guestMemoryMiB >= 0
-          && data.avf.guestMemoryMiB <= 1048576);
+        (data.device.keys().hasOnly(['androidApi','ramGiB','cpuCount'])
+          && numberInRange(data.device.androidApi, 36, 999)
+          && numberInRange(data.device.ramGiB, 0, 999)
+          && numberInRange(data.device.cpuCount, 1, 999)
+          && data.avf.keys().hasOnly(['guestMemoryMiB'])
+          && numberInRange(data.avf.guestMemoryMiB, 0, 1048576));
     }
     function validReportV2(data) {
       let fields = ['schemaVersion','consent','submittedAt','appVersion','androidRelease','status','checks','slot'];
@@ -143,6 +144,182 @@ service cloud.firestore {
         && getAfter(receiptPath(owner, request.resource.data.run)).data.slot == slot;
       allow list, update, delete: if false;
     }
+    // v3 / U-AVF 1.2.5: independent of the shipped v1/v2 atomic receipt protocol.
+    function v3Stages(data) {
+      return data is map
+        && data.keys().hasOnly(['host','create','boot','vsock','memory','storage','share','network','gpu',
+          'android_avf','vm_create','cpu','uboot','uefi','fdt','pci','virtio_block','gpt_esp','efi_loader',
+          'linux_kernel','linux_userspace','shutdown','restart','lifecycle_recovery','virtual_display',
+          'software_desktop','virgl','mavk','windows_boot','audio_transport','input_transport','llvmpipe',
+          'h264_transport','softpipe'])
+        && data.values().hasOnly(['pass','fail','not_tested','not_selected','blocked','unsupported','timeout']);
+    }
+    function v3Profile(data) {
+      let modes = ['unknown','disabled','enabled','unsupported','unavailable','software','virgl','venus','nat','shared','private'];
+      return data is map
+        && data.keys().hasOnly(['memoryMiB','cpuCount','protectedVm','network','storage','gpu','share',
+          'recommendedBackend','recommendedRenderer','recommendedTransport','recommendedTopology','confidence','buildHash','runtimeHash'])
+        && numberInRange(data.get('memoryMiB', 0), 0, 1048576)
+        && numberInRange(data.get('cpuCount', 0), 0, 999)
+        && data.get('protectedVm', false) is bool
+        && [data.get('network', 'unknown'), data.get('storage', 'unknown'),
+            data.get('gpu', 'unknown'), data.get('share', 'unknown')].hasOnly(modes)
+        && validRecommendations(data)
+        && (!('buildHash' in data) || hash(data.buildHash))
+        && (!('runtimeHash' in data) || hash(data.runtimeHash));
+    }
+    function numberInRange(value, minimum, maximum) {
+      return value is int && value >= minimum && value <= maximum;
+    }
+    function validRecommendations(data) {
+      return (data.get('recommendedBackend', 'unknown') + ':' + data.get('recommendedRenderer', 'unknown') + ':' +
+        data.get('recommendedTransport', 'unknown') + ':' + data.get('recommendedTopology', 'unknown') + ':' +
+        data.get('confidence', 'unknown')).matches('^([A-Za-z0-9_. -]{1,64}:){4}[A-Za-z0-9_. -]{1,64}$');
+    }
+    function hash(value) {
+      return value is string && value.matches('^[a-f0-9]{64}$');
+    }
+    function platformText(value) {
+      return value is string && value.size() <= 128;
+    }
+    function v3Platform(data) {
+      return data is map
+        && data.keys().hasOnly(['device','socManufacturer','socModel','gpu','hostMemoryBytes','hostCpuCount'])
+        && platformText(data.get('device', '')) && platformText(data.get('socManufacturer', ''))
+        && platformText(data.get('socModel', '')) && platformText(data.get('gpu', ''))
+        && numberInRange(data.get('hostMemoryBytes', 0), 0, 1099511627776)
+        && numberInRange(data.get('hostCpuCount', 1), 1, 999);
+    }
+    function validV3(data, test, extraFields) {
+      let fields = ['schemaVersion','consent','submittedAt','owner','testId','timestamp',
+        'appVersion','androidRelease','status','checks','device','avf','manufacturer','model',
+        'configuration','buildFingerprintSha256','stages','effectiveProfile'];
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields.concat(['platform']).concat(extraFields))
+        && (!('platform' in data) || v3Platform(data.platform))
+        && data.schemaVersion == 3 && data.consent == true && data.submittedAt == request.time
+        && data.owner == request.auth.uid
+        && data.testId == test && test.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{3}_[a-f0-9]{12}$')
+        && data.timestamp == test[0:23]
+        && data.appVersion is string && data.appVersion.size() > 0 && data.appVersion.size() <= 64
+        && data.androidRelease is string && data.androidRelease.size() <= 32
+        && (data.manufacturer + '/' + data.model + '/' + data.configuration).matches(
+          '^[a-z0-9][a-z0-9-]{0,47}/[a-z0-9][a-z0-9-]{0,63}/api[0-9]{2,3}-ram[0-9]{1,3}-cpu[0-9]{1,3}$')
+        && data.status in ['COMPATIBLE','NEEDS_WORK','INCOMPATIBLE','INSUFFICIENT_DATA']
+        && validChecks(data.checks) && validReportDetails(data)
+        && data.buildFingerprintSha256 is string && data.buildFingerprintSha256.matches('^[a-f0-9]{64}$')
+        && v3Stages(data.stages) && v3Profile(data.effectiveProfile)
+        && (data.status != 'COMPATIBLE' || (data.checks.values().hasOnly(['pass'])
+          && ((extraFields.size() == 0 && data.stages.values().hasOnly(['pass']))
+            || (extraFields.size() > 0 && coreAvfPassed(data.stages)))));
+    }
+    function coreAvfPassed(stages) {
+      let required = {'android_avf':'pass','vm_create':'pass','uefi':'pass','fdt':'pass','pci':'pass',
+        'virtio_block':'pass','gpt_esp':'pass','efi_loader':'pass','linux_kernel':'pass','linux_userspace':'pass',
+        'cpu':'pass','memory':'pass','storage':'pass','vsock':'pass','shutdown':'pass','restart':'pass'};
+      let diff = stages.diff(required);
+      return diff.removedKeys().size() == 0 && diff.changedKeys().size() == 0;
+    }
+    match /compatibility_devices/{deviceId}/tests/{testId} {
+      allow create: if request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'anonymous'
+        && deviceId.matches('^[a-z0-9][a-z0-9-]{0,79}-[a-f0-9]{16}$')
+        && validV3(request.resource.data, testId, []);
+      allow get: if request.auth != null && resource.data.owner == request.auth.uid;
+      allow list, update, delete: if false;
+    }
+    match /compatibility_devices/{manufacturer}/{model}/{owner}/tests/{testId} {
+      allow create: if anonymousOwner(owner) && deviceFamily(manufacturer, model)
+        && validV3(request.resource.data, testId, [])
+        && request.resource.data.manufacturer == manufacturer && request.resource.data.model == model;
+      allow get: if anonymousOwner(owner) && resource.data.owner == owner;
+      allow list, update, delete: if false;
+    }
+    function validRuntimeIncident(data, owner, reportId) {
+      let required = ['consent','owner','reportId','submittedAt','guest','operation','kind','appVersion','androidApi'];
+      return data.keys().hasAll(required) && data.keys().hasOnly(required.concat(['status']))
+        && data.consent == true && data.owner == owner && data.reportId == reportId
+        && reportId.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{3}_[a-f0-9]{12}$')
+        && data.submittedAt == request.time && data.guest in ['WINDOWS','UBUNTU']
+        && data.operation in ['BOOT','REBOOT','SHUTDOWN','DISPLAY_RECONNECT']
+        && data.kind in ['KD_MEMORY_REPLY','DISPLAY_CONNECTION','AVF_RUNTIME','GUEST_RUNTIME']
+        && data.appVersion is string && data.appVersion.size() > 0 && data.appVersion.size() <= 64
+        && data.androidApi is int && data.androidApi >= 36 && data.androidApi <= 100
+        && (!('status' in data) || (data.kind == 'KD_MEMORY_REPLY' && data.status is string
+          && data.status.matches('^[a-f0-9]{8}$')));
+    }
+    match /runtime_incidents/{manufacturer}/models/{model}/devices/{owner}/reports/{reportId} {
+      allow create: if anonymousOwner(owner) && deviceFamily(manufacturer, model)
+        && validRuntimeIncident(request.resource.data, owner, reportId);
+      allow read, update, delete: if false;
+    }
+    // Both report streams share a short installation ID. The complete UID in
+    // each document controls access, even if two UID prefixes collide.
+    function shortDeviceOwner(deviceId) {
+      return request.auth != null && anonymousOwner(request.auth.uid)
+        && deviceId.matches('^[A-Za-z0-9]{12}$')
+        && request.auth.uid.matches('^' + deviceId + '[A-Za-z0-9]{1,116}$');
+    }
+    function createDeviceRun(manufacturer, model, deviceId, testId) {
+      let data = request.resource.data;
+      return shortDeviceOwner(deviceId)
+        && validV3(data, testId, ['failureCodes','failureContext'])
+        && validFailureCodes(data) && validFailureContext(data)
+        && data.manufacturer == manufacturer && data.model == model;
+    }
+    function createDeviceError(manufacturer, model, deviceId, reportId) {
+      return shortDeviceOwner(deviceId) && deviceFamily(manufacturer, model)
+        && validRuntimeIncident(request.resource.data, request.auth.uid, reportId);
+    }
+    match /manufacturers/{manufacturer}/{model}/{deviceId} {
+      match /runs/{testId} {
+        allow create: if createDeviceRun(manufacturer, model, deviceId, testId);
+        allow get: if shortDeviceOwner(deviceId) && resource.data.owner == request.auth.uid;
+        allow list, update, delete: if false;
+        match /errors/{reportId} {
+          allow create: if createDeviceError(manufacturer, model, deviceId, reportId)
+            && get(/databases/$(database)/documents/manufacturers/$(manufacturer)/$(model)/$(deviceId)/runs/$(testId)).data.owner == request.auth.uid;
+          allow read, update, delete: if false;
+        }
+      }
+      match /errors/{reportId} {
+        allow create: if createDeviceError(manufacturer, model, deviceId, reportId);
+        allow read, update, delete: if false;
+      }
+    }
+    match /manufacturers/{manufacturer}/models/{model}/devices/{deviceId} {
+      match /runs/{testId} {
+        allow create: if createDeviceRun(manufacturer, model, deviceId, testId);
+        allow get: if shortDeviceOwner(deviceId) && resource.data.owner == request.auth.uid;
+        allow list, update, delete: if false;
+        match /errors/{reportId} {
+          allow create: if createDeviceError(manufacturer, model, deviceId, reportId)
+            && get(/databases/$(database)/documents/manufacturers/$(manufacturer)/models/$(model)/devices/$(deviceId)/runs/$(testId)).data.owner == request.auth.uid;
+          allow read, update, delete: if false;
+        }
+      }
+      match /errors/{reportId} {
+        allow create: if createDeviceError(manufacturer, model, deviceId, reportId);
+        allow read, update, delete: if false;
+      }
+    }
+    function validFailureCodes(data) {
+      let codes = data.get('failureCodes', '');
+      return codes is string && codes.size() <= 2048
+        && (codes == '' || codes.matches('^[a-z][a-z0-9_]{0,23}:[A-Z0-9_]{1,64}(,[a-z][a-z0-9_]{0,23}:[A-Z0-9_]{1,64})*$'));
+    }
+    function validFailureContext(data) {
+      return !('failureContext' in data) || failureContext(data.failureContext, data.stages);
+    }
+    function failureContext(context, stages) {
+      return context is map
+        && context.keys().hasOnly(['stage','code','exception','apiOperation','requestedMemoryMiB'])
+        && stages.get(context.stage, '') in ['fail','unsupported','timeout']
+        && context.code.matches('^[A-Z0-9_]{1,64}$')
+        && (!('exception' in context) || context.exception.matches('^[A-Za-z][A-Za-z0-9]{0,55}(Exception|Error)$'))
+        && (!('apiOperation' in context) || context.apiOperation.matches(
+          '^android[.]system[.](virtualmachine|virtualizationservice)[.][A-Za-z][A-Za-z0-9$]{0,64}[.][A-Za-z][A-Za-z0-9]{0,46}$'))
+        && numberInRange(context.get('requestedMemoryMiB', 1), 1, 1048576);
+    }
     // Mirrored reports, written only by the GitHub Action through the Admin SDK,
     // which bypasses these rules. The long source paths above stay authoritative;
     // this copy exists so the console shows a run three levels deep instead of
@@ -151,6 +328,5 @@ service cloud.firestore {
       allow read: if false;
       allow write: if false;
     }
-    match /{document=**} { allow read, write: if false; }
   }
 }

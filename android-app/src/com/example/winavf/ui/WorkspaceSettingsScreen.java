@@ -17,7 +17,6 @@ public final class WorkspaceSettingsScreen extends ScreenLayout {
     public static final String[] TABS={"Performance","Display","Input","Audio","Storage"};
     private static final String[] LABELS={"Ресурсы","Экран","Ввод","Звук и сеть","Хранилище"};
     private static final String[] ICONS={"10430","aea17","3b6cc","4f479","d5ba9"};
-    private static final String[] SELECTED={"08548","408c2","bf032","112e7","a910f"};
     private final java.util.ArrayList<Runnable> toggleRefresh=new java.util.ArrayList<>();
 
     public WorkspaceSettingsScreen(Context context, boolean windows, int tab, int previousTab, Runnable back,
@@ -32,10 +31,18 @@ public final class WorkspaceSettingsScreen extends ScreenLayout {
                     160,472,2110,52,30,MUTED,false,LEFT);
             return;
         }
-        panel(112,368,512,976).setClipToOutline(true);
-        android.widget.ImageView preview=asset("v12/ubuntu-workspace.webp",112,368,512,288);
+        panel(112,368,512,288);
+        panel(112,672,512,672);
+        android.widget.ImageView preview=asset("v12/ubuntu-workspace.webp",114,370,508,284);
         preview.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-        var selected=shape(136,688+112*tab,464,104,0xff34363b,0,20);
+        preview.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(android.view.View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), view.getWidth() * (38f / 508f));
+            }
+        });
+        preview.setClipToOutline(true);
+        var selected=shape(136,688+112*tab,464,104,ProductAppearance.selectionFill(context),
+                ProductAppearance.accent(context),52);
         if(previousTab>=0 && previousTab!=tab && android.animation.ValueAnimator.areAnimatorsEnabled()) {
             selected.addOnLayoutChangeListener(new android.view.View.OnLayoutChangeListener() {
                 @Override public void onLayoutChange(android.view.View view,int left,int top,int right,int bottom,
@@ -50,11 +57,12 @@ public final class WorkspaceSettingsScreen extends ScreenLayout {
         for(int i=0;i<TABS.length;i++) {
             final int index=i;
             int y=688+112*i;
-            icon(i==tab?SELECTED[i]:ICONS[i],164,y+31,42);
+            var tabIcon=asset("v12/"+ICONS[i]+"-svg.png",164,y+31,42,42);
+            if(i==tab)tabIcon.setColorFilter(android.graphics.Color.WHITE);
             text(LABELS[i],230,y,348,104,32,TEXT,i==tab,LEFT);
             var control=target(LABELS[i],136,y,464,104,()->select.accept(index));
             control.setSelected(i==tab);
-            roundedPress(control,20,104);
+            roundedPress(control,52,104);
         }
         text(LABELS[tab],688,368,1700,60,48,TEXT,true,LEFT);
     }
@@ -111,16 +119,17 @@ public final class WorkspaceSettingsScreen extends ScreenLayout {
 
     public void segments(int y,String title,String[] values,int selected,IntPredicate select) {
         text(title,736,y,1600,55,32,TEXT,false,LEFT);
-        shape(736,y+76,1664,88,0xff27282c,0,24);
+        shape(736,y+76,1664,88,0xff27282c,0,44);
         int width=1664/values.length;
-        ViewIndicator slider=new ViewIndicator(shape(744,y+84,width-16,72,0xff34363b,0,20),width,selected);
+        ViewIndicator slider=new ViewIndicator(shape(744,y+84,width-16,72,ProductAppearance.selectionFill(getContext()),
+                ProductAppearance.accent(getContext()),36),width,selected);
         TextView[] choices=new TextView[values.length];
         int[] current={selected};
         for(int i=0;i<values.length;i++) {
             final int index=i;
             int x=736+width*i;
             TextView choice=button(values[i],x+8,y+84,width-16,72,34,
-                    i==selected?TEXT:MUTED,0,0,20,()->{
+                    i==selected?TEXT:MUTED,0,0,36,()->{
                         if(current[0]==index || !select.test(index))return;
                         current[0]=index;
                         for(int j=0;j<choices.length;j++){
@@ -139,13 +148,14 @@ public final class WorkspaceSettingsScreen extends ScreenLayout {
     public void displaySelector(int y,String[] values,int selected,IntPredicate select,Runnable refresh) {
         String title="Графический вывод";
         text(title,736,y,1600,55,32,TEXT,false,LEFT);
-        shape(736,y+76,1664,88,0xff27282c,0,24);
+        shape(736,y+76,1664,88,0xff27282c,0,44);
         int width=1664/values.length;
-        ViewIndicator slider=new ViewIndicator(shape(744,y+84,width-16,72,0xff34363b,0,20),width,selected);
+        ViewIndicator slider=new ViewIndicator(shape(744,y+84,width-16,72,ProductAppearance.selectionFill(getContext()),
+                ProductAppearance.accent(getContext()),36),width,selected);
         TextView[] choices=new TextView[values.length];
         for(int i=0;i<values.length;i++) {
             final int index=i;
-            choices[i]=button(values[i],744+width*i,y+84,width-16,72,34,i==selected?TEXT:MUTED,0,0,20,()->{
+            choices[i]=button(values[i],744+width*i,y+84,width-16,72,34,i==selected?TEXT:MUTED,0,0,36,()->{
                 if(!select.test(index))return;
                 for(int current=0;current<choices.length;current++) {
                     choices[current].setSelected(current==index);

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'">
+<title>U-AVF compatibility history</title>
+<link rel="stylesheet" href="dashboard.css">
+<h1>U-AVF compatibility history</h1>
+<p>Local JSON export viewer. No authentication, cloud reads or writes. Reports are untrusted observations, not certification.</p>
+<label>Open exported JSON array <input id="file" type="file" accept=".json,application/json"></label>
+<p id="summary" role="status">No export loaded.</p>
+<main id="reports"></main>
+<script type="module" src="dashboard.mjs"></script>
+</html>

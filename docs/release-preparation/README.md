@@ -1,4 +1,13 @@
-# U-AVF 1.0 — private release preparation
+# Release preparation
+
+## U-AVF 1.2.5
+
+- [Changes and known limits](RELEASE_1.2.5.md)
+- [Build instructions](RELEASE_BUILD.md)
+- [Device test procedure](ACCEPTANCE.md) and [results](UAVF125-COMPATIBILITY-STATUS.md)
+- [Privacy notice](PRIVACY.md) and [third-party distribution checks](THIRD_PARTY_COMPLIANCE.md)
+
+## Archive — U-AVF 1.0
 
 Updated 2026-10-04. No commit, tag, push or public release authorized.
 

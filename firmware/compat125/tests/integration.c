@@ -360,6 +360,36 @@ static void PciFixtures(void)
   puts("PASS actual PCI FDT client, producer, access library and root bridge modules");
 }
 
+static void Ipa2575LowMmioFixture(void)
+{
+  C125_CONFIG config;
+  C125_MAP map;
+  UINTN count;
+  PCI_ROOT_BRIDGE *root;
+  unsigned ecam;
+  const fdt64_t reg[] = {cpu_to_fdt64(0x2e000000), cpu_to_fdt64(0x01000000)};
+  const fdt32_t buses[] = {0, 0};
+  const fdt32_t ranges[] = {cpu_to_fdt32(0x03000000), 0, cpu_to_fdt32(0x2c000000),
+                            0, cpu_to_fdt32(0x2c000000), 0, cpu_to_fdt32(0x02000000)};
+  for (ecam = 0; ecam < 2; ++ecam) {
+    NewTree();
+    int node = Host(ecam, 0);
+    CHECK(fdt_setprop(Blob, node, "reg", reg, sizeof(reg)) == 0);
+    CHECK(fdt_setprop(Blob, node, "bus-range", buses, sizeof(buses)) == 0);
+    CHECK(fdt_setprop(Blob, node, "ranges", ranges, sizeof(ranges)) == 0);
+    CHECK(C125ReadHost(&mFdtClientProtocol, &config, &map) == EFI_SUCCESS);
+    CHECK(config.Kind == (ecam ? C125_ECAM : C125_CAM));
+    CHECK(map.Aperture[C125_MEM].Size == 0x02000000 && map.Aperture[C125_MEM64].Size == 0);
+    CHECK(FdtPciPcdProducerLibConstructor() == EFI_SUCCESS && ExpressBase == 0x2e000000);
+    root = PciHostBridgeGetRootBridges(&count);
+    CHECK(root != NULL && count == 1 && root->Bus.Base == 0 && root->Bus.Limit == 0);
+    CHECK(root->Mem.Base == 0x2c000000 && root->Mem.Limit == 0x2dffffff && root->Mem.Translation == 0);
+    CHECK(root->MemAbove4G.Base == MAX_UINT64 && root->MemAbove4G.Limit == 0);
+    PciHostBridgeFreeRootBridges(root, count);
+  }
+  puts("PASS iPA2575 low MMIO64 range is usable as MMIO32");
+}
+
 int main(void)
 {
   Boot.LocateProtocol = Locate;
@@ -367,6 +397,7 @@ int main(void)
   Dxe.SetMemorySpaceAttributes = SetSpace;
   MemoryFixtures();
   PciFixtures();
+  Ipa2575LowMmioFixture();
   printf("PASS integration: %u checks\n", Checks);
   return 0;
 }

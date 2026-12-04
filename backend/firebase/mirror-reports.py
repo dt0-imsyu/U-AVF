@@ -75,7 +75,7 @@ def report_collections(client):
                         if not valid_slug(config):
                             continue
                         yield from reporter_tests(manufacturer, model, config, config_doc)
-            else:
+            elif name != 'tests':
                 # direct: .../{mfr}/{model}/{config}/reporters/{uid}/tests
                 model = name
                 if not valid_slug(model):
@@ -97,12 +97,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', default='u-avf-7481c')
     parser.add_argument('--dry-run', action='store_true',
-                        help='report what would be written without writing')
+                         help='report what would be written without writing')
+    parser.add_argument('--target-v3', action='store_true',
+                        help='migrate legacy sources and mirror-only history to the v3 path; dry-run by default')
+    parser.add_argument('--apply', action='store_true',
+                        help='explicitly create v3 documents (requires --target-v3; never deletes sources)')
     parser.add_argument('--verbose', action='store_true',
                         help='print every device group inspected')
     args = parser.parse_args()
+    if args.apply and (not args.target_v3 or args.dry_run):
+        parser.error('--apply requires --target-v3 and cannot be combined with --dry-run')
 
     client = firestore.Client(project=args.project)
+    if args.target_v3:
+        from migration import migrate
+        print(json.dumps(migrate(client, migration_sources(client), apply=args.apply)))
+        return 0
 
     seen = copied = skipped = groups = 0
     for manufacturer, model, config, tests in report_collections(client):
@@ -149,6 +159,26 @@ def main():
         'dryRun': args.dry_run,
     }))
     return 0
+
+
+def migration_sources(client):
+    """Reuse the existing explicit walker; never collection-group scan new reports."""
+    for manufacturer, model, config, tests in report_collections(client):
+        for report in tests.stream():
+            yield report.reference.path, report.to_dict(), manufacturer, model, config
+    for owner in client.collection('compatibility_reports').list_documents():
+        for report in owner.collection('runs').stream():
+            data = report.to_dict()
+            yield report.reference.path, data, data.get('manufacturer', 'unknown'), data.get('model', 'unknown'), ''
+    # Include orphaned mirrors too. Deduplication uses their validated original path.
+    for device in client.collection(TARGET_ROOT).list_documents():
+        for report in device.collection('tests').stream():
+            data = report.to_dict()
+            origin = data.get('sourcePath', '')
+            manufacturer, model, config = (data.get(key, '') for key in ('manufacturer','model','configuration'))
+            for key in ('manufacturer', 'model', 'configuration', 'run', 'sourcePath', 'mirroredAt'):
+                data.pop(key, None)
+            yield origin, data, manufacturer, model, config
 
 
 if __name__ == '__main__':

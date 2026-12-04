@@ -79,8 +79,7 @@ rem Older media keep the existing interactive capture launch below.
 if exist S:\UAVF\BROKER.EXE (
   copy /b S:\UAVF\BROKER.EXE W:\Windows\System32\uavf-display-broker.exe >nul || goto hive_failed
   W:\Windows\System32\fc.exe /b S:\UAVF\BROKER.EXE W:\Windows\System32\uavf-display-broker.exe >nul || goto hive_failed
-  set "Broker=HKLM\UAVFInstalled\%ControlSet%\Services\UAVFWindowsDisplay"
-  call :register_broker || goto hive_failed
+  call :register_display_control_sets || goto hive_failed
 )
 reg unload HKLM\UAVFInstalled
 if errorlevel 1 exit /b 35
@@ -107,7 +106,29 @@ exit /b 38
 reg unload HKLM\UAVFInstalled
 exit /b 34
 
-:register_broker
+:register_display_control_sets
+rem The offline hive's Current is the last active set. Normal startup can
+rem select Default instead, so register the broker in both verified sets.
+set "Default="
+for /f "tokens=3" %%C in ('reg query HKLM\UAVFInstalled\Select /v Default 2^>nul ^| find "REG_DWORD"') do set "Default=%%C"
+set "DefaultControlSet="
+if /i "%Default%"=="0x1" set "DefaultControlSet=ControlSet001"
+if /i "%Default%"=="0x2" set "DefaultControlSet=ControlSet002"
+if /i "%Default%"=="0x3" set "DefaultControlSet=ControlSet003"
+if not defined DefaultControlSet exit /b 1
+call :configure_control_set "%ControlSet%" || exit /b 1
+if /i "%DefaultControlSet%"=="%ControlSet%" exit /b 0
+call :configure_control_set "%DefaultControlSet%"
+exit /b %errorlevel%
+
+:configure_control_set
+rem The VM needs a cold boot after shutdown. Fast Startup resumes the old
+rem kernel through winresume.efi, which is unsupported by this boot profile.
+set "PowerKey=HKLM\UAVFInstalled\%~1\Control\Session Manager\Power"
+reg add "%PowerKey%" /v HiberbootEnabled /t REG_DWORD /d 0 /f || exit /b 1
+reg query "%PowerKey%" /v HiberbootEnabled >> W:\UAVF\fast-startup-readback.txt || exit /b 1
+reg query "HKLM\UAVFInstalled\%~1\Services" >nul 2>&1 || exit /b 1
+set "Broker=HKLM\UAVFInstalled\%~1\Services\UAVFWindowsDisplay"
 reg query "%Broker%" >nul 2>&1
 if not errorlevel 1 exit /b 1
 reg add "%Broker%" /v Type /t REG_DWORD /d 16 /f || exit /b 1
@@ -115,6 +136,7 @@ reg add "%Broker%" /v Start /t REG_DWORD /d 2 /f || exit /b 1
 reg add "%Broker%" /v ErrorControl /t REG_DWORD /d 1 /f || exit /b 1
 reg add "%Broker%" /v ObjectName /t REG_SZ /d LocalSystem /f || exit /b 1
 reg add "%Broker%" /v DisplayName /t REG_SZ /d "U-AVF Windows display" /f || exit /b 1
-reg add "%Broker%" /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\uavf-display-broker.exe --display-service" /f || exit /b 1
-reg query "%Broker%" > W:\UAVF\display-service-readback.txt
+rem Preserve the variable for expansion by the installed OS, not by WinPE.
+reg add "%Broker%" /v ImagePath /t REG_EXPAND_SZ /d "%%SystemRoot%%\System32\uavf-display-broker.exe --display-service" /f || exit /b 1
+reg query "%Broker%" >> W:\UAVF\display-service-readback.txt
 exit /b %errorlevel%

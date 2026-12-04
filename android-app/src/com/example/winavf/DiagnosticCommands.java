@@ -57,7 +57,13 @@ final class DiagnosticCommands {
    void handle(Intent intent) {
       // Only debug builds expose the historical test actions.
       if ((activity.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+         boolean inspectDisk = UbuntuLaunchFlow.requestsLocalDiskInspection(intent);
+         boolean inspectWindows = UbuntuLaunchFlow.requestsWindowsDisplayInspection(intent);
+         boolean repairDisk = UbuntuLaunchFlow.requestsLocalDiskRepair(intent);
          intent.replaceExtras((Bundle) null);
+         if (inspectWindows) intent.putExtra(UbuntuLaunchFlow.INSPECT_WINDOWS_DISPLAY, true);
+         else if (repairDisk) intent.putExtra(UbuntuLaunchFlow.REPAIR_TEST_DISK, true);
+         else if (inspectDisk) intent.putExtra(UbuntuLaunchFlow.INSPECT_INSTALLED_DISK, true);
          return;
       }
       if (debugAction(intent, "show_welcome")) {

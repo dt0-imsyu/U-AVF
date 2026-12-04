@@ -99,7 +99,7 @@ final class UbuntuDisplaySession {
     }
 
     private void openTransport(Object vm, int epoch, boolean forceRaw) {
-        if (!forceRaw && preferences.getBoolean("linux_current_boot_mavk", false)) {
+        if (!forceRaw && MavkRuntimeAssets.ENABLED && preferences.getBoolean("linux_current_boot_mavk", false)) {
             openMavk(vm, epoch);
             return;
         }
@@ -146,13 +146,19 @@ final class UbuntuDisplaySession {
     }
 
     private void openEncoded(Object vm, int epoch, String requested) {
-        if (initialFallbackAt == 0) initialFallbackAt = SystemClock.elapsedRealtime() + ENCODED_HANDOFF_MS;
+        long initialBudget = compatibilityWorkspaceBoot() ? SOFTWARE_RAW_READY_MS : ENCODED_READY_MS;
+        if (initialFallbackAt == 0) {
+            // The compatibility firmware can still be in UEFI when the
+            // ordinary H.264 startup timeout expires.
+            initialFallbackAt = SystemClock.elapsedRealtime() + initialBudget;
+        }
         SurfaceView surface = surfaces.openEncoded();
         surface.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitEncoded(surface, r - l, b - t));
         var decoder = new EncodedDisplayProbe(activity, vm, 60, () -> ui.postDelayed(
                 () -> encodedEnded(vm, epoch, surface, false), 1200));
-        long readyDelay = encodedHandoffDeadline == 0 ? ENCODED_READY_MS
-                : Math.max(0, encodedHandoffDeadline - SystemClock.elapsedRealtime());
+        long now = SystemClock.elapsedRealtime();
+        long readyDelay = encodedHandoffDeadline != 0 ? Math.max(0, encodedHandoffDeadline - now)
+                : retries == 0 ? Math.max(0, initialFallbackAt - now) : ENCODED_READY_MS;
         ui.postDelayed(() -> {
             if (!decoder.hasDesktopFrame()) encodedEnded(vm, epoch, surface, true);
         }, readyDelay);
@@ -209,15 +215,18 @@ final class UbuntuDisplaySession {
         }
         var decoder = surfaces.decoder();
         boolean handoff = encodedHandoffDeadline != 0;
+        boolean connected = decoder != null && decoder.streamConnected();
+        // The firmware boot budget covers reaching vsock. A guest that already
+        // accepted the display connection gets only the bounded stream retries.
         boolean retry = handoff ? now < encodedHandoffDeadline
-                : now < initialFallbackAt || (decoder != null
-                        && (timedOut || decoder.retryableSessionEnd()) && retries < ENCODED_RETRIES);
+                : connected ? retries < ENCODED_RETRIES && (timedOut || decoder.retryableSessionEnd())
+                : retries == 0 && now < initialFallbackAt;
         input.releaseKeys();
         connection.publishInput(epoch, null);
         surfaces.close();
         if (retry) {
             if (handoff) Log.i("UAVF-H264", "Reconnecting Ubuntu encoded display during login handoff");
-            else {
+            else if (connected) {
                 retries++;
                 Log.i("UAVF-H264", "Retrying Ubuntu encoded display " + retries + "/" + ENCODED_RETRIES);
             }
@@ -237,11 +246,13 @@ final class UbuntuDisplaySession {
     }
 
     private void openRaw(Object vm, int epoch) {
-        long budget = GraphicsProfile.requested(preferences) == GraphicsProfile.Mode.SOFTWARE_X11
-                ? SOFTWARE_RAW_READY_MS : RAW_READY_MS;
+        String bootGraphics = preferences.getString("linux_current_boot_graphics_profile",
+                GraphicsProfile.requested(preferences).name());
+        boolean softwareBoot = GraphicsProfile.Mode.SOFTWARE_X11.name().equals(bootGraphics);
+        long budget = softwareBoot || compatibilityWorkspaceBoot() ? SOFTWARE_RAW_READY_MS : RAW_READY_MS;
         long deadline = SystemClock.elapsedRealtime() + budget;
         var ready = new java.util.concurrent.atomic.AtomicBoolean();
-        connectRaw(vm, epoch, deadline, ready);
+        connectRaw(vm, epoch, deadline, budget, ready);
         ui.postDelayed(() -> {
             if (!mayReconnect(vm, epoch) || ready.get()) return;
             connection.begin();
@@ -250,15 +261,28 @@ final class UbuntuDisplaySession {
         }, budget);
     }
 
-    private void connectRaw(Object vm, int epoch, long deadline,
+    private boolean compatibilityWorkspaceBoot() {
+        return GraphicsProfile.Mode.PLATFORM_2D.name().equals(
+                    preferences.getString("linux_current_boot_graphics_profile", ""))
+                && !preferences.getBoolean("linux_current_boot_temporary", false)
+                && UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences);
+    }
+
+    private void connectRaw(Object vm, int epoch, long deadline, long recoveryBudget,
                             java.util.concurrent.atomic.AtomicBoolean ready) {
         File report = new File(activity.getExternalFilesDir(null), "ubuntu-gnome-frame-bridge-report.txt");
+        var receivedFrame = new java.util.concurrent.atomic.AtomicBoolean();
         new RawDisplayReceiver(vm, connection, epoch, report, frameView::performanceSnapshot, frame -> {
+            receivedFrame.set(true);
             ready.set(true);
             host.presentRawFrame(frame);
         }, host::show, () -> ui.postDelayed(() -> {
-            if (!ready.get() && mayReconnect(vm, epoch) && SystemClock.elapsedRealtime() < deadline) {
-                connectRaw(vm, epoch, deadline, ready);
+            long now = SystemClock.elapsedRealtime();
+            // GDM can replace its X server at login. Allow the new capture
+            // connection to start even after the greeter delivered frames.
+            long reconnectDeadline = receivedFrame.get() ? now + recoveryBudget : deadline;
+            if (mayReconnect(vm, epoch) && now < reconnectDeadline) {
+                connectRaw(vm, epoch, reconnectDeadline, recoveryBudget, ready);
             }
         }, 1000)).start();
     }

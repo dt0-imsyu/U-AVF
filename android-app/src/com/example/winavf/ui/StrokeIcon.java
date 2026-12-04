@@ -9,7 +9,8 @@ import android.graphics.PixelFormat;
 import android.graphics.drawable.Drawable;
 
 final class StrokeIcon extends Drawable {
-    enum Kind { CHECKLIST, FILE_CHECK, LOCK, INFO, MESSAGE, EXTERNAL }
+    enum Kind { CHECKLIST, FILE_CHECK, LOCK, INFO, MESSAGE, EXTERNAL, RENAME, SETTINGS, REINSTALL, DELETE, CLOSE,
+        PLAY, FOLDER, DOWNLOAD, MEMORY, CPU, CHECK, CHOICE }
 
     private final Kind kind;
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -58,6 +59,52 @@ final class StrokeIcon extends Drawable {
                 line(canvas,8,12.5f,13,12.5f);
             }
             case EXTERNAL -> line(canvas,6,18,18,6,10,6,18,6,18,14);
+            case RENAME -> {
+                line(canvas,4,20,5,15,16,4,20,8,9,19,4,20);
+                line(canvas,14,6,18,10);
+            }
+            case SETTINGS -> {
+                line(canvas,4,6,9,6); line(canvas,13,6,20,6);
+                line(canvas,4,12,14,12); line(canvas,18,12,20,12);
+                line(canvas,4,18,6,18); line(canvas,10,18,20,18);
+                canvas.drawCircle(11,6,2,paint);
+                canvas.drawCircle(16,12,2,paint);
+                canvas.drawCircle(8,18,2,paint);
+            }
+            case REINSTALL -> {
+                canvas.drawArc(4,4,20,20,-145,305,false,paint);
+                line(canvas,4,4,4,9,9,9);
+            }
+            case DELETE -> {
+                line(canvas,4,6,20,6); line(canvas,9,6,9,3,15,3,15,6);
+                line(canvas,6,7,7,21,17,21,18,7);
+                line(canvas,10,10,10,17); line(canvas,14,10,14,17);
+            }
+            case CLOSE -> {
+                line(canvas,6,6,18,18);
+                line(canvas,18,6,6,18);
+            }
+            case PLAY -> line(canvas,8,4,20,12,8,20,8,4);
+            case CHECK -> line(canvas,5,12,10,17,19,7);
+            case CHOICE -> canvas.drawCircle(12,12,6,paint);
+            case FOLDER -> line(canvas,3,20,3,5,10,5,13,8,21,8,21,20,3,20);
+            case DOWNLOAD -> {
+                line(canvas,12,3,12,15); line(canvas,7,10,12,15,17,10);
+                line(canvas,4,15,4,21,20,21,20,15);
+            }
+            case MEMORY -> {
+                canvas.drawRoundRect(3,6,21,16,2,2,paint);
+                line(canvas,7,10,10,10); line(canvas,14,10,17,10);
+                for (int x=6; x<=18; x+=4) line(canvas,x,16,x,20);
+            }
+            case CPU -> {
+                canvas.drawRoundRect(6,6,18,18,2,2,paint);
+                canvas.drawRect(10,10,14,14,paint);
+                for (int n=9; n<=15; n+=3) {
+                    line(canvas,n,3,n,6); line(canvas,n,18,n,21);
+                    line(canvas,3,n,6,n); line(canvas,18,n,21,n);
+                }
+            }
         }
         canvas.restoreToCount(save);
     }

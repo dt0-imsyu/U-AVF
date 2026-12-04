@@ -1,4 +1,13 @@
-# U-AVF first release checklist
+# U-AVF release checklist
+
+## U-AVF 1.2.5
+
+- Record the final signed APK SHA-256 and shared EDK2 hash. Follow the [build guide](release-preparation/RELEASE_BUILD.md).
+- Complete [device acceptance](release-preparation/ACCEPTANCE.md) and record the results in the [integration status](release-preparation/UAVF125-COMPATIBILITY-STATUS.md).
+- Close the distribution items in [third-party compliance](release-preparation/THIRD_PARTY_COMPLIANCE.md) and include the [privacy notice](release-preparation/PRIVACY.md) in the final APK.
+- Review the [release notes](release-preparation/RELEASE_1.2.5.md), README and screenshots. Obtain approval before publishing.
+
+## Historical checklists
 
 ## Priority override — 2026-10-15
 

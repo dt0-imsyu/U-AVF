@@ -3,6 +3,7 @@ package com.example.winavf;
 
 import com.example.winavf.ui.ProductDialog;
 import com.example.winavf.ui.WorkspaceSettingsScreen;
+import com.example.winavf.ui.UiLanguage;
 
 import android.app.Activity;
 import android.app.ActivityManager;
@@ -21,7 +22,6 @@ final class UbuntuSettingsTabs {
         boolean keyboardCaptureEnabled();
         void toggleKeyboardCapture();
         void clipboardPreferenceChanged();
-        void showDisplayTab();
         void refresh(WorkspaceSettingsScreen view);
         void installPlasma();
         void expandStorage();
@@ -31,8 +31,18 @@ final class UbuntuSettingsTabs {
 
     private static final long GIB = 1L << 30;
     private static final int[] MEMORY_GIB = {2, 3, 4, 6};
-    private static final String[] LABELS = {"Резервный", "H.264 + OpenGL", "Mavk"};
+    private static final String[] LABELS = {"Резервный", "H.264", "Mavk"};
     private static final String[] RESOLUTIONS = {"1280x800", "1920x1080", "1920x1200"};
+    // Same language order as UiLanguage; local because this change owns only this binding.
+    private static final String[][] GRAPHICS_LABELS = {
+            {"По умолчанию", "Без экрана", "Платформенный 2D", "Программный X11", "VirGL", "Mavk"},
+            {"Default", "Headless", "Platform 2D", "Software X11", "VirGL", "Mavk"},
+            {"Predeterminado", "Sin pantalla", "2D de plataforma", "X11 por software", "VirGL", "Mavk"},
+            {"Standard", "Ohne Anzeige", "Plattform-2D", "Software-X11", "VirGL", "Mavk"},
+            {"默认", "无显示", "平台 2D", "软件 X11", "VirGL", "Mavk"},
+            {"既定", "画面なし", "プラットフォーム2D", "ソフトウェアX11", "VirGL", "Mavk"}
+    };
+    private static String graphicsText(String... translations) { return translations[UiLanguage.selected()]; }
     private final Activity activity;
     private final SharedPreferences preferences;
     private final DisplaySettings display;
@@ -64,7 +74,7 @@ final class UbuntuSettingsTabs {
 
     private void performance(WorkspaceSettingsScreen view) {
         int selected = Arrays.binarySearch(MEMORY_GIB, preferences.getInt("linux_ram_gib", 4));
-        view.card(476, 612);
+        view.card(476, 472);
         view.segments(520, "Память", new String[]{"2 ГБ", "3 ГБ", "4 ГБ", "6 ГБ"},
                 selected < 0 ? 2 : selected, index -> selectMemory(MEMORY_GIB[index]));
         view.segments(736, "Виртуальные процессоры", new String[]{"Все ядра", "1 vCPU"},
@@ -76,7 +86,6 @@ final class UbuntuSettingsTabs {
                     preferences.edit().putBoolean("linux_one_cpu", index == 1).apply();
                     return true;
                 });
-        view.option(952, "aea17", "Графический вывод", displayLabel(selectedMode()), host::showDisplayTab);
     }
 
     private boolean selectMemory(int memoryGiB) {
@@ -97,17 +106,43 @@ final class UbuntuSettingsTabs {
     private void display(WorkspaceSettingsScreen view, String plasmaState) {
         Mode mode = selectedMode();
         boolean running = host.running();
-        view.card(476, !running ? 450 : plasmaState != null ? 506 : 332);
+        boolean developerProfiles = (activity.getApplicationInfo().flags
+                & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        boolean showPlasma = plasmaState != null && MavkRuntimeAssets.isBundled(activity);
+        int plasmaY = running ? 900 : developerProfiles ? 1300 : 940;
+        int cardBottom = showPlasma ? plasmaY + 152 : running ? 840 : developerProfiles ? 1236 : 932;
+        view.card(476, cardBottom - 476);
         view.displaySelector(516, displayLabels(MavkRuntimeAssets.isBundled(activity)), mode.ordinal(),
                 index -> selectDisplay(view, Mode.values()[index]), () -> host.refresh(view));
         view.note(702, switch (mode) {
             case FALLBACK -> "Резервный вывод. Ниже частота кадров, можно выбрать разрешение.";
-            case H264 -> "Аппаратный OpenGL (VirGL) и передача видео H.264.";
+            case H264 -> "Программный рендеринг Ubuntu (llvmpipe, резервный softpipe) и передача видео H.264.";
             case MAVK -> "GPU Mali и прямой вывод на экран без видеокодека. Экспериментально.";
         });
-        if (!running) resolution(view, mode);
-        else view.note(756, "Завершите Ubuntu перед сменой режима вывода.");
-        if (plasmaState != null) plasma(view, plasmaState);
+        if (!running) {
+            resolution(view, mode);
+        }
+        if (!running && developerProfiles) {
+            GraphicsProfile.Mode[] modes = GraphicsProfile.Mode.values();
+            view.choice(940, "aea17", graphicsText("Графический профиль", "Graphics profile", "Perfil gráfico",
+                            "Grafikprofil", "图形配置", "グラフィックス構成"),
+                    GRAPHICS_LABELS[UiLanguage.selected()],
+                    GraphicsProfile.requested(preferences).ordinal(), index -> {
+                        if (host.running()) return;
+                        preferences.edit().putString(GraphicsProfile.PREFERENCE, modes[index].name()).apply();
+                        if (modes[index] == GraphicsProfile.Mode.MAVK) display.select(Mode.MAVK, true, false);
+                        host.refresh(view);
+                    });
+            view.note(1100, graphicsText(
+                    "Ручной тест после перезапуска. Рабочий стол не проверен. Программный X11 — только временный Live, не установленная Ubuntu.",
+                    "Manual test after restart. Desktop unverified. Software X11: temporary Live only, not installed Ubuntu.",
+                    "Prueba manual tras reiniciar. Escritorio no verificado. X11 por software: solo Live temporal, no Ubuntu instalado.",
+                    "Manueller Test nach Neustart. Desktop unbestätigt. Software-X11: nur temporäres Live, nicht installiertes Ubuntu.",
+                    "重启后手动测试，桌面尚未验证。软件 X11 仅支持临时 Live，不支持已安装的 Ubuntu。",
+                    "再起動後の手動テスト。デスクトップ未確認。ソフトウェアX11は一時Liveのみで、インストール済みUbuntuは対象外です。"));
+        }
+        if (running) view.note(756, "Завершите Ubuntu перед сменой режима вывода.");
+        if (showPlasma) plasma(view, plasmaState, plasmaY);
     }
 
     private Mode selectedMode() { return display.selected(() -> MavkRuntimeAssets.isBundled(activity)); }
@@ -133,14 +168,14 @@ final class UbuntuSettingsTabs {
                 });
     }
 
-    private void plasma(WorkspaceSettingsScreen view, String state) {
+    private void plasma(WorkspaceSettingsScreen view, String state, int y) {
         String label = switch (state) {
             case "installing" -> "Установка идёт…";
             case "ready" -> "Установлена";
             case "failed" -> "Повторить установку";
             default -> "Установить";
         };
-        view.option(840, "aea17", "KDE Plasma X11 · Mavk", label,
+        view.option(y, "aea17", "KDE Plasma X11 · Mavk", label,
                 "ready".equals(state) || "installing".equals(state) ? null : host::installPlasma);
     }
 

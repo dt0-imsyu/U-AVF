@@ -1,0 +1,4 @@
+:root { color-scheme: dark light; font: 16px system-ui, sans-serif; }
+body { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; }
+section { border: 1px solid #888; border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
+li { font-family: monospace; }

@@ -3,6 +3,7 @@ package com.example.winavf;
 
 import com.example.winavf.ui.DashboardScreen;
 import com.example.winavf.ui.ProductDialog;
+import com.example.winavf.ui.ProductDialog.QuickAction;
 import com.example.winavf.ui.ScreenLayout;
 import com.example.winavf.ui.StorageReviewScreen;
 import com.example.winavf.ui.UiLanguage;
@@ -317,32 +318,28 @@ final class WorkspaceScreens {
          ProductDialog.notice(activity,"Временная Live-сессия","Сначала завершите текущий сеанс VM.");
          return;
       }
-      boolean ready=this.isoPresent();
-      /*
-       * Resources must stay reachable in every state. They used to be dropped
-       * whenever an ISO was already selected, because the same array served as
-       * both the media list and the full option list.
-       */
-      String[] media={"Выбрать ISO…","Скачать ISO ↗","Ресурсы"};
-      String[] options=ready?new String[]{"Запустить",media[0],media[1],media[2]}:media;
-      ProductDialog.choose(activity,"Временная Live-сессия","Ubuntu 24.04.5 Desktop ARM64 · запуск без установки",options,-1,index->{
-         if(ready && index==0) {
-            host.selectWindows(false);
-            host.launchSelected();
-         } else if(index==(ready?1:0)) {
-            host.pickLiveIso();
-         } else if(index==(ready?2:1)) {
-            ubuntu.openOfficialDownload();
-         } else {
-            showLiveResources();
+      var actions = new java.util.ArrayList<QuickAction>();
+      if (isoPresent()) actions.add(QuickAction.START);
+      actions.addAll(java.util.List.of(QuickAction.PICK_ISO, QuickAction.DOWNLOAD_ISO, QuickAction.RESOURCES));
+      ProductDialog.quickMenu(activity, "Временная Live-сессия", "Ubuntu 24.04.5 Desktop ARM64 · запуск без установки",
+            actions, action -> {
+         switch (action) {
+            case START -> {
+               host.selectWindows(false);
+               host.launchSelected();
+            }
+            case PICK_ISO -> host.pickLiveIso();
+            case DOWNLOAD_ISO -> ubuntu.openOfficialDownload();
+            case RESOURCES -> showLiveResources();
+            default -> throw new IllegalArgumentException("Not a Live session action: " + action);
          }
       });
    }
 
    private void showLiveResources() {
-      ProductDialog.choose(activity, "Ресурсы", "Временная Live-сессия",
-            new String[]{"Память", "Процессор"}, -1, choice -> {
-         if (choice == 0) {
+      ProductDialog.quickMenu(activity, "Ресурсы", "Временная Live-сессия",
+            java.util.List.of(QuickAction.MEMORY, QuickAction.CPU), choice -> {
+         if (choice == QuickAction.MEMORY) {
             int current = preferences.getInt("ubuntu_live_ram_gib", 4);
             ProductDialog.choose(activity, "Память", "Временная Live-сессия",
                   new String[]{"3 ГБ", "4 ГБ"}, current == 3 ? 0 : 1, index -> {
@@ -367,29 +364,27 @@ final class WorkspaceScreens {
 
    private void showWorkspaceActions(boolean windows) {
       boolean canModify=!windows && storage.disk().isFile() && !host.vmRunning();
-      String[] actions=canModify?new String[]{"Переименовать…","Параметры","Переустановить…","Удалить…"}:
-            new String[]{"Переименовать…","Параметры","Диагностика"};
-      if(windows && !host.vmRunning() && windowsDeletable())
-         actions=new String[]{"Переименовать…","Параметры","Диагностика","Удалить…"};
-      ProductDialog.menu(activity,"Воркспейс",actions,index->{
-         if(index==0)ProductDialog.rename(activity,this.workspaceTitle(windows),name->{
-            preferences.edit().putString(windows?"windows_workspace_title":"ubuntu_workspace_title",name).apply();
-            host.refreshWorkspace(windows?ProductScreen.WINDOWS_HOME:ProductScreen.LINUX_HOME);
-         });
-         else if(index==1){
-            /*
-             * Selecting the Ubuntu workspace's settings must also select the
-             * Ubuntu profile. Otherwise the settings screen renders the Windows
-             * tabs, because MainActivity decides between them from the sticky
-             * launch_profile value.
-             */
-            if(!windows) host.selectWindows(false);
-            host.settings("Performance");
+      var actions = new java.util.ArrayList<>(java.util.List.of(QuickAction.RENAME, QuickAction.SETTINGS,
+            canModify ? QuickAction.REINSTALL : QuickAction.DIAGNOSTICS));
+      if (canModify || (windows && !host.vmRunning() && windowsDeletable())) actions.add(QuickAction.DELETE);
+      ProductDialog.quickMenu(activity, "Воркспейс", null, actions, action -> {
+         switch (action) {
+            case RENAME -> ProductDialog.rename(activity, workspaceTitle(windows), name -> {
+               preferences.edit().putString(windows ? "windows_workspace_title" : "ubuntu_workspace_title", name).apply();
+               host.refreshWorkspace(windows ? ProductScreen.WINDOWS_HOME : ProductScreen.LINUX_HOME);
+            });
+            case SETTINGS -> {
+               host.selectWindows(windows);
+               host.settings("Performance");
+            }
+            case DIAGNOSTICS -> host.navigate(ProductScreen.DIAGNOSTICS);
+            case REINSTALL -> ubuntu.confirmReinstall();
+            case DELETE -> {
+               if (windows) this.windows.confirmReset(false);
+               else ubuntu.confirmDelete();
+            }
+            default -> throw new IllegalArgumentException("Not a workspace action: " + action);
          }
-         else if(windows && index==3)this.windows.confirmReset(false);
-         else if(!canModify)host.navigate(ProductScreen.DIAGNOSTICS);
-         else if(index==2)ubuntu.confirmReinstall();
-         else ubuntu.confirmDelete();
       });
    }
 

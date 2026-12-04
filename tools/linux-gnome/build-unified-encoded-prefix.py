@@ -4,6 +4,7 @@ Consumes the read-only dependency export; retains early CPIO, kernel/launcher
 and all unrelated files. Never opens user disks or the Ubuntu ISO.
 """
 import argparse, base64, hashlib, importlib.machinery, json, subprocess, sys
+from urllib.request import urlopen
 from pathlib import Path
 
 p=argparse.ArgumentParser()
@@ -16,6 +17,8 @@ p.add_argument('--runtime-reference', type=Path,
 p.add_argument('--installed-mavk-addon', type=Path,
                help='Verified installed Mavk add-on archive for the Ubuntu installer')
 p.add_argument('--plasma-x11', action='store_true', help='Provision Plasma X11 in the installation target')
+p.add_argument('--software-installer', action='store_true',
+               help='Run Ubuntu Setup on the software Xvnc desktop')
 a=p.parse_args()
 if a.runtime_reference and a.installed_mavk_addon:
     p.error('Installed Mavk staging requires an installer prefix')
@@ -39,7 +42,7 @@ if a.dependencies:
         item=export['files'][key]; data=base64.b64decode(item['base64'],validate=True)
         assert hashlib.sha256(data).hexdigest()==item['sha256']
         (payload/name).write_bytes(data)
-names=('uavf-encoded-display.py','uavf-encoded.socket','uavf-encoded@.service','stage-uavf-encoded-runtime.sh','stage-uavf-safe-jit.sh','uavf-safe-jit.py')
+names=('uavf-encoded-display.py','uavf-capture-supervisor.py','uavf-encoded.socket','uavf-encoded@.service','stage-uavf-encoded-runtime.sh','stage-uavf-safe-jit.sh','uavf-safe-jit.py')
 for name in names: (payload/name).write_bytes((guest/name).read_bytes())
 (payload/'uavf-encoded-capture.py').write_bytes((here/'diagnostics/encoded-glx-pbo-probe.py').read_bytes())
 zstd=r'C:\msys64\usr\bin\zstd.exe'
@@ -67,7 +70,30 @@ canonical.update({
  'usr/local/sbin/uavf-clipboard.py':'uavf-clipboard.py',
  'usr/local/sbin/uavf-clipboard.socket':'uavf-clipboard.socket',
  'usr/local/sbin/uavf-clipboard@.service':'uavf-clipboard@.service'})
+if 'autoinstall.yaml' in files:
+    canonical['usr/local/sbin/uavf-llvmpipe-env.sh'] = 'uavf-llvmpipe-env.sh'
 entries.update({key:guest/name for key,name in canonical.items()})
+if a.software_installer:
+    if 'autoinstall.yaml' not in files:
+        raise ValueError('Software installer requires an autoinstall prefix')
+    software = importlib.machinery.SourceFileLoader(
+        'software_live', str(here.parent/'compat125-graphics/build-software-live.py')).load_module()
+    hook = payload/'software-installer-hook'
+    hook.write_bytes(software.configure_software_xvnc((guest/'99-winavf-vsock-systemd').read_bytes()))
+    entries[software.HOOK] = hook
+    entries['usr/local/sbin/uavf-software-xvnc.sh'] = guest/'uavf-software-xvnc.sh'
+    entries['usr/local/sbin/winavf-Xtigervnc'] = here.parents[1]/'android-app/assets/winavf-Xtigervnc-1.15-arm64'
+    dummy_driver = payload/'uavf-xorg-dummy-arm64.deb'
+    url = ('https://ports.ubuntu.com/ubuntu-ports/pool/main/x/xserver-xorg-video-dummy/'
+           'xserver-xorg-video-dummy_0.4.0-1build1_arm64.deb')
+    driver_data = files.get('usr/local/sbin/' + dummy_driver.name)
+    if driver_data is None:
+        with urlopen(url, timeout=30) as response:
+            driver_data = response.read(10517)
+    if hashlib.sha256(driver_data).hexdigest() != '4b8fd2fafad07417f9bccb84a5f5f4c4cb60a7f432a5889892daf99d5b7d599e':
+        raise ValueError('Ubuntu Xorg dummy driver checksum mismatch')
+    dummy_driver.write_bytes(driver_data)
+    entries['usr/local/sbin/'+dummy_driver.name] = dummy_driver
 if a.runtime_reference:
     from pyfatfs.PyFatFS import PyFatFS
     with PyFatFS(str(a.runtime_reference),offset=1048576,read_only=True) as fat:
@@ -105,7 +131,10 @@ subprocess.run(cmd,check=True)
 prefix=a.output_dir/'unified-platform-prefix.img'
 subprocess.run([sys.executable,str(here/'replace-esp-initrd.py'),str(a.prefix),str(output),str(prefix),
  '--source-sha256',sha(a.prefix),'--initrd-sha256',sha(output)],check=True)
-subprocess.run([sys.executable,str(here/'audit-product-display-payload.py'),str(prefix)],check=True)
+audit = [sys.executable, str(here/'audit-product-display-payload.py'), str(prefix)]
+if a.software_installer:
+    audit.append('--software-installer')
+subprocess.run(audit,check=True)
 with prefix.open('rb') as stream:
     stream.seek(1048576); esp=hashlib.sha256(stream.read(126*1024*1024)).hexdigest().upper()
 report={'result':'PASS','prefix_sha256':sha(prefix),'esp_sha256':esp,

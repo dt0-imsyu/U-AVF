@@ -17,9 +17,9 @@ import com.example.winavf.runtime.VmLifecycle;
 import com.example.winavf.UbuntuWorkspaceMedia.Request;
 import java.io.File;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class GuestVmSession {
@@ -87,10 +87,13 @@ final class GuestVmSession {
    boolean stopRequested() { return userRequestedVmStop; }
 
    void attachAndRunDiagnostic(Object vm, String consoleLog) throws Exception {
-      attachCallback(vm);
-      startConsoleReader(AvfGuest.consoleOutput(vm), consoleLog);
-      AvfGuest.run(vm);
-      vmMayBeRunning = true;
+       attachCallback(vm);
+       vmMayBeRunning = true;
+       try {
+          startConsoleReader(AvfGuest.consoleOutput(vm), consoleLog);
+          AvfGuest.run(vm);
+       }
+       finally { VmRuntimeService.monitor(vm); }
    }
 
    private void clearGuestRuntime() {
@@ -117,16 +120,18 @@ final class GuestVmSession {
                return;
             }
 
-            String state = AvfGuest.state(guest);
-            this.lifecycle.reconcile(guest, state, host.persistentUbuntuDiskFile().isFile());
-            if (!state.contains("RUN") && !state.contains("START")) {
-               return;
-            }
+             // Attach the retained service owner before querying a fallible status API.
+             this.attachCallback(guest);
+             VmRuntimeService.monitor(guest);
+             String state = AvfGuest.state(guest);
+             if (!state.contains("RUN") && !state.contains("START")) {
+                return;
+             }
+             this.lifecycle.reconcile(guest, state, host.persistentUbuntuDiskFile().isFile());
 
             this.vmMayBeRunning = true;
             this.ubuntuFrameSession = true;
             host.selectUbuntu();
-            this.attachCallback(guest);
             activity.runOnUiThread(() -> {
                if (!host.destroyed() && !host.frameVisible() && !transition.visible()) {
                   host.beginRuntimeTransition(RuntimeTransition.Mode.DISPLAY_RECONNECT);
@@ -216,7 +221,8 @@ final class GuestVmSession {
             ? AvfGuest.UBUNTU_VM : DiagnosticVmConfig.WINDOWS_VM;
       String label = profile == GuestOs.UBUNTU ? "Linux" : "Windows";
       try {
-         Object vm = AvfGuest.find(activity, name);
+          Object vm = AvfGuest.UBUNTU_VM.equals(name) ? VmRuntimeService.runningVm() : null;
+          if (vm == null) vm = AvfGuest.find(activity, name);
          if (vm == null) {
             host.show("No running " + label.toLowerCase(Locale.ROOT) + " VM.");
             return;
@@ -230,8 +236,9 @@ final class GuestVmSession {
          AvfGuest.stop(vm);
          // The AVF callback owns terminal state and reboot routing.
          host.show(label + " VM stop requested.");
-      } catch (Exception error) {
-         host.show("Could not stop VM: " + rootMessage(error));
+       } catch (Exception error) {
+          Log.w("UAVF-lifecycle", "Stop request failed; VM ownership retained", error);
+          host.show("Could not stop VM: " + rootMessage(error));
       }
    }
 
@@ -241,41 +248,63 @@ final class GuestVmSession {
          if (lifecycle.state() == VmLifecycle.State.STOPPING) {
             throw new java.util.concurrent.CancellationException("Ubuntu launch cancelled");
          }
-         this.userRequestedVmStop = false;
-         this.attachCallback(vm);
-         this.attachUbuntuConsole(vm,consoleLog);
-         this.vmMayBeRunning = true;
-         this.ubuntuFrameSession = true;
-         try {
-            AvfGuest.run(vm);
-         } catch (Exception failure) {
-            this.vmMayBeRunning = false;
-            this.ubuntuFrameSession = false;
-            throw failure;
-         }
+          this.userRequestedVmStop = false;
+          this.attachCallback(vm);
+          this.vmMayBeRunning = true;
+          this.ubuntuFrameSession = true;
+          try {
+             this.attachUbuntuConsole(vm,consoleLog);
+             AvfGuest.run(vm);
+          } catch (Exception failure) {
+             Log.e("UAVF-lifecycle", "Ubuntu VM run() failed", failure);
+             throw failure;
+          } finally {
+             VmRuntimeService.monitor(vm);
+          }
          return vm;
       }
    }
 
-   void attachCallback(Object vm) throws Exception {
-      this.lifecycle.attach(vm);
-      this.transition.event("Virtual machine created", "AVF VM handle", SystemClock.elapsedRealtime());
-      AvfGuest.observe(vm, ForkJoinPool.commonPool(),
-            reason -> this.onGuestStopped(vm, reason), detail -> this.onGuestError(vm, detail));
-      activity.runOnUiThread(() -> {
-         if (host.destroyed() || !this.lifecycle.owns(vm)) return;
-         try {
-            VmRuntimeService.keepAlive(activity, vm);
-         } catch (Exception error) {
-            Log.w("U-AVF-runtime", "Foreground runtime could not start", error);
-         }
-      });
-   }
+    void attachCallback(Object vm) throws Exception {
+       this.lifecycle.attach(vm);
+       this.transition.event("Virtual machine created", "AVF VM handle", SystemClock.elapsedRealtime());
+       // AVF's service callback must not keep a destroyed Activity alive. The
+       // plain lifecycle model still receives errors/stops if its UI was collected.
+       WeakReference<GuestVmSession> observer = new WeakReference<>(this);
+       VmLifecycle model = lifecycle;
+       VmRuntimeService.observe(activity, vm,
+             reason -> {
+                GuestVmSession session = observer.get();
+                if (session != null) session.onGuestStopped(vm, reason);
+                else model.stopped(vm, reason);
+             }, detail -> {
+                GuestVmSession session = observer.get();
+                if (session != null) session.onGuestError(vm, detail);
+                else model.failed(vm, detail);
+             });
+    }
 
-   private void onGuestStopped(Object vm, String reason) {
-      if (host.destroyed() || !this.lifecycle.stopped(vm, reason)) return;
-      VmRuntimeService.ended(activity, vm);
-      String evidence = "AVF onStopped: " + reason;
+    private void onGuestStopped(Object vm, String reason) {
+       if (!this.lifecycle.stopped(vm, reason)) return;
+       if (host.destroyed()) {
+          vmMayBeRunning=false;
+          ubuntuFrameSession=false;
+          return;
+       }
+       // DISPLAY_RECONNECT/recreation can clear these UI events. Their absence
+       // cannot establish that Linux failed to boot during this VM's lifetime.
+       boolean bootEvidenceUnavailable = ubuntuFrameSession && !userRequestedVmStop && !rebootRequested
+             && !transition.events().containsKey("Linux kernel")
+             && !"STOP_REASON_REBOOT".equals(reason);
+       boolean unknownCause = reason.startsWith("AVF_STATUS_");
+       String stopNotice = unknownCause ? "VM stopped; AVF stop cause is unknown." : "VM stopped.";
+       if (bootEvidenceUnavailable)
+          stopNotice += " Linux boot evidence is unavailable for this display session; check the VM console log.";
+       recordUbuntuTerminal("VM_TERMINAL reason=" + reason + " cause="
+             + (unknownCause ? "unknown" : reason) + " bootEvidence="
+             + (bootEvidenceUnavailable ? "unavailable" : "not_assessed"));
+       String evidence = unknownCause ? "AVF status confirmed exit; stop cause unknown: " + reason
+             : "AVF onStopped: " + reason;
       this.transition.event("VM stopped", evidence, SystemClock.elapsedRealtime());
       Log.i("U-AVF-lifecycle", "Stopped: " + reason);
       host.disconnectGuestControls("Disconnected: " + reason);
@@ -331,21 +360,31 @@ final class GuestVmSession {
             host.showStoppedWorkspace(temporary);
          }, 450);
       });
-      host.show("VM stopped.");
+       host.show(stopNotice);
    }
 
-   private void onGuestError(Object vm, String detail) {
-      if (host.destroyed() || !this.lifecycle.failed(vm, detail)) return;
+    private void onGuestError(Object vm, String detail) {
+       if (!this.lifecycle.failed(vm, detail)) return;
+       recordUbuntuTerminal("VM_ERROR detail=" + detail);
+       if (host.destroyed()) return;
       this.transition.failure(detail, SystemClock.elapsedRealtime());
       host.disconnectGuestControls("Disconnected: VM error");
-      this.clearGuestRuntime();
-      activity.runOnUiThread(() -> {
-         host.hideStoppedGuestControls();
-         boolean temporary = activity.getPreferences(0).getBoolean("linux_current_boot_temporary", false);
-         host.showStoppedWorkspace(temporary);
-         host.refreshTransition();
-      });
-      host.show("VM error: " + detail);
+       activity.runOnUiThread(() -> {
+          host.refreshTransition();
+       });
+       host.show("VM error: " + detail + ". Waiting for AVF to confirm the VM stopped.");
+   }
+
+   private void recordUbuntuTerminal(String detail) {
+      Log.e("UAVF-lifecycle", detail);
+      File reports = activity.getExternalFilesDir(null);
+      if (reports == null) reports = activity.getFilesDir();
+      try (var output = new java.io.FileOutputStream(new File(reports, "ubuntu-vm-launch-diagnostics.txt"), true)) {
+         output.write(("elapsedRealtimeMs=" + SystemClock.elapsedRealtime() + " stage=" + detail
+               .replace('\n', ' ').replace('\r', ' ') + "\n").getBytes(StandardCharsets.UTF_8));
+      } catch (Exception error) {
+         Log.w("UAVF-lifecycle", "Cannot append VM terminal diagnostics", error);
+      }
    }
 
    private void attachUbuntuConsole(Object vm,String filename) throws Exception {
