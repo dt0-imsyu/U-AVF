@@ -11,7 +11,7 @@
 
 U-AVF runs **Ubuntu Desktop** and **Windows 11 ARM64 (experimental)** on Android tablets without root, using the Android Virtualization Framework (AVF).
 
-Development and testing use a **Samsung Galaxy Tab S11 (One UI 8.5/9)** with a **MediaTek** chipset. U-AVF may also work on other devices with **Mali graphics**, including some Google Tensor devices. Both Ubuntu and Windows can be installed on the same device.
+U-AVF is being developed for **MediaTek chipsets** and tested on the **Samsung Galaxy Tab S11 (One UI 8.5/9)**. It may also work on other devices with **Mali graphics**, including some Google Tensor devices, but compatibility is not guaranteed. Both Ubuntu and Windows can be installed on the same device.
 
 ### Getting started
 
@@ -94,7 +94,7 @@ See [android-app/README.md](https://github.com/dt0-imsyu/U-AVF/blob/main/android
 
 U-AVF запускает **Ubuntu Desktop** и **Windows 11 ARM64 (экспериментально)** на Android-планшете без root, используя Android Virtualization Framework (AVF).
 
-Разработка и тестирование ведутся на **Samsung Galaxy Tab S11 (One UI 8.5/9)** с чипом **MediaTek**. U-AVF также может работать на других устройствах с **графикой Mali**, включая некоторые модели на Google Tensor. Ubuntu и Windows можно установить одновременно.
+U-AVF разрабатывается под чипы **MediaTek** и тестируется на **Samsung Galaxy Tab S11 (One UI 8.5/9)**. Он также может работать на других устройствах с **графикой Mali**, включая некоторые устройства на Google Tensor, но совместимость не гарантируется. Ubuntu и Windows можно установить одновременно.
 
 ### Первый запуск
 
