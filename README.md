@@ -1,4 +1,4 @@
-# U-AVF
+# U-AVF - Your own VM's on Android.
 
 [Releases](https://github.com/dt0-imsyu/U-AVF/releases) · [Report a bug / Сообщить об ошибке](https://github.com/dt0-imsyu/U-AVF/issues)
 
