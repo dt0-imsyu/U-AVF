@@ -16,7 +16,7 @@ final class AvfCapabilities {
     private static final String AVF = "android.system.virtualmachine.";
     private static final String BINDER = "android.system.virtualizationservice.";
 
-    enum Kind { MISSING_CLASS, MISSING_METHOD, SIGNATURE_MISMATCH, DENIED, INVOCATION, LINKAGE }
+    enum Kind { MISSING_CLASS, MISSING_METHOD, SIGNATURE_MISMATCH, DENIED, INVOCATION, LINKAGE, SERVICE_UNAVAILABLE }
 
     static final class Failure extends ReflectiveOperationException {
         final Kind kind;
@@ -24,6 +24,7 @@ final class AvfCapabilities {
         final String member;
         final String signature;
         final String overloads;
+        boolean targetInvoked;
 
         Failure(Kind kind, String operation, Throwable cause) {
             this(kind, operation, cause, "", "", "", "");
@@ -70,11 +71,11 @@ final class AvfCapabilities {
             // Discovery must not initialize framework classes or contact Binder services.
             return Class.forName(name, false, loader);
         } catch (ClassNotFoundException error) {
-            throw new Failure(Kind.MISSING_CLASS, name, error);
+            throw new Failure(Kind.MISSING_CLASS, name, error, name, "loadClass", "()", "");
         } catch (SecurityException error) {
-            throw new Failure(Kind.DENIED, name, error);
+            throw new Failure(Kind.DENIED, name, error, name, "loadClass", "()", "");
         } catch (LinkageError error) {
-            throw new Failure(Kind.LINKAGE, name, error);
+            throw new Failure(Kind.LINKAGE, name, error, name, "loadClass", "()", "");
         }
     }
 
@@ -102,22 +103,15 @@ final class AvfCapabilities {
     static Method declaredMethod(Class<?> owner, String name, Class<?>... parameters)
             throws ReflectiveOperationException {
         try {
-            try {
-                Method result = owner.getDeclaredMethod(name, parameters);
-                result.setAccessible(true);
-                return result;
-            } catch (NoSuchMethodException absent) {
-                for (Method candidate : owner.getDeclaredMethods()) {
-                    if (candidate.getName().equals(name)) {
-                        throw new Failure(Kind.SIGNATURE_MISMATCH, owner.getName() + "." + name, absent);
-                    }
-                }
-                throw absent;
-            }
+            Method result = owner.getDeclaredMethod(name, parameters);
+            result.setAccessible(true);
+            return result;
+        } catch (NoSuchMethodException absent) {
+            throw methodFailure(Kind.MISSING_METHOD, owner, name, parameters, absent);
         } catch (RuntimeException denied) {
-            throw new Failure(Kind.DENIED, owner.getName() + "." + name, denied);
+            throw methodFailure(Kind.DENIED, owner, name, parameters, denied);
         } catch (LinkageError error) {
-            throw new Failure(Kind.LINKAGE, owner.getName() + "." + name, error);
+            throw methodFailure(Kind.LINKAGE, owner, name, parameters, error);
         }
     }
 
@@ -125,12 +119,41 @@ final class AvfCapabilities {
         try {
             return owner.getConstructor(parameters);
         } catch (NoSuchMethodException error) {
-            throw new Failure(Kind.SIGNATURE_MISMATCH, owner.getName() + " constructor", error);
+            throw constructorFailure(Kind.SIGNATURE_MISMATCH, owner, parameters, error);
         } catch (SecurityException error) {
-            throw new Failure(Kind.DENIED, owner.getName() + " constructor", error);
+            throw constructorFailure(Kind.DENIED, owner, parameters, error);
         } catch (LinkageError error) {
-            throw new Failure(Kind.LINKAGE, owner.getName() + " constructor", error);
+            throw constructorFailure(Kind.LINKAGE, owner, parameters, error);
         }
+    }
+
+    static Object construct(Class<?> owner, Class<?>[] parameters, Object... values) throws Failure {
+        Constructor<?> method = constructor(owner, parameters);
+        try {
+            return method.newInstance(values);
+        } catch (InvocationTargetException error) {
+            Throwable cause = error.getCause();
+            throw constructorFailure(cause instanceof SecurityException ? Kind.DENIED : Kind.INVOCATION,
+                    owner, parameters, cause);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            throw constructorFailure(error instanceof IllegalAccessException || error instanceof SecurityException
+                    ? Kind.DENIED : Kind.INVOCATION, owner, parameters, error);
+        } catch (LinkageError error) {
+            throw constructorFailure(Kind.LINKAGE, owner, parameters, error);
+        }
+    }
+
+    private static Failure constructorFailure(Kind kind, Class<?> owner, Class<?>[] parameters, Throwable cause) {
+        String available;
+        try {
+            available = Arrays.stream(owner.getConstructors()).map(c -> signature(c.getParameterTypes()))
+                    .distinct().sorted().collect(Collectors.joining(","));
+        } catch (SecurityException | LinkageError inaccessible) {
+            available = "<unavailable>";
+        }
+        String expected = signature(parameters);
+        return new Failure(kind, owner.getName() + ".<init>" + expected, cause,
+                owner.getName(), "<init>", expected, available);
     }
 
     static Field field(Class<?> owner, String name, boolean declared) throws Failure {
@@ -237,8 +260,10 @@ final class AvfCapabilities {
             return method.invoke(target, values);
         } catch (InvocationTargetException error) {
             Throwable cause = error.getCause();
-            throw methodFailure(cause instanceof SecurityException ? Kind.DENIED : Kind.INVOCATION,
+            Failure failure = methodFailure(cause instanceof SecurityException ? Kind.DENIED : Kind.INVOCATION,
                     method.getDeclaringClass(), method.getName(), parameters, cause);
+            failure.targetInvoked = true;
+            throw failure;
         } catch (IllegalAccessException | SecurityException error) {
             throw methodFailure(Kind.DENIED, method.getDeclaringClass(), method.getName(), parameters, error);
         } catch (IllegalArgumentException error) {
@@ -478,7 +503,7 @@ final class AvfCapabilities {
         String builder = config + "$Builder";
         d.check(image + " constructor", () -> constructor(d.load(image)));
         d.check(builder + " constructor", () -> constructor(d.load(builder), d.load("android.content.Context")));
-        for (String name : new String[]{"setName", "setKernelPath"}) d.method(image, name, "java.lang.String");
+        d.method(image, "setKernelPath", "java.lang.String");
         d.returns(custom + "$Disk", "RWDisk", custom + "$Disk", "java.lang.String");
         d.method(image, "addDisk", custom + "$Disk");
         d.returns(image, "build", custom);
@@ -490,8 +515,6 @@ final class AvfCapabilities {
             String manager = AVF + "VirtualMachineManager";
             String vm = AVF + "VirtualMachine";
             d.returns(manager, "create", vm, "java.lang.String", config);
-            d.returns(manager, "get", vm, "java.lang.String");
-            d.returns(manager, "delete", "void", "java.lang.String");
         } else {
             d.check(config + ".toVsRawConfig", () -> {
                 Method raw = declaredMethod(d.load(config), "toVsRawConfig");

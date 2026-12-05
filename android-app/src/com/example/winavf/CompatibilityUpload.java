@@ -105,12 +105,13 @@ final class CompatibilityUpload {
             if(fields.has(name))payload.put(name,fields.get(name));
         if (usesShortDevicePath && fields.has("failureCodes")) payload.put("failureCodes", fields.get("failureCodes"));
         if (usesShortDevicePath && fields.has("failureContext")) payload.put("failureContext", fields.get("failureContext"));
+        if (usesShortDevicePath && fields.has("avfApiFailure"))
+            payload.put("avfApiFailure", fields.get("avfApiFailure"));
         JSONObject snapshot = usesShortDevicePath ? fields.optJSONObject("avfSnapshot") : null;
         JSONObject snapshotWrite = null;
         if (snapshot != null) {
             String hash = snapshot.getString("hash");
             payload.put("avfSnapshotHash", value(hash));
-            if (fields.has("avfApiFailure")) payload.put("avfApiFailure", fields.get("avfApiFailure"));
             var snapshotFields = new JSONObject().put("hash", value(hash)).put("owner", value(uid))
                     .put("jarSha256", value(snapshot.getString("jarSha256")))
                     .put("moduleVersion", value(snapshot.getString("moduleVersion")))
@@ -186,8 +187,18 @@ final class CompatibilityUpload {
         return new Auth(auth, uid, token);
     }
 
+    static JSONObject apiFailureFields(AvfAttemptFailure failure) throws Exception {
+        var api = new JSONObject();
+        if (failure != null) for (var field : failure.fields().entrySet()) {
+            Object data = field.getValue();
+            api.put(field.getKey(), data instanceof Boolean
+                    ? new JSONObject().put("booleanValue", data) : value((String) data));
+        }
+        return api;
+    }
+
     static synchronized void sendRuntimeIncident(Context context, String reportId, String guest,
-                                                 String operation, String detail) throws Exception {
+                                                 String operation, String detail, AvfAttemptFailure failure) throws Exception {
         if (com.example.winavf.runtime.RuntimeTransition.isStorageFailure(detail)) return;
         Auth identity = authenticate(context);
         String manufacturer = slug(android.os.Build.MANUFACTURER, 48);
@@ -199,12 +210,14 @@ final class CompatibilityUpload {
                 !linked || identity.preferences().getBoolean(LATEST_SHARED_RUN + "_direct", false));
         if (linked) device += "/runs/" + latest;
         String report = device + "/errors/" + reportId;
-        String kind = incidentKind(detail);
+        var api = apiFailureFields(failure);
+        String kind = api.length() > 0 ? "AVF_RUNTIME" : incidentKind(detail);
         JSONObject payload = new JSONObject().put("consent", new JSONObject().put("booleanValue", true))
                 .put("owner", value(uid)).put("reportId", value(reportId))
                 .put("guest", value(guest)).put("operation", value(operation))
                 .put("kind", value(kind)).put("appVersion", value(CompatibilityAudit.appVersion(context)))
                 .put("androidApi", integer(android.os.Build.VERSION.SDK_INT));
+        if (api.length() > 0) payload.put("avfApiFailure", map(api));
         if ("KD_MEMORY_REPLY".equals(kind)) {
             var status = java.util.regex.Pattern.compile("\\bstatus 0x([a-f0-9]{8})\\b").matcher(detail);
             if (status.find()) payload.put("status", value(status.group(1)));

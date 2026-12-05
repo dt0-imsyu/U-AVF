@@ -60,8 +60,8 @@ final class AvfCompatibilityProbe {
     private boolean cleanupSafe = true;
     private DiagnosticRun diagnostics = new DiagnosticRun();
     private long requestedMemory;
-    private AvfCapabilities.Failure apiFailure;
-    AvfCapabilities.Failure apiFailure() { return apiFailure; }
+    private AvfAttemptFailure apiFailure;
+    AvfAttemptFailure apiFailure() { return apiFailure; }
     private long verifiedRequestedMemory;
     private boolean directKernel;
     private File directKernelFile, directInitrdFile;
@@ -103,14 +103,18 @@ final class AvfCompatibilityProbe {
         this.progress = progress;
     }
 
-    Result run() {
-        return run(false);
+    Result run(Object manager) {
+        return run(false, manager);
     }
 
     long requestedMemoryBytes() { return verifiedRequestedMemory; }
 
     /** Opt-in localization only. Its result never replaces the UEFI product-path result. */
     Result run(boolean enableDirectKernelLocalization) {
+        return run(enableDirectKernelLocalization, null);
+    }
+
+    private Result run(boolean enableDirectKernelLocalization, Object manager) {
         verifiedRequestedMemory = 0;
         Result result = null;
         StringBuilder attempts = new StringBuilder();
@@ -118,7 +122,7 @@ final class AvfCompatibilityProbe {
         try {
             memoryAttempts = configuredMemoryAttempts();
         } catch (Exception error) {
-            diagnostics.record(Stage.VM_CREATE, Status.FAIL, "INVALID_PROBE_MANIFEST",
+            diagnostics.record(Stage.VM_CONFIG, Status.FAIL, "INVALID_PROBE_MANIFEST",
                     description(error));
             return new Result(CompatibilityStatus.INSUFFICIENT_DATA, false, false,
                     false, false, false, 0, description(error), diagnostics);
@@ -127,7 +131,7 @@ final class AvfCompatibilityProbe {
             diagnostics = new DiagnosticRun(java.time.Instant.now(), progress);
             synchronized (console) { console.setLength(0); }
             requestedMemory = memory;
-            result = attempt();
+            result = attempt(manager);
             // Unobserved stages must name the stage that blocked them, otherwise
             // a chain that stopped at UEFI looks like an unexplained failure of
             // every later subsystem.
@@ -137,7 +141,7 @@ final class AvfCompatibilityProbe {
                     .append(result.diagnostics().report());
             // Retry only after a failed boot and positively confirmed termination/deletion.
             // Guest-test failures are not memory failures and must not be hidden by a retry.
-            if (!cleanupSafe || result.booted() || result.status() == CompatibilityStatus.INCOMPATIBLE
+            if (!cleanupSafe || !result.created() || result.booted() || result.status() == CompatibilityStatus.INCOMPATIBLE
                     || Thread.currentThread().isInterrupted())
                 break;
         }
@@ -180,32 +184,22 @@ final class AvfCompatibilityProbe {
                 throw new IOException("Probe RAM must be 512..4096 MiB, MiB aligned.");
     }
 
-    private Result attempt() {
-        Object manager = null;
+    private Result attempt(Object manager) {
         Object vm = null;
         File directory = null;
         InputStream serial = null;
         boolean created = false, booted = false, memory = false, storage = false, vsock = false;
         boolean creationAttempted = false;
+        Stage failureStage = Stage.ANDROID_AVF;
+        apiFailure = null;
         long bytes = 0;
         String details = "Core guest memory, disposable storage and vsock checks passed; "
                 + "see per-stage evidence. Unobserved firmware, recovery and graphics phases are NOT_TESTED.";
         CompatibilityStatus status = CompatibilityStatus.INSUFFICIENT_DATA;
         try {
-            Class<?> managerType = Class.forName("android.system.virtualmachine.VirtualMachineManager");
-            manager = context.getSystemService(managerType);
-            if (manager == null)
-                throw new IOException("Android did not provide a virtualization manager.");
-            int capabilities = (int)invoke(manager, "getCapabilities");
-            int nonProtected = managerType.getField("CAPABILITY_NON_PROTECTED_VM").getInt(null);
-            if ((capabilities & nonProtected) == 0) {
-                diagnostics.record(Stage.ANDROID_AVF, Status.UNSUPPORTED, "NO_NON_PROTECTED_VM",
-                        "AVF reports no non-protected VM capability.");
-                return new Result(CompatibilityStatus.INCOMPATIBLE, false, false, false, false, false, 0,
-                        "AVF reports no non-protected VM capability.", diagnostics);
-            }
-            diagnostics.record(Stage.ANDROID_AVF, Status.PASS, "CAPABILITY_PRESENT",
-                    "Non-protected VM capability reported by Android.");
+            if (manager == null) manager = AvfConfigAdapter.manager(context);
+            diagnostics.record(Stage.ANDROID_AVF, Status.PASS, "MANAGER_AVAILABLE", "");
+            failureStage = Stage.VM_CONFIG;
 
             Object prior = invoke(manager, "get", String.class, VM_NAME);
             if (prior != null) {
@@ -250,20 +244,37 @@ final class AvfCompatibilityProbe {
                 file.getFD().sync();
             }
             Object config = configuration(wrapper, boot);
-            creationAttempted = true;
-            vm = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(manager.getClass(),
-                    "create", String.class, config.getClass()), manager, VM_NAME, config);
+            diagnostics.record(Stage.VM_CONFIG, Status.PASS, "VM_CONFIG_BUILT", "");
+            failureStage = Stage.VM_CREATE;
+            try {
+                vm = AvfConfigAdapter.create(manager, VM_NAME, config);
+                creationAttempted = true;
+            } catch (AvfCapabilities.Failure error) {
+                creationAttempted = error.targetInvoked;
+                throw error;
+            }
+            if (vm == null) throw new IOException("AVF create returned no VM");
             created = true;
             diagnostics.record(Stage.VM_CREATE, Status.PASS, "VM_CREATED",
                     "Disposable " + (directKernel ? "direct-kernel localization" : "UEFI")
                             + " probe created; requested memory=" + requestedMemory + " cpu=ONE_CPU.");
+            try {
+                Class<?> disk = AvfCapabilities.type(AvfConfigAdapter.imageType().getName() + "$Disk");
+                AvfConfigAdapter.readOnlyDisk(disk, boot);
+                diagnostics.record(Stage.ISO_RO_DISK, Status.PASS, "ISO_RO_FACTORY_RETURNED", "");
+            } catch (Exception error) {
+                diagnostics.record(Stage.ISO_RO_DISK, Status.UNSUPPORTED, "ISO_RO_FACTORY_UNAVAILABLE", description(error));
+            }
+            failureStage = Stage.LINUX_USERSPACE;
             try {
                 serial = (InputStream)invoke(vm, "getConsoleOutput");
                 if (serial == null) throw new IOException("AVF returned no UART output stream");
             } catch (Exception uartFailure) {
                 diagnostics.record(Stage.LINUX_USERSPACE, Status.UNSUPPORTED, "UART_UNAVAILABLE",
                         description(uartFailure));
+                failureStage = Stage.VM_START;
                 startGuest(vm);
+                failureStage = Stage.LINUX_USERSPACE;
                 throw uartFailure;
             }
             final InputStream reader = serial;
@@ -272,7 +283,9 @@ final class AvfCompatibilityProbe {
             consoleThread = thread;
             thread.setDaemon(true);
             thread.start();
+            failureStage = Stage.VM_START;
             startGuest(vm);
+            failureStage = Stage.LINUX_USERSPACE;
             long deadline = SystemClock.elapsedRealtime() + 95_000;
             long nextObservation = 0;
             var liveEvidence = new DiagnosticRun(java.time.Instant.now(), (stage, result) -> {
@@ -306,6 +319,7 @@ final class AvfCompatibilityProbe {
                         : "The compatibility kernel did not reach its init marker.");
             }
 
+            failureStage = Stage.VSOCK;
             ByteBuffer response;
             try {
                 response = exchange(vm, nonce, observed("UAVF_COMPAT_IO_V1"),
@@ -416,11 +430,14 @@ final class AvfCompatibilityProbe {
             status = booted && !observed("UAVF_COMPAT_MODULE_ERROR")
                     ? CompatibilityStatus.NEEDS_WORK : CompatibilityStatus.INSUFFICIENT_DATA;
             details = description(error);
-            if (error instanceof AvfCapabilities.Failure failure && apiFailure == null) apiFailure = failure;
-            if (!created) {
+            if (error instanceof AvfCapabilities.Failure failure)
+                apiFailure = new AvfAttemptFailure(failureStage, "LINUX", creationAttempted, failure);
+            if (failureStage == Stage.VM_CREATE && !creationAttempted) {
+                diagnostics.record(Stage.VM_CREATE, Status.NOT_TESTED, "CREATE_API_UNAVAILABLE", details);
+            } else if (!created) {
                 String code = error instanceof AvfCapabilities.Failure failure
                         ? failure.kind.name() : "CREATE_OR_CONFIGURATION_ERROR";
-                diagnostics.record(Stage.VM_CREATE, Status.FAIL, code, details);
+                diagnostics.record(failureStage, Status.FAIL, code, details);
             }
         } finally {
             try {
@@ -488,8 +505,7 @@ final class AvfCompatibilityProbe {
         AvfConfigAdapter.addDisk(custom, disk, boot, false);
 
         Object builder = AvfConfigAdapter.vmBuilder(context, requestedMemory, "CPU_TOPOLOGY_ONE_CPU");
-        AvfCapabilities.optional(builder, "setDebugLevel", int.class, 1);
-        AvfCapabilities.optional(builder, "setVmOutputCaptured", boolean.class, true);
+        AvfConfigAdapter.configureConsoleCapture(builder, false);
         AvfConfigAdapter.configureUart(builder);
         invoke(builder, "setCustomImageConfig", image, invoke(custom, "build"));
         return invoke(builder, "build");
@@ -887,8 +903,9 @@ final class AvfCompatibilityProbe {
     private void startGuest(Object vm) throws Exception {
         try {
             invoke(vm, "run");
+            diagnostics.record(Stage.VM_START, Status.PASS, "VM_START_RETURNED", "");
         } catch (Exception error) {
-            diagnostics.record(Stage.LINUX_KERNEL, Status.FAIL, "AVF_START_FAILED", description(error));
+            diagnostics.record(Stage.VM_START, Status.FAIL, "AVF_START_FAILED", description(error));
             throw error;
         }
     }

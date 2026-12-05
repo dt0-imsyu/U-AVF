@@ -148,7 +148,7 @@ service cloud.firestore {
     function v3Stages(data) {
       return data is map
         && data.keys().hasOnly(['host','create','boot','vsock','memory','storage','share','network','gpu',
-          'android_avf','vm_create','cpu','uboot','uefi','fdt','pci','virtio_block','gpt_esp','efi_loader',
+          'android_avf','vm_config','vm_create','vm_start','iso_ro_disk','cpu','uboot','uefi','fdt','pci','virtio_block','gpt_esp','efi_loader',
           'linux_kernel','linux_userspace','shutdown','restart','lifecycle_recovery','virtual_display',
           'software_desktop','virgl','mavk','windows_boot','audio_transport','input_transport','llvmpipe',
           'h264_transport','softpipe'])
@@ -236,7 +236,7 @@ service cloud.firestore {
     }
     function validRuntimeIncident(data, owner, reportId) {
       let required = ['consent','owner','reportId','submittedAt','guest','operation','kind','appVersion','androidApi'];
-      return data.keys().hasAll(required) && data.keys().hasOnly(required.concat(['status']))
+      return data.keys().hasAll(required) && data.keys().hasOnly(required.concat(['status','avfApiFailure']))
         && data.consent == true && data.owner == owner && data.reportId == reportId
         && reportId.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[0-9]{3}_[a-f0-9]{12}$')
         && data.submittedAt == request.time && data.guest in ['WINDOWS','UBUNTU']
@@ -244,6 +244,9 @@ service cloud.firestore {
         && data.kind in ['KD_MEMORY_REPLY','DISPLAY_CONNECTION','AVF_RUNTIME','GUEST_RUNTIME']
         && data.appVersion is string && data.appVersion.size() > 0 && data.appVersion.size() <= 64
         && data.androidApi is int && data.androidApi >= 36 && data.androidApi <= 100
+        && (!('avfApiFailure' in data) || (data.kind == 'AVF_RUNTIME'
+          && data.guest == 'WINDOWS' && data.avfApiFailure.guest == 'WINDOWS'
+          && validAvfApiFailure(data.avfApiFailure)))
         && (!('status' in data) || (data.kind == 'KD_MEMORY_REPLY' && data.status is string
           && data.status.matches('^[a-f0-9]{8}$')));
     }
@@ -271,19 +274,26 @@ service cloud.firestore {
       return value is string && value.matches('^[a-f0-9]{64}$');
     }
     function validRunSnapshot(data) {
-      return (!('avfSnapshotHash' in data) && !('avfApiFailure' in data))
-        || ('avfSnapshotHash' in data && sha256(data.avfSnapshotHash)
-          && existsAfter(/databases/$(database)/documents/avf_api_snapshots/$(data.avfSnapshotHash)/installations/$(request.auth.uid))
-          && (!('avfApiFailure' in data) || validAvfApiFailure(data.avfApiFailure)));
+      return (!('avfSnapshotHash' in data) || (sha256(data.avfSnapshotHash)
+          && existsAfter(/databases/$(database)/documents/avf_api_snapshots/$(data.avfSnapshotHash)/installations/$(request.auth.uid))))
+        && (!('avfApiFailure' in data) || (validAvfApiFailure(data.avfApiFailure)
+          && (data.avfApiFailure.get('createAttempted', true)
+            || data.stages.get('vm_create','not_tested') == 'not_tested')));
     }
     function validAvfApiFailure(data) {
       let fields = ['class','method','signature','overloads','exception'];
-      return data is map && data.keys().hasAll(fields) && data.keys().hasOnly(fields)
+      let attempt = ['stage','guest','reason','createAttempted'];
+      return data is map && data.keys().hasAll(fields) && data.keys().hasOnly(fields.concat(attempt))
         && data['class'] is string && data['class'].matches('^android[.]system[.]virtual(machine|izationservice)[.][A-Za-z0-9.$]{1,100}$')
-        && data.method is string && data.method.matches('^[A-Za-z0-9_$]{1,64}$')
+        && data.method is string && data.method.matches('^([A-Za-z0-9_$]{1,64}|<init>)$')
         && data.signature is string && data.signature.size() <= 512
         && data.overloads is string && data.overloads.size() <= 2048
-        && data.exception is string && data.exception.matches('^[A-Za-z0-9.$]{1,128}$');
+        && data.exception is string && data.exception.matches('^[A-Za-z0-9.$]{0,128}$')
+        && (!data.keys().hasAny(attempt) || (data.keys().hasAll(attempt)
+          && data.stage in ['android_avf','vm_config','vm_create','vm_start','linux_userspace','vsock']
+          && data.guest in ['LINUX','WINDOWS']
+          && data.reason in ['MISSING_CLASS','MISSING_METHOD','SIGNATURE_MISMATCH','DENIED','INVOCATION','LINKAGE','SERVICE_UNAVAILABLE']
+          && data.createAttempted is bool));
     }
     function validAvfSnapshot(data, hash, owner) {
       let fields = ['hash','owner','jarSha256','moduleVersion','inventory'];

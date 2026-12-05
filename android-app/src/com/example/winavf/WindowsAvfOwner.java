@@ -17,7 +17,7 @@ final class WindowsAvfOwner {
     private final Object serviceHolder;
     private final Object service;
     private final Object parcel;
-    private final Method create;
+    private final Class<?> parcelType;
     private Binder lifecycleCallback;
 
     static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
@@ -49,7 +49,7 @@ final class WindowsAvfOwner {
     }
 
     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
-        Class<?> parcelType = AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineConfig");
+        parcelType = AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineConfig");
         parcel = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(parcelType, "rawConfig", raw.getClass()), null, raw);
         Class<?> owner = AvfCapabilities.type("android.system.virtualmachine.VirtualizationService");
         Method instance = AvfCapabilities.declaredMethod(owner, "getInstance");
@@ -57,13 +57,13 @@ final class WindowsAvfOwner {
         Method binder = AvfCapabilities.declaredMethod(owner, "getBinder");
         service = AvfCapabilities.invoke(binder, serviceHolder);
 
-        Class<?> serviceApi = AvfCapabilities.type("android.system.virtualizationservice.IVirtualizationService");
-        create = AvfCapabilities.requiredMethod(serviceApi, "createVm", parcelType, ParcelFileDescriptor.class,
-                ParcelFileDescriptor.class, ParcelFileDescriptor.class, ParcelFileDescriptor.class);
     }
 
     Object create(ParcelFileDescriptor serialOut, ParcelFileDescriptor serialIn,
                   ParcelFileDescriptor log) throws ReflectiveOperationException {
+        Class<?> serviceApi = AvfCapabilities.type("android.system.virtualizationservice.IVirtualizationService");
+        var create = AvfCapabilities.requiredMethod(serviceApi, "createVm", parcelType, ParcelFileDescriptor.class,
+                ParcelFileDescriptor.class, ParcelFileDescriptor.class, ParcelFileDescriptor.class);
         return AvfCapabilities.invoke(create, service, parcel, serialOut, serialIn, log, null);
     }
 

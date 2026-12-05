@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-UAVF-1.0
 package com.example.winavf;
 
+import com.example.winavf.diagnostics.DiagnosticRun.Stage;
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
@@ -52,6 +53,8 @@ final class WindowsSetupRuntime {
     private boolean observingDeath;
     private int deadPolls;
     private WindowsAvfOwner avf;
+    private volatile AvfAttemptFailure avfFailure;
+    AvfAttemptFailure avfFailure() { return avfFailure; }
     private WindowsKdUart transport;
     private Object vm;
     private volatile Object retainedAfterStopFailure;
@@ -101,6 +104,8 @@ final class WindowsSetupRuntime {
         ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(
                 task -> new Thread(task, "U-AVF-Windows-Setup-monitor"));
         Path recoveryStaging = null;
+        var avfStage = Stage.VM_CONFIG;
+        boolean createCalled = false;
         try {
             File disk = WindowsSetupDisk.workspace(context).toFile();
             if (!Files.isRegularFile(disk.toPath(), LinkOption.NOFOLLOW_LINKS)) {
@@ -167,7 +172,9 @@ final class WindowsSetupRuntime {
                         }
                     }
                     transport = uart;
+                    avfStage = Stage.VM_CREATE;
                     vm = uart.createVm(avf);
+                    createCalled = true;
                     try {
                         avf.observeDeath(vm, reason -> {
                             deathReason = reason;
@@ -178,6 +185,7 @@ final class WindowsSetupRuntime {
                     } catch (ReflectiveOperationException | RuntimeException | LinkageError absent) {
                         Log.w(TAG, "Windows AVF death callback unavailable", absent);
                     }
+                    avfStage = Stage.VM_START;
                     avf.start(vm);
                     phase = Phase.BOOTING;
                 }
@@ -197,7 +205,14 @@ final class WindowsSetupRuntime {
             boolean unexpected;
             synchronized (this) {
                 unexpected = !stopRequested && !exited && error.isEmpty();
-                if (unexpected) error = rootMessage(failure);
+                if (unexpected) {
+                    if (failure instanceof AvfCapabilities.Failure api) {
+                        avfFailure = new AvfAttemptFailure(avfStage, "WINDOWS", createCalled
+                                || (avfStage == Stage.VM_CREATE
+                                && api.targetInvoked), api);
+                    }
+                    error = rootMessage(failure);
+                }
             }
             if (unexpected) Log.w(TAG, "Windows Setup owner exited", failure);
         } finally {

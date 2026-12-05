@@ -15,7 +15,7 @@ final class AvfGuest {
     private static final String FRAMEWORK = "android.system.virtualmachine.";
 
     static Object replaceStopped(Context context, String name, Object config) throws Exception {
-        Object manager = manager(context);
+        Object manager = AvfConfigAdapter.manager(context);
         synchronized (AvfGuest.class) {
             Object previous = manager.getClass().getMethod("get", String.class).invoke(manager, name);
             if (previous != null) {
@@ -24,17 +24,17 @@ final class AvfGuest {
                 }
                 manager.getClass().getMethod("delete", String.class).invoke(manager, name);
             }
-            return manager.getClass().getMethod("create", String.class, config.getClass()).invoke(manager, name, config);
+            return AvfConfigAdapter.create(manager, name, config);
         }
     }
 
     static Object find(Context context, String name) throws Exception {
-        Object manager = manager(context);
+        Object manager = AvfConfigAdapter.manager(context);
         return manager.getClass().getMethod("get", String.class).invoke(manager, name);
     }
 
     static void removeStopped(Context context, String name) throws Exception {
-        Object manager = manager(context);
+        Object manager = AvfConfigAdapter.manager(context);
         synchronized (AvfGuest.class) {
             Object vm = manager.getClass().getMethod("get", String.class).invoke(manager, name);
             if (vm == null) return;
@@ -52,12 +52,6 @@ final class AvfGuest {
         }
     }
 
-    private static Object manager(Context context) throws Exception {
-        Object manager = context.getSystemService(Class.forName(FRAMEWORK + "VirtualMachineManager"));
-        if (manager == null) throw new IllegalStateException("AVF virtual machine service unavailable");
-        return manager;
-    }
-
     static String state(Object vm) throws Exception {
         Class<?> type = vm.getClass();
         int status = ((Number) type.getMethod("getStatus").invoke(vm)).intValue();
@@ -72,7 +66,7 @@ final class AvfGuest {
     }
 
     static void run(Object vm) throws Exception {
-        vm.getClass().getMethod("run").invoke(vm);
+        AvfCapabilities.required(vm, "run");
     }
 
     static void stop(Object vm) throws Exception {

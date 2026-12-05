@@ -1,8 +1,6 @@
-# U-AVF 1.2.6
+# U-AVF
 
 [Releases](https://github.com/dt0-imsyu/U-AVF/releases) · [Report a bug / Сообщить об ошибке](https://github.com/dt0-imsyu/U-AVF/issues)
-
-[What's new in 1.2.5 / Что нового в 1.2.5](docs/release-preparation/RELEASE_1.2.5.md)
 
 <img src="docs/screenshots/home.jpg" alt="U-AVF home screen with Ubuntu and Windows workspaces" width="100%">
 

@@ -17,6 +17,18 @@ public final class AvfCapabilitiesTest {
         public void required(boolean enabled) {}
     }
 
+    public static class ConsoleWithoutDebugLevel {
+        boolean output;
+        boolean input;
+        public void setVmOutputCaptured(boolean enabled) { output = enabled; }
+        public void setVmConsoleInputSupported(boolean enabled) { input = enabled; }
+    }
+
+    public static final class ConsoleWithDebugLevel extends ConsoleWithoutDebugLevel {
+        int debugLevel;
+        public void setDebugLevel(int level) { debugLevel = level; }
+    }
+
     public static final class InputArrays {
         public String[] inputDevices;
         public final String[] immutable = {};
@@ -60,6 +72,13 @@ public final class AvfCapabilitiesTest {
     public static void main(String[] arguments) throws Exception {
         Builder builder = new Builder();
         check(!AvfCapabilities.optional(new Absent(), "setOsName", String.class, "x"), "absent optional");
+        var limitedConsole = new ConsoleWithoutDebugLevel();
+        AvfConfigAdapter.configureConsoleCapture(limitedConsole, true);
+        check(!limitedConsole.output && !limitedConsole.input, "capture requires a callable debug setter");
+        var fullConsole = new ConsoleWithDebugLevel();
+        AvfConfigAdapter.configureConsoleCapture(fullConsole, true);
+        check(fullConsole.debugLevel == 1 && fullConsole.output && fullConsole.input,
+                "available debug setter preserves Ubuntu console capture");
         check(!AvfCapabilities.clearRawInputDevices(new Absent()), "absent inputDevices keeps raw defaults");
         check(AvfCapabilities.optionalPublicArray(InputArrays.class, "inputDevices", String.class.getName()) != null,
                 "visible matching inputDevices");
@@ -96,8 +115,13 @@ public final class AvfCapabilitiesTest {
                 () -> AvfCapabilities.required(builder, "number", long.class, Integer.valueOf(1)));
         AvfCapabilities.required(builder, "number", long.class, 1L);
         check(Long.valueOf(1).equals(builder.last), "no unsafe numeric widening");
-        failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
+        var constructor = failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
                 () -> AvfCapabilities.constructor(Builder.class, String.class));
+        check(constructor.owner.equals(Builder.class.getName()) && constructor.member.equals("<init>")
+                && constructor.signature.equals("(java.lang.String)") && constructor.overloads.contains("()"),
+                "constructor identity and visible signatures retained");
+        check(invocation.targetInvoked && !constructor.targetInvoked,
+                "reflection failure and invoked method failure remain distinguishable");
         failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
                 () -> AvfCapabilities.field(Builder.class, "MISSING", false));
         failure(AvfCapabilities.Kind.DENIED,

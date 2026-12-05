@@ -14,7 +14,7 @@ public final class CompatibilityChecks {
             "U-Boot", "UEFI", "FDT", "PCI Host Bridge", "Virtio block", "GPT / ESP",
             "EFI loader", "CPU", "Linux userspace", "Shutdown", "Restart",
             "Lifecycle recovery", "Virtual display", "Software desktop", "VirGL", "Mavk", "Windows",
-            "Интерфейсы AVF", "Передача звука", "Передача ввода", "llvmpipe", "H.264", "softpipe");
+            "Интерфейсы AVF", "Передача звука", "Передача ввода", "llvmpipe", "H.264", "softpipe", "VM configuration", "Start VM");
     /** The first four legacy checks describe host prerequisites, not guest observations. */
     public static final DiagnosticRun.Stage[] STAGES = {
         null, DiagnosticRun.Stage.ANDROID_AVF, null, null,
@@ -27,12 +27,13 @@ public final class CompatibilityChecks {
         DiagnosticRun.Stage.VIRTUAL_DISPLAY, DiagnosticRun.Stage.SOFTWARE_DESKTOP,
         DiagnosticRun.Stage.VIRGL, DiagnosticRun.Stage.MAVK, DiagnosticRun.Stage.WINDOWS_BOOT, null,
         DiagnosticRun.Stage.AUDIO_TRANSPORT, DiagnosticRun.Stage.INPUT_TRANSPORT, DiagnosticRun.Stage.LLVMPIPE,
-        DiagnosticRun.Stage.H264_TRANSPORT, DiagnosticRun.Stage.SOFTPIPE
+        DiagnosticRun.Stage.H264_TRANSPORT, DiagnosticRun.Stage.SOFTPIPE,
+        DiagnosticRun.Stage.VM_CONFIG, DiagnosticRun.Stage.VM_START
     };
 
     public enum Section {
         PERMISSIONS("Разрешения", 2, 1),
-        AVF("Виртуализация", 0, AVF_INTERFACES, 4),
+        AVF("Виртуализация", 0, AVF_INTERFACES, 32, 4, 33),
         UEFI("UEFI", 3, 9, 10, 11, 12, 14, 15),
         GUEST("Гостевая система", 5, 16, 6, 13, 7, 8, 17),
         GRAPHICS("Графика", 29, 31, 30),

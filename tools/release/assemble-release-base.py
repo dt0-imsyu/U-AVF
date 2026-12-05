@@ -242,7 +242,7 @@ with zipfile.ZipFile(a.base) as original,zipfile.ZipFile(a.output/'resource-base
     for name,path in legal.items():result.writestr('assets/legal/'+name,path.read_bytes())
     result.writestr('assets/legal/THIRD_PARTY_NOTICES.txt',notice_text.encode('utf-8'))
 subprocess.run(installer_check,check=True)
-require_shared_firmware = bool(re.match(r'^1\.2\.[56](?:$|[.-])', a.version_name))
+require_shared_firmware = bool(re.match(r'^1\.2\.[567](?:$|[.-])', a.version_name))
 if windows_runtime in windows_assets or require_shared_firmware:
     command = [__import__('sys').executable, str(Path(__file__).with_name('verify-windows-iso-runtime.py')),
                '--apk', str(a.output/'unsigned.apk'),

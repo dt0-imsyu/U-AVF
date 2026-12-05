@@ -210,11 +210,13 @@ public final class MainActivity extends Activity {
       if (RuntimeTransition.isStorageFailure(detail)) return;
       Context app = getApplicationContext();
       String reportId = CompatibilityReportSchema.testId(java.time.Instant.now());
+      var windowsRun = windows ? VmRuntimeService.windowsSetup() : null;
+      var apiFailure = windowsRun == null ? null : windowsRun.avfFailure();
       new Thread(() -> {
          String result;
          try {
             CompatibilityUpload.sendRuntimeIncident(app, reportId, windows ? "WINDOWS" : "UBUNTU",
-                  operation.name(), detail);
+                  operation.name(), detail, apiFailure);
             result = "Отчёт об ошибке отправлен";
          } catch (Exception failure) {
             android.util.Log.w("UAVF-Report", "Runtime incident submission failed", failure);

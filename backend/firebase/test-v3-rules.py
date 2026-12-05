@@ -2,6 +2,8 @@
 import copy
 import re
 import runpy
+import subprocess
+import tempfile
 from pathlib import Path
 
 base = runpy.run_path(str(Path(__file__).with_name('test-compatibility-rules.py')))
@@ -13,6 +15,47 @@ def app_diagnostic_stages():
     java = root / 'android-app/src/com/example/winavf/diagnostics/DiagnosticRun.java'
     declaration = re.search(r'enum Stage\s*\{([^}]+)\}', java.read_text(encoding='utf-8')).group(1)
     return dict.fromkeys((name.strip().lower() for name in declaration.split(',') if name.strip()), 'not_tested')
+
+
+def constructor_failure_fields():
+    root = Path(__file__).resolve().parents[2]
+    java = root / 'android-app/src/com/example/winavf'
+    with tempfile.TemporaryDirectory() as temporary:
+        build = Path(temporary)
+        owner = build / 'VirtualMachineConfig.java'
+        owner.write_text("""
+            package android.system.virtualmachine;
+            public class VirtualMachineConfig {
+                public static class Builder { public Builder() {} }
+            }
+        """, encoding='utf-8')
+        probe = build / 'Emit.java'
+        probe.write_text("""
+            package com.example.winavf;
+            public class Emit {
+                public static void main(String[] args) throws Exception {
+                    var owner = android.system.virtualmachine.VirtualMachineConfig.Builder.class;
+                    try {
+                        AvfCapabilities.construct(owner, new Class<?>[]{String.class}, "fixture");
+                        throw new AssertionError("Constructor unexpectedly resolved");
+                    } catch (AvfCapabilities.Failure failure) {
+                        var report = new AvfAttemptFailure(
+                            com.example.winavf.diagnostics.DiagnosticRun.Stage.VM_CONFIG,
+                            "LINUX", false, failure);
+                        report.fields().forEach((key, value) -> System.out.println(key + "=" + value));
+                    }
+                }
+            }
+        """, encoding='utf-8')
+        subprocess.run(['javac', '-encoding', 'UTF-8', '-d', str(build), str(owner), str(probe),
+                        str(java / 'AvfCapabilities.java'), str(java / 'AvfAttemptFailure.java'),
+                        str(java / 'diagnostics/DiagnosticRun.java')], check=True)
+        output = subprocess.check_output(['java', '-cp', str(build), 'com.example.winavf.Emit'], text=True)
+        fields = dict(line.split('=', 1) for line in output.splitlines())
+        assert fields['createAttempted'] == 'false' and fields['method'] == '<init>'
+        assert fields['exception'] == 'java.lang.NoSuchMethodException'
+        fields['createAttempted'] = False
+        return fields
 
 
 def main():
@@ -161,6 +204,21 @@ def main():
     altered['update']['fields']['inventory']['stringValue'] = 'altered'
     expect('AVF_SNAPSHOT_IMMUTABLE', commit([altered], token), 403)
     expect('AVF_SNAPSHOT_PRIVATE', request(FIRESTORE + snapshot_path, token), 403)
+    missing_constructor = constructor_failure_fields()
+    fourth = stamp + '_abcdef012348'
+    fourth_run = direct.replace(test, fourth)
+    before_create = dict(data, testId=fourth, status='INSUFFICIENT_DATA',
+        stages=dict(app_diagnostic_stages(), android_avf='pass', vm_config='fail'),
+        avfApiFailure=missing_constructor)
+    false_attempt = dict(before_create, stages=dict(before_create['stages'], vm_create='fail'))
+    expect('AVF_DENY_FALSE_CREATE_ATTEMPT', commit([create(fourth_run, false_attempt, True)], token), 403)
+    expect('AVF_CONSTRUCTOR_WITHOUT_SNAPSHOT', commit([create(fourth_run, before_create, True)], token), 200)
+    windows_failure = dict(summary, kind='AVF_RUNTIME', avfApiFailure=dict(missing_constructor, guest='WINDOWS'))
+    windows_error = direct + '/errors/' + fourth
+    windows_failure['reportId'] = fourth
+    del windows_failure['status']
+    expect('AVF_WINDOWS_CONSTRUCTOR_ERROR', commit([create(windows_error, windows_failure, True)], token), 200)
+
     expect('DIRECT_DEVICE_RUN_OWNER_GET', request(FIRESTORE + direct, token), 200)
     expect('DIRECT_DEVICE_RUN_OTHER_GET', request(FIRESTORE + direct, other), 403)
     expect('DIRECT_DEVICE_RUN_WRONG_MODEL', commit([create(direct.replace('/tablet/', '/other/'), failure, True)], token), 403)

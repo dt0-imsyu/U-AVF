@@ -34,12 +34,11 @@ final class CompatibilityAudit {
     private final BooleanSupplier permissions;
     private DiagnosticRun diagnosticRun = new DiagnosticRun();
     private long testedRequestedMemory;
-    private String avfInterfaceReport = "";
-    private AvfCapabilities.Failure apiFailure;
+    private AvfAttemptFailure apiFailure;
 
     record Result(String id, CompatibilityStatus status, String[] checks, long guestMemoryBytes,
                   DiagnosticRun diagnostics, DeviceCompatibilityProfile profile, long requestedMemoryBytes,
-                  AvfApiSnapshot snapshot, AvfCapabilities.Failure apiFailure) {
+                  AvfApiSnapshot snapshot, AvfAttemptFailure apiFailure) {
         boolean permissionGranted() {
             return PERMISSION_GRANTED.equals(checks[CompatibilityChecks.AVF_PERMISSIONS]);
         }
@@ -59,10 +58,9 @@ final class CompatibilityAudit {
         try {
             evidence = collectEvidence(checks, progress);
         } catch (Exception error) {
-            diagnosticRun.record(DiagnosticRun.Stage.VM_CREATE, DiagnosticRun.Status.FAIL,
-                    "DIAGNOSTIC_ABORTED", error.getClass().getSimpleName());
             evidence = unavailable(IoUtil.rootMessage(error));
         }
+        diagnosticRun.attributeBlockedStages();
         for (int index = 4; index < checks.length; index++) {
             var stage = CompatibilityChecks.STAGES[index];
             if (stage == null) continue;
@@ -77,7 +75,7 @@ final class CompatibilityAudit {
                 appVersion(context), runtimeIdentity(), Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL,
                 "NOT_TESTED", memory.totalMem, Runtime.getRuntime().availableProcessors(),
                 diagnosticRun, testedRequestedMemory);
-        String readable = formatReport(checks, evidence) + avfInterfaceReport + diagnosticRun.report() + profile.report()
+        String readable = formatReport(checks, evidence) + diagnosticRun.report() + profile.report()
                 + "\n" + snapshot.text();
         writeReport("uavf-avf-compatibility.txt", readable);
         String id = UUID.randomUUID().toString().replace("-", "");
@@ -100,31 +98,25 @@ final class CompatibilityAudit {
         boolean arm64 = Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a");
         setCheck(checks, progress, 0, arm64 ? "Passed · Android " + Build.VERSION.RELEASE + " / ARM64"
                 : "Failed · ARM64 required");
-        String managerError = managerError();
-        diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF,
-                managerError.isEmpty() ? DiagnosticRun.Status.PASS : DiagnosticRun.Status.UNSUPPORTED,
-                managerError.isEmpty() ? "API_AVAILABLE" : "AVF_API_UNAVAILABLE", managerError);
-        setCheck(checks, progress, 1, managerError.isEmpty() ? "Passed · AVF API available"
-                : "Failed · AVF manager unavailable");
-        if (!arm64) return new Evidence(CompatibilityStatus.INCOMPATIBLE, "The Android device does not expose an ARM64 ABI.", "", 0);
+        if (!arm64) return new Evidence(CompatibilityStatus.INCOMPATIBLE,
+                "The Android device does not expose an ARM64 ABI.", "", 0);
         if (!permissionGranted) {
-            diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF, DiagnosticRun.Status.UNSUPPORTED,
+            diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF, DiagnosticRun.Status.NOT_TESTED,
                     "PERMISSION_DENIED", "Custom VM permission was not granted; no VM was attempted.");
             return unavailable("Custom VM permission was not granted.");
         }
-        if (!managerError.isEmpty()) return unavailable(managerError);
-        var api=AvfCapabilities.commonPreflight(context);
-        avfInterfaceReport = AvfCapabilities.describe(context);
-        setCheck(checks, progress, CompatibilityChecks.AVF_INTERFACES,
-                api.available() ? "Passed · Required AVF methods and signatures are available."
-                        : "Failed · " + api.failures.get(0).getMessage());
-        if(!api.available()) {
-            var failure=api.failures.get(0);
-            apiFailure = failure;
-            diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF,DiagnosticRun.Status.UNSUPPORTED,
-                    failure.kind.name(),failure.getMessage());
-            return unavailable(api.toString());
+        Object manager;
+        try {
+            manager = AvfConfigAdapter.manager(context);
+        } catch (AvfCapabilities.Failure failure) {
+            apiFailure = new AvfAttemptFailure(DiagnosticRun.Stage.ANDROID_AVF, "LINUX", false, failure);
+            diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF, DiagnosticRun.Status.UNSUPPORTED,
+                    failure.kind.name(), failure.getMessage());
+            setCheck(checks, progress, 1, "Failed · " + failure.getMessage());
+            return unavailable(failure.getMessage());
         }
+        diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF, DiagnosticRun.Status.PASS, "MANAGER_AVAILABLE", "");
+        setCheck(checks, progress, 1, "Passed · AVF manager available");
         String platformError = platformError();
         setCheck(checks, progress, 3, platformError.isEmpty() ? "Passed · SHA-256 verified" : platformError);
         if (!platformError.isEmpty()) {
@@ -132,16 +124,10 @@ final class CompatibilityAudit {
                     "PLATFORM_ASSET_INTEGRITY", platformError);
             return unavailable(platformError);
         }
-        return runVmProof(checks, progress);
-    }
-
-    private String managerError() {
-        try {
-            Class<?> type = Class.forName("android.system.virtualmachine.VirtualMachineManager");
-            return context.getSystemService(type) != null ? "" : "Android did not provide a virtualization manager.";
-        } catch (Exception error) {
-            return IoUtil.rootMessage(error);
-        }
+        var result = runVmProof(checks, progress, manager);
+        var configuration = diagnosticRun.result(DiagnosticRun.Stage.VM_CONFIG);
+        setCheck(checks, progress, CompatibilityChecks.AVF_INTERFACES, describe(configuration));
+        return result;
     }
 
     private String platformError() {
@@ -176,7 +162,7 @@ final class CompatibilityAudit {
                 + (observed.detail().isEmpty() ? "" : " · " + observed.detail());
     }
 
-    private Evidence runVmProof(String[] checks, BiConsumer<Integer, String> progress) {
+    private Evidence runVmProof(String[] checks, BiConsumer<Integer, String> progress, Object manager) {
         var probe = new AvfCompatibilityProbe(context, (stage, result) -> {
             for (int index = 4; index < CompatibilityChecks.STAGES.length; index++) {
                 if (CompatibilityChecks.STAGES[index] == stage) {
@@ -185,7 +171,7 @@ final class CompatibilityAudit {
                 }
             }
         });
-        var result = probe.run();
+        var result = probe.run(manager);
         apiFailure = probe.apiFailure();
         testedRequestedMemory=probe.requestedMemoryBytes();
         for (var entry : result.diagnostics().results().entrySet()) {
@@ -193,7 +179,6 @@ final class CompatibilityAudit {
             var r = entry.getValue();
             diagnosticRun.record(entry.getKey(), r.status(), r.code(), r.detail());
         }
-        checks[4] = result.created() ? "Passed" : "Failed · VM creation was not confirmed";
         checks[5] = proof(result.booted(), result.created(), "Kernel marker absent");
         checks[6] = proof(result.memory(), result.booted(), "Memory proof absent");
         checks[7] = proof(result.storage(), result.vsock(), "Disk write/read proof absent");

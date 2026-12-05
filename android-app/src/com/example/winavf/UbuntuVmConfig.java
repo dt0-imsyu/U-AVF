@@ -177,10 +177,8 @@ final class UbuntuVmConfig {
     private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
             throws Exception {
         Object vm = AvfConfigAdapter.vmBuilder(context, options.memoryBytes(), options.cpuTopology());
-        AvfCapabilities.optional(vm, "setDebugLevel", int.class, 1);
+        AvfConfigAdapter.configureConsoleCapture(vm, true);
         AvfConfigAdapter.configureUart(vm);
-        AvfCapabilities.optional(vm, "setVmOutputCaptured", boolean.class, true);
-        AvfCapabilities.optional(vm, "setVmConsoleInputSupported", boolean.class, true);
         set(vm, "setCustomImageConfig", imageType, image);
         return finish(vm);
     }

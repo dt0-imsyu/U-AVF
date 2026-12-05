@@ -214,16 +214,9 @@ final class CompatibilitySession {
                     .put("moduleVersion", bounded(snapshot.moduleVersion(), 96))
                     .put("inventory", inventory));
         }
-        var failure = result.apiFailure();
-        if (failure != null && failure.owner.startsWith("android.system.virtual")) {
-            Throwable cause = failure.getCause();
-            fields.put("avfApiFailure", CompatibilityUpload.map(new JSONObject()
-                    .put("class", CompatibilityUpload.value(bounded(failure.owner, 128)))
-                    .put("method", CompatibilityUpload.value(bounded(failure.member, 64)))
-                    .put("signature", CompatibilityUpload.value(bounded(failure.signature, 512)))
-                    .put("overloads", CompatibilityUpload.value(bounded(failure.overloads, 2048)))
-                    .put("exception", CompatibilityUpload.value(bounded(
-                            (cause == null ? failure : cause).getClass().getName(), 128)))));
+        if (result.apiFailure() != null) {
+            var api = CompatibilityUpload.apiFailureFields(result.apiFailure());
+            if (api.length() > 0) fields.put("avfApiFailure", CompatibilityUpload.map(api));
         }
         var reportChecks = new JSONObject();
         for (int index = 0; index < REPORT_CHECKS.length; index++) {

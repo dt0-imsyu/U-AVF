@@ -9,10 +9,10 @@ import java.util.Map;
 public final class DiagnosticRun {
     public static final int SCHEMA = 4;
     public enum Stage {
-        ANDROID_AVF, VM_CREATE, CPU, MEMORY, UBOOT, UEFI, FDT, PCI, VIRTIO_BLOCK,
+        ANDROID_AVF, VM_CONFIG, VM_CREATE, VM_START, CPU, MEMORY, UBOOT, UEFI, FDT, PCI, VIRTIO_BLOCK,
         GPT_ESP, EFI_LOADER, LINUX_KERNEL, LINUX_USERSPACE, STORAGE, VSOCK,
         SHUTDOWN, RESTART, LIFECYCLE_RECOVERY, VIRTUAL_DISPLAY, SOFTWARE_DESKTOP,
-        VIRGL, MAVK, WINDOWS_BOOT, AUDIO_TRANSPORT, INPUT_TRANSPORT, LLVMPIPE, H264_TRANSPORT, SOFTPIPE
+        VIRGL, MAVK, WINDOWS_BOOT, AUDIO_TRANSPORT, INPUT_TRANSPORT, LLVMPIPE, H264_TRANSPORT, SOFTPIPE, ISO_RO_DISK
     }
     public enum Status { PASS, FAIL, UNSUPPORTED, NOT_TESTED, TIMEOUT }
     public record Result(Status status, String code, String detail) {
@@ -73,7 +73,7 @@ public final class DiagnosticRun {
     }
     /** Boot order used to decide which unobserved stage was blocked and by what. */
     private static final Stage[] ORDER = {
-        Stage.ANDROID_AVF, Stage.VM_CREATE, Stage.CPU, Stage.MEMORY, Stage.UBOOT, Stage.UEFI,
+        Stage.ANDROID_AVF, Stage.VM_CONFIG, Stage.VM_CREATE, Stage.VM_START, Stage.CPU, Stage.MEMORY, Stage.UBOOT, Stage.UEFI,
         Stage.FDT, Stage.PCI, Stage.VIRTIO_BLOCK, Stage.GPT_ESP, Stage.EFI_LOADER,
         Stage.LINUX_KERNEL, Stage.LINUX_USERSPACE, Stage.STORAGE, Stage.VSOCK,
         Stage.SHUTDOWN, Stage.RESTART, Stage.LIFECYCLE_RECOVERY, Stage.VIRTUAL_DISPLAY,

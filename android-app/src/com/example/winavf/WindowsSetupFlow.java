@@ -266,12 +266,6 @@ final class WindowsSetupFlow {
 
     private void prepare(Uri iso, WindowsSetupRuntime.Boot selectedBoot) {
         if (iso == null || progress.phase() != null || vmRunning.getAsBoolean()) return;
-        try {
-            AvfCapabilities.windowsPreflight(activity).requireAvailable();
-        } catch (ReflectiveOperationException error) {
-            notice("Windows AVF API unavailable: " + IoUtil.rootMessage(error));
-            return;
-        }
         progress = new Progress(WindowsSetupDisk.Phase.CHECKING, "");
         refresh.run();
         startDiskPreparation(media, iso, selectedBoot);
