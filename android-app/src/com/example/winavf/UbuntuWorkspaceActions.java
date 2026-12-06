@@ -82,23 +82,30 @@ final class UbuntuWorkspaceActions {
     }
 
     private void chooseInstaller(boolean existing) {
-        if (existing || storage.disk().exists() || !MavkRuntimeAssets.isBundled(activity) || !files.hasAsset(Installer.MAVK.asset)) {
+        if (!MavkRuntimeAssets.isBundled(activity) || !files.hasAsset(Installer.MAVK.asset)) {
             launchInstaller(existing, Installer.DEFAULT);
             return;
         }
-        boolean plasma = files.hasAsset(Installer.PLASMA.asset);
         if (files.hasAsset(Installer.COMPATIBILITY.asset)) {
-            String[] labels = {"Ubuntu · совместимый режим", "GNOME X11 · H.264 / OpenGL",
-                    "GNOME X11 · Mavk (экспериментально)", "KDE Plasma X11 · Mavk"};
-            Installer[] installers = {Installer.COMPATIBILITY, Installer.H264, Installer.MAVK, Installer.PLASMA};
-            ProductDialog.choose(activity, "Рабочий стол Ubuntu", "Для загрузки Plasma нужен интернет.",
-                    plasma ? labels : Arrays.copyOf(labels, 3), 0, index -> launchInstaller(false, installers[index]));
+            String[] labels = {
+                    "Ubuntu · llvmpipe (совместимый)",
+                    "Ubuntu · MaliBridge (GPU Mali)",
+                    "Ubuntu · MaliBridge (старт в softpipe)"
+            };
+            Installer[] installers = {Installer.COMPATIBILITY, Installer.MAVK, Installer.H264};
+            ProductDialog.choose(activity, "Режим установки Ubuntu",
+                    "Выберите графический стек для устанавливаемой Ubuntu.",
+                    labels, 1, index -> launchInstaller(existing, installers[index]));
             return;
         }
-        String[] labels = {"GNOME X11 · H.264 / OpenGL", "GNOME X11 · Mavk (экспериментально)", "KDE Plasma X11 · Mavk"};
-        Installer[] installers = {Installer.H264, Installer.MAVK, Installer.PLASMA};
-        ProductDialog.choose(activity, "Рабочий стол Ubuntu", "Выберите рабочий стол и графику. Для загрузки Plasma нужен интернет.",
-                plasma ? labels : Arrays.copyOf(labels, 2), 0, index -> launchInstaller(false, installers[index]));
+        String[] labels = {
+                "Ubuntu · MaliBridge (GPU Mali)",
+                "Ubuntu · MaliBridge (старт в softpipe)"
+        };
+        Installer[] installers = {Installer.MAVK, Installer.H264};
+        ProductDialog.choose(activity, "Режим установки Ubuntu",
+                "Выберите графический стек для устанавливаемой Ubuntu.",
+                labels, 0, index -> launchInstaller(existing, installers[index]));
     }
 
     private void launchInstaller(boolean existing, Installer installer) {
@@ -118,8 +125,7 @@ final class UbuntuWorkspaceActions {
     void confirmReinstall() {
         ProductDialog.show(activity, "Reinstall Ubuntu?",
                 "This replaces the Ubuntu system on its dedicated vda3 partition. Personal files and settings on that Ubuntu partition will be erased. The official installer image on vda2 and U-AVF boot partition on vda1 are preserved. The app verifies the disk layout before it starts.",
-                "Reinstall Ubuntu", true, () -> new Thread(() -> start.accept(Request.REINSTALL, Installer.DEFAULT),
-                        "U-AVF-ubuntu-reinstall").start());
+                "Reinstall Ubuntu", true, () -> chooseInstaller(true));
     }
 
     String rootSizeLabel() {

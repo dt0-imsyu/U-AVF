@@ -112,15 +112,17 @@ final class UbuntuWorkspaceMedia {
 
     Prepared prepare(Request request, Installer installer, boolean installing, long rootBytes) throws Exception {
         Installer firstBoot = Installer.fromStored(prefs.getInt(DisplaySettings.FIRST_BOOT_MODE, 0));
-        Installer active = installing && request != Request.REINSTALL
-                ? (request == Request.CREATE ? installer : firstBoot) : Installer.DEFAULT;
-        if (request == Request.CREATE && active == Installer.DEFAULT && assets.has(Installer.COMPATIBILITY.asset)) {
+        Installer active = installing
+                ? ((request == Request.CREATE || request == Request.REINSTALL) ? installer : firstBoot)
+                : Installer.DEFAULT;
+        if ((request == Request.CREATE || request == Request.REINSTALL) && active == Installer.DEFAULT
+                && assets.has(Installer.COMPATIBILITY.asset)) {
             active = Installer.COMPATIBILITY;
             firstBoot = active;
         }
-        if (request == Request.REINSTALL && usesCompatibilityPlatform(prefs)) {
-            active = Installer.COMPATIBILITY;
+        if (request == Request.REINSTALL && active != Installer.DEFAULT) {
             firstBoot = active;
+            prefs.edit().putInt(DisplaySettings.FIRST_BOOT_MODE, active.storedValue).apply();
         }
         if (active == Installer.PLASMA && !prefs.getBoolean("linux_internet_enabled", true)) {
             throw new IllegalStateException(UiLanguage.text("Для загрузки Plasma нужен интернет в Ubuntu."));

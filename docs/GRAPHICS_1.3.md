@@ -372,7 +372,7 @@ S11, Mali-G925-Immortalis MC12):
        Scanner, desktop rubberband selection (`60.0 FPS`), Overview (`60.0 FPS`),
        and Home/Resume Surface recovery all verified with zero crashes.
 
-4. **U-AVF 1.3 Preview 1 Release Checkpoint (`1.3.0-preview1`, `versionCode=142`)**:
+4. **U-AVF 1.3 Preview 1 Release Checkpoint (`1.3.0-preview1`, `versionCode=143`)**:
    - **Vulkan/DXVK Conformance Verification (`uavf_vk_conformance_test` on SM-X736B)**:
      - Verified directly against `libvulkan_droidbridge.so` on Mali-G925-Immortalis MC12 (`api=1.3.278`, `nonCoherentAtom=64`, 4 memory types `0x3, 0xb, 0x11, 0x21` — honest non-coherent memory; `HOST_COHERENT` is not falsely advertised).
      - All 7 core DXVK Vulkan extensions confirmed present (`total=136`): `VK_KHR_dynamic_rendering`, `VK_EXT_extended_dynamic_state`, `VK_KHR_timeline_semaphore`, `VK_KHR_push_descriptor`, `VK_KHR_descriptor_update_template`, `VK_KHR_synchronization2`, `VK_KHR_buffer_device_address`.
@@ -385,7 +385,7 @@ S11, Mali-G925-Immortalis MC12):
      - Fixed GDM-to-user compositor handoff in `malibridge-avf-present-server.c` (`create_target()` transfers `output_owner` cleanly to the user's `gnome-shell` instead of returning `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` while GDM keeps its greeter alive on VT1).
      - Fixed post-login UIN1 input handoff in `winavf-frame-bridge.py` (`allow_greeter=True` default + `display_alive()` socket/poll liveness check so `:0 -> :1` switch never invokes `XCloseDisplay` on a closed greeter Xorg / libX11 `_XIOError`).
      - Mapped `UbuntuLaunchFlow` `BASELINE` to `MAVK` (when Mavk requested) or `PLATFORM_2D` (for installer / H.264 / Fallback), avoiding Android 17 `crosvm` `virglrenderer` `SIGABRT` while keeping explicit `Mode.VIRGL` intact.
-     - Verified on SM-X736B (`U-AVF-1.3.0-preview1-release.apk`, `versionCode=142`, SHA256 `A3D13B25D34FFC7DDFB15DF2869A1DF3B8896F52D8A6FE76CBB74E554EF84237`, `JAVA_TESTS=PASS 25/25`):
+     - Verified on SM-X736B (`U-AVF-1.3.0-preview1-release.apk`, `versionCode=143`, SHA256 `B2C56FB1EAF5FEAE822C1A15D35F06A9D2CFF59AC1640C576EE223881C705798`, `JAVA_TESTS=PASS 25/25`):
        - **GDM Login Screen** on hardware MaliBridge (`64 FPS`, touch & keyboard input).
        - **User Desktop** seamless SurfaceControl handoff (`Transferring output ownership`, 0 `Guest input write failed`, touch system menu + keyboard shortcuts working on `:1`).
        - **Lock Screen & Unlock** on MaliBridge (`41 FPS` lock transition, password unlock back to desktop).

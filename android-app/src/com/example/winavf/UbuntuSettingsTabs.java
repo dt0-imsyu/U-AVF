@@ -31,16 +31,16 @@ final class UbuntuSettingsTabs {
 
     private static final long GIB = 1L << 30;
     private static final int[] MEMORY_GIB = {2, 3, 4, 6};
-    private static final String[] LABELS = {"Резервный", "H.264", "Mavk"};
+    private static final String[] LABELS = {"Резервный", "Программный", "MaliBridge"};
     private static final String[] RESOLUTIONS = {"1280x800", "1920x1080", "1920x1200"};
     // Same language order as UiLanguage; local because this change owns only this binding.
     private static final String[][] GRAPHICS_LABELS = {
-            {"По умолчанию", "Без экрана", "Платформенный 2D", "Программный X11", "VirGL", "Mavk"},
-            {"Default", "Headless", "Platform 2D", "Software X11", "VirGL", "Mavk"},
-            {"Predeterminado", "Sin pantalla", "2D de plataforma", "X11 por software", "VirGL", "Mavk"},
-            {"Standard", "Ohne Anzeige", "Plattform-2D", "Software-X11", "VirGL", "Mavk"},
-            {"默认", "无显示", "平台 2D", "软件 X11", "VirGL", "Mavk"},
-            {"既定", "画面なし", "プラットフォーム2D", "ソフトウェアX11", "VirGL", "Mavk"}
+            {"По умолчанию", "Без экрана", "Платформенный 2D", "Программный X11", "VirGL", "MaliBridge"},
+            {"Default", "Headless", "Platform 2D", "Software X11", "VirGL", "MaliBridge"},
+            {"Predeterminado", "Sin pantalla", "2D de plataforma", "X11 por software", "VirGL", "MaliBridge"},
+            {"Standard", "Ohne Anzeige", "Plattform-2D", "Software-X11", "VirGL", "MaliBridge"},
+            {"默认", "无显示", "平台 2D", "软件 X11", "VirGL", "MaliBridge"},
+            {"既定", "画面なし", "プラットフォーム2D", "ソフトウェアX11", "VirGL", "MaliBridge"}
     };
     private static String graphicsText(String... translations) { return translations[UiLanguage.selected()]; }
     private final Activity activity;
@@ -115,9 +115,9 @@ final class UbuntuSettingsTabs {
         view.displaySelector(516, displayLabels(MavkRuntimeAssets.isBundled(activity)), mode.ordinal(),
                 index -> selectDisplay(view, Mode.values()[index]), () -> host.refresh(view));
         view.note(702, switch (mode) {
-            case FALLBACK -> "Резервный вывод. Ниже частота кадров, можно выбрать разрешение.";
-            case H264 -> "Программный рендеринг Ubuntu (llvmpipe, резервный softpipe) и передача видео H.264.";
-            case MAVK -> "GPU Mali и прямой вывод на экран без видеокодека. Экспериментально.";
+            case FALLBACK -> "Резервный вывод (без видеокодека). Ниже частота кадров, можно выбрать разрешение.";
+            case H264 -> "Программный рендеринг (softpipe / llvmpipe) с передачей видео H.264.";
+            case MAVK -> "Аппаратное ускорение MaliBridge (GPU Mali) и прямой вывод на экран.";
         });
         if (!running) {
             resolution(view, mode);
