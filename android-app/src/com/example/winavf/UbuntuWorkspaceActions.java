@@ -89,23 +89,15 @@ final class UbuntuWorkspaceActions {
         if (files.hasAsset(Installer.COMPATIBILITY.asset)) {
             String[] labels = {
                     "Ubuntu · llvmpipe (совместимый)",
-                    "Ubuntu · MaliBridge (GPU Mali)",
-                    "Ubuntu · MaliBridge (старт в softpipe)"
+                    "Ubuntu · MaliBridge (GPU Mali)"
             };
-            Installer[] installers = {Installer.COMPATIBILITY, Installer.MAVK, Installer.H264};
+            Installer[] installers = {Installer.COMPATIBILITY, Installer.MAVK};
             ProductDialog.choose(activity, "Режим установки Ubuntu",
                     "Выберите графический стек для устанавливаемой Ubuntu.",
                     labels, 1, index -> launchInstaller(existing, installers[index]));
             return;
         }
-        String[] labels = {
-                "Ubuntu · MaliBridge (GPU Mali)",
-                "Ubuntu · MaliBridge (старт в softpipe)"
-        };
-        Installer[] installers = {Installer.MAVK, Installer.H264};
-        ProductDialog.choose(activity, "Режим установки Ubuntu",
-                "Выберите графический стек для устанавливаемой Ubuntu.",
-                labels, 0, index -> launchInstaller(existing, installers[index]));
+        launchInstaller(existing, Installer.MAVK);
     }
 
     private void launchInstaller(boolean existing, Installer installer) {

@@ -1,4 +1,7 @@
-# U-AVF 1.2.6
+# U-AVF - Test developer branch
+
+> [!NOTE]
+> This is an active **test developer branch** (`develop/1.3-graphics`) for U-AVF 1.3 development. Stability is **not guaranteed** — builds and commits here are experimental and may break between iterations. For stable releases, see the `main` branch and [Releases](https://github.com/dt0-imsyu/U-AVF/releases).
 
 [Releases](https://github.com/dt0-imsyu/U-AVF/releases) · [Report a bug / Сообщить об ошибке](https://github.com/dt0-imsyu/U-AVF/issues)
 
