@@ -164,7 +164,7 @@ final class AvfDebugDiagnostics {
         Object vm = AvfCapabilities.type(AVF + "VirtualMachineConfig$Builder").getConstructor(Context.class).newInstance(context);
         set(vm, "setProtectedVm", boolean.class, false);
         set(vm, "setDebugLevel", int.class, 1);
-        set(vm, "setConsoleInputDevice", String.class, "ttyS0");
+        AvfConfigAdapter.configureUart(vm);
         set(vm, "setVmConsoleInputSupported", boolean.class, true);
         set(vm, "setCustomImageConfig", imageType, AvfCapabilities.required(image, "build"));
         return AvfCapabilities.required(vm, "build");

@@ -919,6 +919,10 @@ public final class MainActivity extends Activity {
          public void selectWindows(boolean windows) { selectProfile(windows ? LaunchProfile.WINDOWS : LaunchProfile.LINUX); }
          public void returnToVm() { returnToRunningVm(); }
          public void launchSelected() { launchSelectedProfile(); }
+         public void startMavkLive() {
+            new Thread(() -> ubuntuLaunch.startLive(Profile.VIRGL_LINUX_FIRST, true, true),
+                  "U-AVF-Mavk-Live").start();
+         }
          public void startUbuntu() { startPersistentUbuntu(Request.START_EXISTING); }
          public void resumeUbuntu() { resumeInstalledUbuntuOrOfferRepair(); }
          public WorkspaceConfig config() { return workspaceConfig(); }

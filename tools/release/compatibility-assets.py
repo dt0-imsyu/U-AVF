@@ -21,6 +21,8 @@ PROBE_MANIFEST = 'uavf-compat125-v1-manifest.json'
 PROBE_PAYLOAD = ('uavf-compat125-v1-wrapper.Image', 'uavf-compat125-v1-kernel.Image',
                  'uavf-compat125-v1-initrd.gz')
 WINDOWS_RUNTIME = 'assets/windows-setup/iso-boot-runtime.zip'
+MAVK_LIVE = 'p7-platform-prefix-mavk-live.img'
+MAVK_LEGACY_FIRMWARE_SHA256 = '2FC8B2D2781AC215CF7A14DE8219E51B4554CAF8AF163703FCC4DF18BA3F37A7'
 
 
 def sha(path):
@@ -29,6 +31,48 @@ def sha(path):
         for block in iter(lambda: stream.read(8 * 1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest().upper()
+
+
+def replace_firmware(image, candidate, allowed_sha):
+    from pyfatfs.PyFatFS import PyFatFS
+
+    with PyFatFS(str(image), offset=ESP_START, read_only=True) as esp:
+        previous = esp.readbytes(FIRMWARE_PATH)
+    if len(previous) != len(candidate) or hashlib.sha256(previous).hexdigest().upper() not in allowed_sha:
+        raise ValueError('Unexpected firmware preimage: ' + image.name)
+    if previous != candidate:
+        with image.open('r+b') as output, mmap.mmap(output.fileno(), 0) as data:
+            start = data.find(previous, ESP_START, ESP_END)
+            if start < 0 or data.find(previous, start + 1, ESP_END) >= 0:
+                raise ValueError('Expected one contiguous firmware extent in the ESP: ' + image.name)
+            data[start:start + len(candidate)] = candidate
+    with PyFatFS(str(image), offset=ESP_START, read_only=True) as esp:
+        if esp.readbytes(FIRMWARE_PATH) != candidate:
+            raise ValueError('Firmware readback failed: ' + image.name)
+
+
+def stage_mavk_firmware(base, directory, prefix, description, windows_runtime=None):
+    """Rebase the retained Mavk Live ESP onto the firmware used by Windows."""
+    with zipfile.ZipFile(base) as package:
+        bundle = windows_runtime if windows_runtime is not None else package.read(WINDOWS_RUNTIME)
+        with zipfile.ZipFile(io.BytesIO(bundle)) as windows:
+            if windows.namelist().count('qemu_efi.fd') != 1:
+                raise ValueError('Expected one WinPE firmware entry')
+            firmware = windows.read('qemu_efi.fd')
+    if len(firmware) != 2 << 20 or prefix.stat().st_size != 128 << 20:
+        raise ValueError('Unexpected Mavk Live image or firmware size')
+    manifest = json.loads(description.read_text(encoding='utf-8'))
+    if manifest.get('prefix_sha256') != sha(prefix):
+        raise ValueError('Mavk Live prefix fingerprint mismatch')
+    baselines = {MAVK_LEGACY_FIRMWARE_SHA256, hashlib.sha256(firmware).hexdigest().upper()}
+    staged = directory / MAVK_LIVE
+    with prefix.open('rb') as source, staged.open('xb') as target:
+        shutil.copyfileobj(source, target)
+    replace_firmware(staged, firmware, baselines)
+    manifest['prefix_sha256'] = sha(staged)
+    target_description = directory / description.name
+    target_description.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    return {'assets/' + staged.name: staged, 'assets/' + target_description.name: target_description}
 
 
 def validate(base, directory):

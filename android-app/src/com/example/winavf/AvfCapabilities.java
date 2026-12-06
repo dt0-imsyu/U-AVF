@@ -8,6 +8,8 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 /** Exact API discovery, not a claim that a device can boot or render a guest. */
 final class AvfCapabilities {
@@ -18,14 +20,46 @@ final class AvfCapabilities {
 
     static final class Failure extends ReflectiveOperationException {
         final Kind kind;
+        final String owner;
+        final String member;
+        final String signature;
+        final String overloads;
 
         Failure(Kind kind, String operation, Throwable cause) {
+            this(kind, operation, cause, "", "", "", "");
+        }
+
+        Failure(Kind kind, String operation, Throwable cause, String owner, String member,
+                String signature, String overloads) {
             super(kind + ": " + operation + (cause == null ? "" : ": " + cause), cause);
             this.kind = kind;
+            this.owner = owner;
+            this.member = member;
+            this.signature = signature;
+            this.overloads = overloads;
         }
     }
 
     private AvfCapabilities() {}
+
+    private static String signature(Class<?>[] parameters) {
+        return Arrays.stream(parameters).map(Class::getTypeName).collect(Collectors.joining(",", "(", ")"));
+    }
+
+    static Failure methodFailure(Kind kind, Class<?> owner, String name, Class<?>[] parameters,
+                                 Throwable cause) {
+        String expected = signature(parameters);
+        String available;
+        try {
+            available = Arrays.stream(owner.getMethods()).filter(method -> method.getName().equals(name))
+                    .map(method -> signature(method.getParameterTypes()) + ":" + method.getReturnType().getTypeName())
+                    .distinct().sorted().collect(Collectors.joining(","));
+        } catch (SecurityException | LinkageError inaccessible) {
+            available = "<unavailable>";
+        }
+        return new Failure(kind, owner.getName() + "." + name + expected + " overloads=[" + available + "]",
+                cause, owner.getName(), name, expected, available);
+    }
 
     static Class<?> type(String name) throws Failure {
         return type(name, AvfCapabilities.class.getClassLoader());
@@ -53,15 +87,15 @@ final class AvfCapabilities {
             } catch (NoSuchMethodException absent) {
                 for (Method candidate : owner.getMethods()) {
                     if (candidate.getName().equals(name)) {
-                        throw new Failure(Kind.SIGNATURE_MISMATCH, owner.getName() + "." + name, absent);
+                        throw methodFailure(Kind.SIGNATURE_MISMATCH, owner, name, parameters, absent);
                     }
                 }
                 throw absent;
             }
         } catch (SecurityException error) {
-            throw new Failure(Kind.DENIED, owner.getName() + "." + name, error);
+            throw methodFailure(Kind.DENIED, owner, name, parameters, error);
         } catch (LinkageError error) {
-            throw new Failure(Kind.LINKAGE, owner.getName() + "." + name, error);
+            throw methodFailure(Kind.LINKAGE, owner, name, parameters, error);
         }
     }
 
@@ -120,10 +154,19 @@ final class AvfCapabilities {
             resolved = method(target.getClass(), name, parameterType);
         } catch (NoSuchMethodException absent) {
             // Only resolution's exact absence is optional. Never swallow a target exception.
-            if (absent.getClass() != NoSuchMethodException.class) throw absent;
             return false;
+        } catch (Failure unavailable) {
+            if (unavailable.kind == Kind.SIGNATURE_MISMATCH || unavailable.kind == Kind.DENIED
+                    || unavailable.kind == Kind.LINKAGE) return false;
+            throw unavailable;
         }
-        invoke(resolved, target, value);
+        try {
+            invoke(resolved, target, value);
+        } catch (Failure failure) {
+            if (failure.getCause() instanceof IllegalAccessException
+                    || failure.getCause() instanceof UnsupportedOperationException) return false;
+            throw failure;
+        }
         return true;
     }
 
@@ -168,7 +211,7 @@ final class AvfCapabilities {
         } catch (Failure error) {
             throw error;
         } catch (NoSuchMethodException error) {
-            throw new Failure(Kind.MISSING_METHOD, owner.getName() + "." + name, error);
+            throw methodFailure(Kind.MISSING_METHOD, owner, name, parameters, error);
         } catch (ReflectiveOperationException error) {
             throw new Failure(Kind.INVOCATION, owner.getName() + "." + name, error);
         }
@@ -194,14 +237,14 @@ final class AvfCapabilities {
             return method.invoke(target, values);
         } catch (InvocationTargetException error) {
             Throwable cause = error.getCause();
-            throw new Failure(cause instanceof SecurityException ? Kind.DENIED : Kind.INVOCATION,
-                    method.toString(), cause);
+            throw methodFailure(cause instanceof SecurityException ? Kind.DENIED : Kind.INVOCATION,
+                    method.getDeclaringClass(), method.getName(), parameters, cause);
         } catch (IllegalAccessException | SecurityException error) {
-            throw new Failure(Kind.DENIED, method.toString(), error);
+            throw methodFailure(Kind.DENIED, method.getDeclaringClass(), method.getName(), parameters, error);
         } catch (IllegalArgumentException error) {
-            throw new Failure(Kind.SIGNATURE_MISMATCH, method.toString(), error);
+            throw methodFailure(Kind.SIGNATURE_MISMATCH, method.getDeclaringClass(), method.getName(), parameters, error);
         } catch (LinkageError error) {
-            throw new Failure(Kind.LINKAGE, method.toString(), error);
+            throw methodFailure(Kind.LINKAGE, method.getDeclaringClass(), method.getName(), parameters, error);
         }
     }
 
@@ -233,7 +276,8 @@ final class AvfCapabilities {
         void requireAvailable() throws Failure {
             if (!failures.isEmpty()) {
                 Failure first = failures.get(0);
-                Failure aggregate = new Failure(first.kind, scope + " preflight", first);
+                Failure aggregate = new Failure(first.kind, scope + " preflight: " + first.getMessage(),
+                        first.getCause(), first.owner, first.member, first.signature, first.overloads);
                 for (int i = 1; i < failures.size(); i++) aggregate.addSuppressed(failures.get(i));
                 throw aggregate;
             }
@@ -321,7 +365,9 @@ final class AvfCapabilities {
             } catch (NoSuchFieldException absent) {
                 facts.add(owner + "." + name + "=ABSENT_OPTIONAL");
             } catch (Failure unavailable) {
-                failures.add(unavailable);
+                facts.add(owner + "." + name + "=UNAVAILABLE_OPTIONAL " + unavailable.getMessage());
+            } catch (SecurityException | LinkageError unavailable) {
+                facts.add(owner + "." + name + "=UNAVAILABLE_OPTIONAL " + unavailable.getClass().getName());
             }
         }
 
@@ -336,11 +382,13 @@ final class AvfCapabilities {
                     throw new Failure(Kind.SIGNATURE_MISMATCH, method + " return", null);
                 facts.add(owner + "." + name + "=AVAILABLE_OPTIONAL");
             } catch (NoSuchMethodException absent) {
-                facts.add(owner + "." + name + "=ABSENT_OPTIONAL");
+                facts.add(owner + "." + name + "=ABSENT_OPTIONAL expected=" + signature(parameters)
+                        + " overloads=[] exception=" + absent.getClass().getName());
             } catch (Failure error) {
-                failures.add(error);
+                facts.add(owner + "." + name + "=UNAVAILABLE_OPTIONAL " + error.getMessage()
+                        + " exception=" + (error.getCause() == null ? error : error.getCause()).getClass().getName());
             } catch (ReflectiveOperationException error) {
-                failures.add(new Failure(Kind.INVOCATION, owner + "." + name, error));
+                facts.add(owner + "." + name + "=UNAVAILABLE_OPTIONAL " + error);
             }
         }
 
@@ -365,7 +413,60 @@ final class AvfCapabilities {
     }
 
     static String describe(Object context) {
-        return commonPreflight(context).toString() + windowsPreflight(context).toString();
+        return describe(context, AvfCapabilities.class.getClassLoader());
+    }
+
+    private static String describe(Object context, ClassLoader loader) {
+        StringBuilder report = new StringBuilder();
+        for (boolean windows : new boolean[]{false, true}) {
+            report.append(preflight(context, loader, windows));
+            for (String stage : new String[]{"START", "UART", "VSOCK", "OPTIONAL"}) {
+                report.append(transportPreflight(loader, windows, stage));
+            }
+        }
+        return report.toString();
+    }
+
+    static Snapshot transportPreflight(ClassLoader loader, boolean windows, String stage) {
+        Discovery d = new Discovery(loader);
+        String vm = windows ? BINDER + "IVirtualMachine" : AVF + "VirtualMachine";
+        switch (stage) {
+            case "START" -> {
+                d.returns(vm, windows ? "start" : "run", "void");
+                d.returns(vm, "stop", "void");
+                d.returns(vm, windows ? "getState" : "getStatus", "int");
+                if (!windows)
+                    for (String name : new String[]{"STATUS_RUNNING","STATUS_STOPPED","STATUS_DELETED"})
+                        d.intConstant(vm,name,false);
+                else d.intConstant(BINDER + "VirtualMachineState", "DEAD", false);
+            }
+            case "UART" -> {
+                String builder = AVF + "VirtualMachineConfig$Builder";
+                d.optionalMethod(builder, "setConsoleInputDevice", String.class);
+                d.optionalMethod(builder, "setVmConsoleInputSupported", boolean.class);
+                d.optionalMethod(builder, "setVmOutputCaptured", boolean.class);
+                if (!windows) {
+                    d.returns(vm, "getConsoleOutput", "java.io.InputStream");
+                    d.optionalMethodReturning(vm, "getConsoleInput", java.io.OutputStream.class);
+                }
+            }
+            case "VSOCK" -> d.returns(vm, "connectVsock", "android.os.ParcelFileDescriptor",
+                    windows ? "int" : "long");
+            case "OPTIONAL" -> {
+                String builder = AVF + "VirtualMachineConfig$Builder";
+                String image = AVF + "VirtualMachineCustomImageConfig";
+                d.optionalMethod(builder, "setCpuTopology", int.class);
+                d.optionalMethod(builder, "setDebugLevel", int.class);
+                d.optionalIntConstant(AVF + "VirtualMachineConfig", "CPU_TOPOLOGY_ONE_CPU");
+                d.optionalIntConstant(AVF + "VirtualMachineConfig", "CPU_TOPOLOGY_MATCH_HOST");
+                d.optionalMethod(image + "$Builder", "setOsName", String.class);
+                d.optionalMethod(image + "$Builder", "useNetwork", boolean.class);
+                d.optionalMethod(image + "$Builder", "useAutoMemoryBalloon", boolean.class);
+                d.optionalMethod(image + "$Disk", "RODisk", String.class);
+            }
+            default -> throw new IllegalArgumentException(stage);
+        }
+        return new Snapshot((windows ? "WINDOWS_" : "CUSTOM_") + stage, d.facts, d.failures);
     }
 
     /** No VM creation, builder invocation, disk access or service lookup. */
@@ -378,41 +479,19 @@ final class AvfCapabilities {
         d.check(image + " constructor", () -> constructor(d.load(image)));
         d.check(builder + " constructor", () -> constructor(d.load(builder), d.load("android.content.Context")));
         for (String name : new String[]{"setName", "setKernelPath"}) d.method(image, name, "java.lang.String");
-        d.optionalMethod(image, "useNetwork", boolean.class);
-        d.optionalMethod(image, "useAutoMemoryBalloon", boolean.class);
         d.returns(custom + "$Disk", "RWDisk", custom + "$Disk", "java.lang.String");
-        d.optionalMethod(custom + "$Disk", "RODisk", String.class);
         d.method(image, "addDisk", custom + "$Disk");
         d.returns(image, "build", custom);
-        d.optionalMethod(image, "setOsName", String.class);
         d.method(builder, "setProtectedVm", "boolean");
         d.method(builder, "setMemoryBytes", "long");
-        if (windows) d.method(builder, "setCpuTopology", "int");
-        else d.optionalMethod(builder, "setCpuTopology", int.class);
-        d.method(builder, "setConsoleInputDevice", "java.lang.String");
         d.method(builder, "setCustomImageConfig", custom);
         d.returns(builder, "build", config);
-        d.optionalIntConstant(config, "CPU_TOPOLOGY_ONE_CPU");
-        d.optionalIntConstant(config, "CPU_TOPOLOGY_MATCH_HOST");
         if (!windows) {
             String manager = AVF + "VirtualMachineManager";
             String vm = AVF + "VirtualMachine";
-            d.returns(manager, "getCapabilities", "int");
-            d.intConstant(manager, "CAPABILITY_NON_PROTECTED_VM", false);
             d.returns(manager, "create", vm, "java.lang.String", config);
             d.returns(manager, "get", vm, "java.lang.String");
             d.returns(manager, "delete", "void", "java.lang.String");
-            for(String name:new String[]{"run","stop"}) d.returns(vm,name,"void");
-            d.returns(vm,"getStatus","int");
-            for(String name:new String[]{"STATUS_RUNNING","STATUS_STOPPED","STATUS_DELETED"})
-                d.intConstant(vm,name,false);
-            d.returns(vm,"connectVsock","android.os.ParcelFileDescriptor","long");
-            d.method(builder, "setDebugLevel", "int");
-            d.method(builder, "setVmOutputCaptured", "boolean");
-            d.optionalMethod(builder, "setVmConsoleInputSupported", boolean.class);
-            d.optionalMethodReturning(config, "isVmConsoleInputSupported", boolean.class);
-            d.optionalMethodReturning(vm, "getConsoleInput", java.io.OutputStream.class);
-            d.returns(AVF + "VirtualMachine", "getConsoleOutput", "java.io.InputStream");
         } else {
             d.check(config + ".toVsRawConfig", () -> {
                 Method raw = declaredMethod(d.load(config), "toVsRawConfig");
@@ -430,22 +509,13 @@ final class AvfCapabilities {
                 Field input = optionalPublicArray(d.load(raw), "inputDevices", BINDER + "InputDevice");
                 d.facts.add(raw + ".inputDevices=" + (input == null ? "ABSENT_OPTIONAL" : "AVAILABLE_OPTIONAL"));
             } catch (Failure failure) {
-                d.failures.add(failure);
+                d.facts.add(raw + ".inputDevices=UNAVAILABLE_OPTIONAL " + failure.getMessage());
             }
             String pfd = "android.os.ParcelFileDescriptor";
             d.method(BINDER + "IVirtualizationService", "createVm", parcel, pfd, pfd, pfd, pfd);
-            String vm = BINDER + "IVirtualMachine";
-            for (String name : new String[]{"start", "stop"}) d.returns(vm, name, "void");
-            d.returns(vm, "getState", "int");
-            d.returns(vm, "connectVsock", pfd, "int");
-            String callback = BINDER + "IVirtualMachineCallback";
-            d.method(vm, "registerCallback", callback);
-            d.method(callback + "$Stub", "asInterface", "android.os.IBinder");
-            d.intConstant(callback + "$Stub", "TRANSACTION_onDied", true);
-            d.intConstant(BINDER + "VirtualMachineState", "DEAD", false);
         }
         d.permission(context, "android.permission.MANAGE_VIRTUAL_MACHINE");
         d.permission(context, "android.permission.USE_CUSTOM_VIRTUAL_MACHINE");
-        return new Snapshot(windows ? "WINDOWS_PRIVATE_BINDER_API" : "CUSTOM_NONPROTECTED_API", d.facts, d.failures);
+        return new Snapshot(windows ? "WINDOWS_CREATE" : "CUSTOM_CREATE", d.facts, d.failures);
     }
 }

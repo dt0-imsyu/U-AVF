@@ -75,10 +75,21 @@ public final class UbuntuGpuPolicyTest {
         values.put(GraphicsProfile.PREFERENCE, "VIRGL");
         check(UbuntuVmConfig.describeGpu(prefs, null, hardware).contains("backend=virglrenderer"), "explicit VirGL");
         values.put(GraphicsProfile.PREFERENCE, "MAVK");
-        check(GraphicsProfile.requested(prefs) == GraphicsProfile.Mode.BASELINE,
-                "release ignores a saved Mavk profile");
+        check(GraphicsProfile.requested(prefs) == GraphicsProfile.Mode.MAVK,
+                "1.3 release enables a saved Mavk profile");
         check("mavk".equals(GraphicsProfile.resolve(prefs, null, true, true, GraphicsProfile.Mode.MAVK)
                 .transport()), "internal Mavk policy remains available for development");
+        values.put("linux_gpu_virgl_experimental", true);
+        var liveMavk = new UbuntuVmConfig.Options("ubuntu", 1L << 30, "CPU_TOPOLOGY_ONE_CPU",
+                1920, 1200, 60, false, true, false, true, GraphicsProfile.Mode.MAVK);
+        var mavkPolicy = GraphicsProfile.resolve(prefs, null, true, true, GraphicsProfile.Mode.MAVK);
+        check(!mavkPolicy.gpu() && mavkPolicy.display(), "Mavk uses the AVF display without requesting VirGL");
+        check(UbuntuVmConfig.describeGpu(prefs, null, liveMavk).contains("MAVK_PRESERVED_PLATFORM_DEFAULT"),
+                "legacy VirGL flags cannot add an explicit GPU to Mavk Live");
+        var mavkImage = new DisplayOnlyImage();
+        UbuntuVmConfig.configureGraphics(DisplayOnlyImage.class, mavkImage, prefs, null, liveMavk);
+        check(mavkImage.display, "the Mavk guest retains its normal AVF display");
+        values.remove("linux_gpu_virgl_experimental");
         boolean rejected = false;
         try { GraphicsProfile.resolve(prefs, null, true, false, GraphicsProfile.Mode.MAVK); }
         catch (IllegalStateException expected) { rejected = true; }

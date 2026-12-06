@@ -35,7 +35,7 @@ public final class CompatibilityChecks {
         AVF("Виртуализация", 0, AVF_INTERFACES, 4),
         UEFI("UEFI", 3, 9, 10, 11, 12, 14, 15),
         GUEST("Гостевая система", 5, 16, 6, 13, 7, 8, 17),
-        GRAPHICS("Графика", 29, 31, 30),
+        GRAPHICS("Графика", 24, 29, 31, 30),
         AUDIO_INPUT("Звук и ввод", 27, 28),
         LIFECYCLE("Управление VM", 18, 19);
 

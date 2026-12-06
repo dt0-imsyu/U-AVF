@@ -87,8 +87,7 @@ public final class AvfCapabilitiesTest {
         check(Boolean.TRUE.equals(builder.last), "primitive exact");
         AvfCapabilities.required(builder, "boxed", Boolean.class, false);
         check(Boolean.FALSE.equals(builder.last), "boxed exact");
-        failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
-                () -> AvfCapabilities.optional(builder, "boxed", boolean.class, true));
+        check(!AvfCapabilities.optional(builder, "boxed", boolean.class, true), "wrong optional signature leaves default");
         failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
                 () -> AvfCapabilities.required(builder, "primitive", Boolean.class, true));
         failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
@@ -127,6 +126,10 @@ public final class AvfCapabilitiesTest {
         fixturePreflight("boxed-network");
         fixturePreflight("wrong-private-return");
         fixturePreflight("missing-state-class");
+        fixturePreflight("missing-uart");
+        fixturePreflight("boxed-uart");
+        fixturePreflight("missing-console");
+        fixturePreflight("missing-vsock");
         System.out.println("AvfCapabilitiesTest: " + assertions + " assertions passed");
     }
 
@@ -152,6 +155,16 @@ public final class AvfCapabilitiesTest {
                     "Object toVsRawConfig()"));
         } else if (variant.equals("missing-state-class")) {
             sources.remove("android.system.virtualizationservice.VirtualMachineState");
+        } else if (variant.endsWith("-uart")) {
+            String name = "android.system.virtualmachine.VirtualMachineConfig";
+            sources.put(name, sources.get(name).replace("public void setConsoleInputDevice(String x) {}",
+                    variant.equals("boxed-uart") ? "public void setConsoleInputDevice(Integer x) {}" : ""));
+        } else if (variant.equals("missing-console") || variant.equals("missing-vsock")) {
+            String name = "android.system.virtualmachine.VirtualMachine";
+            String method = variant.equals("missing-console")
+                    ? "public java.io.InputStream getConsoleOutput() { throw new AssertionError(); }"
+                    : "public android.os.ParcelFileDescriptor connectVsock(long port) { throw new AssertionError(); }";
+            sources.put(name, sources.get(name).replace(method, ""));
         }
         ArrayList<String> args = new ArrayList<>();
         args.add("-d"); args.add(root.toString());
@@ -170,17 +183,29 @@ public final class AvfCapabilitiesTest {
             Object context = Class.forName("android.content.Context", true, loader).getConstructor().newInstance();
             AvfCapabilities.Snapshot common = AvfCapabilities.preflight(context, loader, false);
             AvfCapabilities.Snapshot windows = AvfCapabilities.preflight(context, loader, true);
-            if (variant.equals("missing-network")) {
+            AvfCapabilities.Snapshot options = AvfCapabilities.transportPreflight(loader, false, "OPTIONAL");
+            AvfCapabilities.Snapshot uart = AvfCapabilities.transportPreflight(loader, false, "UART");
+            if (variant.endsWith("-uart")) {
+                check(common.available() && windows.available() && uart.available(), "default UART permits VM creation");
+                check(uart.facts.stream().anyMatch(f -> f.contains("setConsoleInputDevice=")
+                        && f.contains(variant.equals("boxed-uart") ? "SIGNATURE_MISMATCH" : "ABSENT_OPTIONAL")), uart.toString());
+            } else if (variant.equals("missing-console") || variant.equals("missing-vsock")) {
+                check(common.available() && windows.available(), "missing transport does not gate creation");
+                var transport = variant.equals("missing-console") ? uart
+                        : AvfCapabilities.transportPreflight(loader, false, "VSOCK");
+                check(!transport.available() && transport.failures.get(0).kind == AvfCapabilities.Kind.MISSING_METHOD,
+                        transport.toString());
+            } else if (variant.equals("missing-network")) {
                 check(common.available() && windows.available(), "missing network does not prevent an offline guest");
-                check(common.facts.stream().anyMatch(f -> f.endsWith("useNetwork=ABSENT_OPTIONAL")),
+                check(options.facts.stream().anyMatch(f -> f.contains("useNetwork=ABSENT_OPTIONAL")),
                         "offline-only capability is reported");
             } else if (variant.equals("missing-cpu-setter")) {
                 check(common.available(), "disposable one-CPU guest can verify the platform default");
-                check(!windows.available() && windows.failures.stream().anyMatch(f ->
-                        f.kind == AvfCapabilities.Kind.MISSING_METHOD), "Windows SMP remains explicit");
+                check(windows.available() && options.facts.stream().anyMatch(f -> f.contains("setCpuTopology=ABSENT_OPTIONAL")),
+                        "AVF default topology permits Windows creation");
             } else if (variant.equals("boxed-network")) {
-                check(!common.available() && !windows.available(), "boxed network is not the primitive API");
-                check(common.failures.stream().anyMatch(f -> f.kind == AvfCapabilities.Kind.SIGNATURE_MISMATCH),
+                check(common.available() && windows.available(), "unusable optional network cannot gate creation");
+                check(options.facts.stream().anyMatch(f -> f.contains("useNetwork=") && f.contains("SIGNATURE_MISMATCH")),
                         "boxed network signature mismatch classified");
             } else if (variant.equals("wrong-private-return")) {
                 check(common.available(), "common API is independent of private Binder return type");
@@ -189,13 +214,13 @@ public final class AvfCapabilitiesTest {
                         "private method return mismatch classified");
             } else if (variant.equals("missing-state-class")) {
                 check(common.available(), "common API is independent of private state class");
-                check(!windows.available(), "missing private Binder class fails Windows discovery");
-                check(windows.failures.stream().anyMatch(f -> f.kind == AvfCapabilities.Kind.MISSING_CLASS),
+                check(windows.available(), "missing private state does not gate creation");
+                check(AvfCapabilities.transportPreflight(loader, true, "START").failures.stream().anyMatch(f -> f.kind == AvfCapabilities.Kind.MISSING_CLASS),
                         "private class absence classified");
             } else {
                 check(common.available(), common.toString());
                 check(windows.available(), windows.toString());
-                check(common.facts.stream().anyMatch(f -> f.endsWith("setOsName=ABSENT_OPTIONAL")),
+                check(options.facts.stream().anyMatch(f -> f.contains("setOsName=ABSENT_OPTIONAL")),
                         "optional absence is reported without failing preflight");
                 common.requireAvailable();
                 windows.requireAvailable();

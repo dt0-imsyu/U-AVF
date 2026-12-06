@@ -13,8 +13,10 @@ import java.io.IOException;
 /** Same-UID renderer process. Never creates, reconfigures or stops a VM. */
 public final class MavkDisplayService extends Service {
     static final String INTERFACE="com.example.winavf.MavkDisplayService.v2";
-    static final int START=IBinder.FIRST_CALL_TRANSACTION,STOP=START+1,STATUS=START+2,FPS=START+3;
+    static final int START=IBinder.FIRST_CALL_TRANSACTION,STOP=START+1,STATUS=START+2,FPS=START+3,
+            ADD_LANE=START+4,UPDATE_SURFACE=START+5;
     private ParcelFileDescriptor channel;
+    private final java.util.List<ParcelFileDescriptor> lanes=new java.util.ArrayList<>();
     private Surface surface;
     private boolean running;
     private long owner;
@@ -23,7 +25,22 @@ public final class MavkDisplayService extends Service {
     private long legacyExtent;
     private static final java.util.regex.Pattern PRESENT_EXTENT=java.util.regex.Pattern.compile(
             "(?m)^MAVK_LEASE present=\\d+ extent=(\\d{1,4})x(\\d{1,4}) slot=");
-    private static native int runNative(String report,int channel,Surface surface);
+    private static native int runNative(String socketDir,int channel,Surface surface);
+    private static native int runRelayLane(int channel);
+    private static native boolean updateSurface(Surface surface);
+    private static native void setTargetRefreshHz(int hz);
+    private static native String probeHostVulkan();
+    private static native void stopNative();
+
+    static String probeHostMavkReadiness() {
+        try {
+            System.loadLibrary("mavk_runtime_probe");
+            String result = probeHostVulkan();
+            return result != null ? result : "UNSUPPORTED|reason=null_probe";
+        } catch (Throwable error) {
+            return "UNSUPPORTED|reason=" + error.getClass().getSimpleName();
+        }
+    }
     private static native boolean hasPresented();
     private static native long getPresentedExtent();
     private static native int getPresentedFps();
@@ -34,11 +51,47 @@ public final class MavkDisplayService extends Service {
                 throws android.os.RemoteException {
             if(code==INTERFACE_TRANSACTION){reply.writeString(INTERFACE);return true;}
             if(Binder.getCallingUid()!=android.os.Process.myUid())throw new SecurityException("Same UID required");
-            if(code!=START&&code!=STOP&&code!=STATUS&&code!=FPS)return super.onTransact(code,data,reply,flags);
+            if(code!=START&&code!=STOP&&code!=STATUS&&code!=FPS&&code!=ADD_LANE&&code!=UPDATE_SURFACE)return super.onTransact(code,data,reply,flags);
             data.enforceInterface(INTERFACE);
             long requestedOwner=data.readLong();
-            if(code!=START)data.enforceNoDataAvail();
+            if(code==STOP||code==STATUS||code==FPS)data.enforceNoDataAvail();
             if(code==STOP){stopChannel(requestedOwner);reply.writeNoException();return true;}
+            if(code==UPDATE_SURFACE){
+                Surface updated=data.readTypedObject(Surface.CREATOR);
+                data.enforceNoDataAvail();
+                boolean applied=false;
+                try{
+                    synchronized(MavkDisplayService.this){
+                        if(running && owner==requestedOwner && nativeLoaded && (updated==null || updated.isValid())){
+                            applied=updateSurface(updated);
+                        }
+                    }
+                }finally{if(updated!=null)updated.release();}
+                reply.writeNoException();reply.writeInt(applied?1:0);return true;
+            }
+            if(code==ADD_LANE){
+                ParcelFileDescriptor laneFd=data.readTypedObject(ParcelFileDescriptor.CREATOR);
+                ParcelFileDescriptor donePipe=data.readTypedObject(ParcelFileDescriptor.CREATOR);
+                data.enforceNoDataAvail();
+                synchronized(MavkDisplayService.this){
+                    if(!running||owner!=requestedOwner||laneFd==null||donePipe==null){
+                        close(laneFd);close(donePipe);
+                        throw new IllegalStateException("Renderer inactive or invalid relay lane");
+                    }
+                    lanes.add(laneFd);
+                }
+                new Thread(()->{
+                    try{
+                        runRelayLane(laneFd.getFd());
+                    }catch(Throwable error){
+                        android.util.Log.w("UAVF-Mavk","Relay lane stopped",error);
+                    }finally{
+                        synchronized(MavkDisplayService.this){lanes.remove(laneFd);}
+                        close(laneFd);close(donePipe);
+                    }
+                },"UAVF-Mavk-lane").start();
+                reply.writeNoException();return true;
+            }
             if(code==FPS){
                 int fps=-1;
                 synchronized(MavkDisplayService.this){
@@ -62,6 +115,7 @@ public final class MavkDisplayService extends Service {
             }
             ParcelFileDescriptor fd=data.readTypedObject(ParcelFileDescriptor.CREATOR);
             Surface target=data.readTypedObject(Surface.CREATOR);
+            int targetRefreshHz=data.dataAvail()>=Integer.BYTES?data.readInt():60;
             data.enforceNoDataAvail();
             synchronized(MavkDisplayService.this){
                 if(running||requestedOwner==0||fd==null||target==null||!target.isValid()){
@@ -70,22 +124,30 @@ public final class MavkDisplayService extends Service {
                 }
                 running=true;owner=requestedOwner;nativeLoaded=false;legacyExtent=0;activeReport=null;channel=fd;surface=target;
             }
+            System.loadLibrary("mavk_runtime_probe");
+            try{setTargetRefreshHz(targetRefreshHz);}catch(UnsatisfiedLinkError ignored){}
+            resetPresented();
+            nativeLoaded=true;
             new Thread(()->{
                 int status=90;
                 File reports=getExternalFilesDir(null);
                 if(reports==null)reports=getFilesDir();
                 File report=new File(reports,"mavk-runtime-report.txt");
                 try{
-                    System.loadLibrary("mavk_runtime_probe");
-                    resetPresented();
                     activeReport=report;
-                    nativeLoaded=true;
-                    status=runNative(report.getAbsolutePath(),fd.getFd(),target);
+                    File socketDir=new File(getFilesDir(),"vkb");
+                    socketDir.mkdirs();
+                    status=runNative(socketDir.getAbsolutePath(),fd.getFd(),target);
                 }catch(Throwable error){
                     android.util.Log.e("UAVF-Mavk","Renderer stopped",error);
                 }finally{
                     synchronized(MavkDisplayService.this){
                         close(channel);channel=null;surface=null;owner=0;
+                        for(ParcelFileDescriptor lane:lanes){
+                            try{android.system.Os.shutdown(lane.getFileDescriptor(),android.system.OsConstants.SHUT_RDWR);}catch(Exception ignored){}
+                            close(lane);
+                        }
+                        lanes.clear();
                         target.release();running=false;
                     }
                     // API compatibility fix from villager1314, 0987dd4b5ac161370971245e33c46331e75b970a.
@@ -121,6 +183,10 @@ public final class MavkDisplayService extends Service {
     private static void close(ParcelFileDescriptor fd){if(fd!=null)try{fd.close();}catch(IOException ignored){}}
     private synchronized void stopChannel(){
         if(channel!=null)try{android.system.Os.shutdown(channel.getFileDescriptor(),android.system.OsConstants.SHUT_RDWR);}catch(Exception ignored){}
+        for(ParcelFileDescriptor lane:lanes){
+            try{android.system.Os.shutdown(lane.getFileDescriptor(),android.system.OsConstants.SHUT_RDWR);}catch(Exception ignored){}
+        }
+        if(nativeLoaded)try{stopNative();}catch(UnsatisfiedLinkError ignored){}
         // The native worker owns the descriptor until its blocking read returns.
     }
     private synchronized void stopChannel(long requestedOwner){

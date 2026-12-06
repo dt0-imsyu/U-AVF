@@ -304,3 +304,13 @@ if [ -s /usr/local/sbin/stage-uavf-encoded-runtime.sh ]; then
     echo 'LV:ENCODED_RUNTIME=UNAVAILABLE RAW_FALLBACK=RETAINED' >/dev/console
   fi
 fi
+
+# Guard software-fallback OpenGL against LLVM 20 ARMv9 SVE SIGILL when KVM/AVF
+# exposes an ARMv9 MIDR without HWCAP_SVE. Hardware Mavk/Zink sessions override
+# GALLIUM_DRIVER=zink explicitly in gnome-shell-mavk.
+if [ "$(uname -m 2>/dev/null || true)" = "aarch64" ] && ! grep -qw sve /proc/cpuinfo 2>/dev/null; then
+  rootfs="${rootmnt:-/root}"
+  mkdir -p "$rootfs/etc/environment.d"
+  printf 'GALLIUM_DRIVER=softpipe\n' > "$rootfs/etc/environment.d/80-uavf-software-fallback.conf"
+  echo 'LV:SOFTWARE_FALLBACK_GUARD=SOFTPIPE_NO_SVE' >/dev/console
+fi

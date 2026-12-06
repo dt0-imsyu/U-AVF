@@ -44,8 +44,10 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
     private TextView fpsLabel;
     private int lastFps=-1;
     private int frameWidth=1920,frameHeight=1200;
+    private int lastSurfaceWidth,lastSurfaceHeight;
     private IBinder renderer;
     private ParcelFileDescriptor graphics,input;
+    private MaliBridgeConnectionPool pool;
     private boolean rendererStarted;
     private volatile boolean closed;
     private boolean bound,firstFrame,sessionReady,notified;
@@ -116,7 +118,7 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             if(fps>=0)fpsLabel.setText(fps+" FPS");
         }
         fpsLabel.setVisibility(fps>=0 && viewportVisible.getAsBoolean()?View.VISIBLE:View.GONE);
-        main.postDelayed(this,1000);
+        main.postDelayed(this,250);
     }};
     private final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName name,IBinder binder){
@@ -131,11 +133,16 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
                         data.writeLong(owner);
                         data.writeTypedObject(channel,0);
                         data.writeTypedObject(surface.getHolder().getSurface(),0);
+                        data.writeInt(refreshHz);
                         if(!binder.transact(MavkDisplayService.START,data,reply,0))throw new java.io.IOException("Renderer transaction unavailable");
                         reply.readException();
                     }finally{data.recycle();reply.recycle();}
                     synchronized(channelLock){
-                        if(!closed)rendererStarted=true;
+                        if(!closed){
+                            rendererStarted=true;
+                            pool=new MaliBridgeConnectionPool(MavkDisplayRuntime.this::connectLane,fd->relayLane(binder,fd),23);
+                            pool.start();
+                        }
                     }
                     if(closed){stopRenderer(binder);return;}
                     main.post(checkFrame);
@@ -159,6 +166,10 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
         closeChannel(channel);
         return false;
     }
+    private ParcelFileDescriptor connectLane(int port)throws ReflectiveOperationException,java.io.IOException{
+        if(closed)throw new java.io.IOException("Mavk display closed");
+        return (ParcelFileDescriptor)vm.getClass().getMethod("connectVsock",long.class).invoke(vm,(long)port);
+    }
     private ParcelFileDescriptor connect(long port,long timeout)throws Exception{
         long until=android.os.SystemClock.elapsedRealtime()+timeout;
         Exception last=null;
@@ -168,15 +179,41 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
         }
         throw new java.io.IOException("App-owned channel "+port+" unavailable",last);
     }
+    private void pushSurfaceUpdate(android.view.Surface updated){
+        IBinder binder=renderer;
+        if(binder==null||!rendererStarted)return;
+        if(updated!=null&&!updated.isValid())return;
+        Parcel data=Parcel.obtain(),reply=Parcel.obtain();
+        try{
+            data.writeInterfaceToken(MavkDisplayService.INTERFACE);
+            data.writeLong(owner);
+            data.writeTypedObject(updated,0);
+            if(binder.transact(MavkDisplayService.UPDATE_SURFACE,data,reply,0))reply.readException();
+        }catch(Exception ignored){}
+        finally{data.recycle();reply.recycle();}
+    }
     @Override public void surfaceCreated(SurfaceHolder holder){
-        if(closed||bound)return;
+        if(closed)return;
+        var frame=holder.getSurfaceFrame();
+        if(frame!=null){lastSurfaceWidth=frame.width();lastSurfaceHeight=frame.height();}
         holder.getSurface().setFrameRate(refreshHz,android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        if(bound){
+            pushSurfaceUpdate(holder.getSurface());
+            return;
+        }
         bound=activity.bindService(new Intent(activity,MavkDisplayService.class),connection,Context.BIND_AUTO_CREATE);
         if(!bound)fail("Mavk renderer service unavailable");
     }
-    @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){}
+    @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){
+        if(closed||!rendererStarted||width<=0||height<=0)return;
+        if(width==lastSurfaceWidth && height==lastSurfaceHeight)return;
+        lastSurfaceWidth=width;lastSurfaceHeight=height;
+        pushSurfaceUpdate(holder.getSurface());
+    }
     @Override public void surfaceDestroyed(SurfaceHolder holder){
-        if(!closed)fail("Mavk Surface changed; reconnect the display session");
+        if(closed)return;
+        lastSurfaceWidth=0;lastSurfaceHeight=0;
+        pushSurfaceUpdate(null);
     }
     // SurfaceControl children are not the SurfaceView BufferQueue: PixelCopy
     // of that queue cannot validate AHB presentation. Ask the shared presenter
@@ -212,15 +249,44 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
         try{android.system.Os.shutdown(channel.getFileDescriptor(),android.system.OsConstants.SHUT_RDWR);}catch(Exception ignored){}
         try{channel.close();}catch(Exception ignored){}
     }
+    private int relayLane(IBinder binder,int fd){
+        if(closed)return 0;
+        ParcelFileDescriptor[] pipe=null;
+        ParcelFileDescriptor dup=null;
+        Parcel data=Parcel.obtain(),reply=Parcel.obtain();
+        try{
+            pipe=ParcelFileDescriptor.createPipe();
+            dup=ParcelFileDescriptor.fromFd(fd);
+            data.writeInterfaceToken(MavkDisplayService.INTERFACE);
+            data.writeLong(owner);
+            data.writeTypedObject(dup,0);
+            data.writeTypedObject(pipe[1],0);
+            if(!binder.transact(MavkDisplayService.ADD_LANE,data,reply,0))return 1;
+            reply.readException();
+        }catch(Throwable ignored){
+            return 1;
+        }finally{
+            data.recycle();reply.recycle();
+            if(dup!=null)try{dup.close();}catch(Exception ignored){}
+            if(pipe!=null)try{pipe[1].close();}catch(Exception ignored){}
+        }
+        try(var in=new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])){
+            while(!closed && in.read()>=0){}
+        }catch(Exception ignored){}
+        return 0;
+    }
     @Override public void close(){
         ParcelFileDescriptor oldInput,oldGraphics;
+        MaliBridgeConnectionPool oldPool;
         boolean stop;
         synchronized(channelLock){
             if(closed)return;
             closed=true;
             oldInput=input;oldGraphics=graphics;input=null;graphics=null;
+            oldPool=pool;pool=null;
             stop=rendererStarted;rendererStarted=false;
         }
+        if(oldPool!=null)oldPool.close();
         main.removeCallbacks(checkFrame);main.removeCallbacks(sampleFps);inputReady.accept(null);
         if(fpsLabel!=null&&fpsLabel.getParent() instanceof FrameLayout parent)parent.removeView(fpsLabel);
         fpsLabel=null;

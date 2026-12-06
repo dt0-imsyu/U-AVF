@@ -51,12 +51,16 @@ final class UbuntuLiveSessionMedia {
     }
 
     Prepared prepare(Profile profile, boolean useProductDefaults, DisplaySettings display, boolean skipIsoDigest,
-                     boolean forceSoftwareGraphics)
+                     boolean forceSoftwareGraphics, boolean mavkExperiment)
             throws Exception {
         AvfGuest.requireStopped(context, AvfGuest.UBUNTU_VM);
         File source = new File(context.getExternalFilesDir(null), UbuntuIsoImport.NAME);
         if (!source.isFile()) throw new IllegalStateException("Choose the official Ubuntu ISO first.");
-        var graphics = forceSoftwareGraphics ? GraphicsProfile.Mode.SOFTWARE_X11
+        if (mavkExperiment && (forceSoftwareGraphics || !profile.supportsEncodedDisplay())) {
+            throw new IllegalStateException("Mavk Live requires the Linux-first graphics test profile.");
+        }
+        var graphics = mavkExperiment ? GraphicsProfile.Mode.MAVK
+                : forceSoftwareGraphics ? GraphicsProfile.Mode.SOFTWARE_X11
                 : GraphicsProfile.requested(preferences);
         if (useProductDefaults && graphics == GraphicsProfile.Mode.BASELINE
                 && !(MavkRuntimeAssets.ENABLED && display.mavkRequested())
@@ -65,9 +69,10 @@ final class UbuntuLiveSessionMedia {
         }
         if (useProductDefaults && graphics == GraphicsProfile.Mode.BASELINE) selectProductRenderer();
         boolean baseline = graphics == GraphicsProfile.Mode.BASELINE;
-        boolean mavkRequested = MavkRuntimeAssets.ENABLED && profile.supportsEncodedDisplay()
+        boolean mavkRequested = mavkExperiment || MavkRuntimeAssets.ENABLED && profile.supportsEncodedDisplay()
                 && (graphics == GraphicsProfile.Mode.MAVK || baseline && display.mavkRequested());
-        MavkRuntimeAssets mavk = mavkRequested ? MavkRuntimeAssets.load(context) : null;
+        MavkRuntimeAssets mavk = mavkExperiment ? MavkRuntimeAssets.loadLiveExperiment(context)
+                : mavkRequested ? MavkRuntimeAssets.load(context) : null;
         boolean encodedGeometry = profile.supportsEncodedDisplay() && !mavkRequested
                 && (baseline || graphics == GraphicsProfile.Mode.VIRGL) && display.encodedEnabled()
                 && files.hasAsset(UbuntuLiveMedia.Profile.ENCODED.asset());

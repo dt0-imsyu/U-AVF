@@ -43,30 +43,38 @@ final class AvfConfigAdapter {
                 .newInstance(context);
         AvfCapabilities.required(builder, "setProtectedVm", boolean.class, false);
         AvfCapabilities.required(builder, "setMemoryBytes", long.class, memoryBytes);
-        if (AvfLaunchProfile.ONE_CPU.equals(topology)) {
-            // The framework default is one CPU. The disposable guest verifies the
-            // actual count on builds that do not publish the explicit API.
-            int value;
-            try {
-                value = topologyValue(config, topology);
-            } catch (NoSuchFieldException absent) {
-                // No field to pass. Keep the platform default.
-                return builder;
-            }
-            AvfCapabilities.optional(builder, "setCpuTopology", int.class, value);
-        } else {
-            AvfCapabilities.required(builder, "setCpuTopology", int.class, topologyValue(config, topology));
-        }
+        configureTopology(builder, config, topology);
         return builder;
     }
 
-    private static int topologyValue(Class<?> config, String topology) throws ReflectiveOperationException {
-        var field = config.getField(topology);
-        if (field.getType() != int.class || !java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
-            throw new AvfCapabilities.Failure(AvfCapabilities.Kind.SIGNATURE_MISMATCH,
-                    config.getName() + "." + topology + " must be a static int", null);
+    static boolean configureTopology(Object builder, Class<?> config, String topology)
+            throws ReflectiveOperationException {
+        var value = topologyValue(config, topology);
+        return value != null && AvfCapabilities.optional(builder, "setCpuTopology", int.class, value);
+    }
+
+    static boolean configureUart(Object builder) throws ReflectiveOperationException {
+        return AvfCapabilities.optional(builder, "setConsoleInputDevice", String.class, "ttyS0");
+    }
+
+    static boolean configureRawInput(Object raw) {
+        try {
+            return AvfCapabilities.clearRawInputDevices(raw);
+        } catch (ReflectiveOperationException | SecurityException | LinkageError unavailable) {
+            android.util.Log.i("UAVF-AVF", "Keeping the framework default for inputDevices", unavailable);
+            return false;
         }
-        return field.getInt(null);
+    }
+
+    private static Integer topologyValue(Class<?> config, String topology) {
+        try {
+            var field = config.getField(topology);
+            if (field.getType() == int.class && java.lang.reflect.Modifier.isStatic(field.getModifiers()))
+                return field.getInt(null);
+        } catch (ReflectiveOperationException | SecurityException | LinkageError unavailable) {
+            return null;
+        }
+        return null;
     }
 
     static String ubuntuTopology(Context context, long memoryBytes, String requested)
@@ -74,14 +82,14 @@ final class AvfConfigAdapter {
         if (!AvfLaunchProfile.MATCH_HOST.equals(requested)) return requested;
         Class<?> config = AvfCapabilities.type(AVF + "VirtualMachineConfig");
         try {
-            topologyValue(config, requested);
+            if (topologyValue(config, requested) == null) return AvfLaunchProfile.ONE_CPU;
             var builder = AvfCapabilities.type(config.getName() + "$Builder");
             AvfCapabilities.method(builder, "setCpuTopology", int.class);
             return requested;
-        } catch (NoSuchFieldException | NoSuchMethodException missing) {
+        } catch (NoSuchMethodException | AvfCapabilities.Failure missing) {
             var tested = AvfLaunchProfile.current(context);
             if (tested != null && tested.memoryBytes() == memoryBytes) return tested.topology();
-            throw missing;
+            return AvfLaunchProfile.ONE_CPU;
         }
     }
 }

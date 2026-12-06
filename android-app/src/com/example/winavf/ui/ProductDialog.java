@@ -26,7 +26,8 @@ public final class ProductDialog {
         RENAME("Переименовать…", StrokeIcon.Kind.RENAME), SETTINGS("Параметры", StrokeIcon.Kind.SETTINGS),
         DIAGNOSTICS("Диагностика", StrokeIcon.Kind.CHECKLIST), REINSTALL("Переустановить…", StrokeIcon.Kind.REINSTALL),
         DELETE("Удалить…", StrokeIcon.Kind.DELETE),
-        START("Запустить", StrokeIcon.Kind.PLAY), PICK_ISO("Выбрать ISO…", StrokeIcon.Kind.FOLDER),
+        START("Запустить", StrokeIcon.Kind.PLAY), START_MAVK("Start with Mavk (test)", StrokeIcon.Kind.PLAY),
+        PICK_ISO("Выбрать ISO…", StrokeIcon.Kind.FOLDER),
         DOWNLOAD_ISO("Скачать ISO", StrokeIcon.Kind.DOWNLOAD), RESOURCES("Ресурсы", StrokeIcon.Kind.SETTINGS),
         MEMORY("Память", StrokeIcon.Kind.MEMORY), CPU("Процессор", StrokeIcon.Kind.CPU);
 

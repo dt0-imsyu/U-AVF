@@ -136,10 +136,10 @@ final class ConsoleLoopbackProbe {
         Class<?> configType = AvfCapabilities.type(AVF + "VirtualMachineConfig");
         Object builder = AvfCapabilities.type(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
         set(builder, "setProtectedVm", boolean.class, false);
-        set(builder, "setDebugLevel", int.class, 1);
-        set(builder, "setCpuTopology", int.class, configType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+        AvfCapabilities.optional(builder, "setDebugLevel", int.class, 1);
+        AvfConfigAdapter.configureTopology(builder, configType, AvfLaunchProfile.ONE_CPU);
         set(builder, "setMemoryBytes", long.class, 512L << 20);
-        set(builder, "setConsoleInputDevice", String.class, "ttyS0");
+        AvfConfigAdapter.configureUart(builder);
         set(builder, "setVmOutputCaptured", boolean.class, true);
         set(builder, "setVmConsoleInputSupported", boolean.class, true);
         set(builder, "setCustomImageConfig", imageType, invoke(image, "build"));

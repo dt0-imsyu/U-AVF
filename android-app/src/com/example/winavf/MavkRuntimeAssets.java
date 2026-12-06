@@ -7,7 +7,7 @@ import java.util.zip.ZipFile;
 
 /** Immutable, signed-APK description of the opt-in Live-only Mavk prefix. */
 final class MavkRuntimeAssets {
-    static final boolean ENABLED = false;
+    static final boolean ENABLED = true;
     static final String MANIFEST="uavf-mavk-runtime.json";
     static final String PREFIX="p7-platform-prefix-mavk-live.img";
     static final String BASE="p7-platform-prefix-virgl-gbm-linux-first-cu120-xdamage-composite-overlay.img";
@@ -15,8 +15,28 @@ final class MavkRuntimeAssets {
     static final long PREFIX_BYTES=134217728L;
     final String sha256;
     private MavkRuntimeAssets(String sha256){this.sha256=sha256;}
+    static boolean liveExperiment(Context context) {
+        if (!"com.example.winavf.releaseqa".equals(context.getPackageName())) return false;
+        try {
+            var info = context.getPackageManager().getApplicationInfo(context.getPackageName(),
+                    android.content.pm.PackageManager.GET_META_DATA);
+            return info.metaData != null && info.metaData.getBoolean("com.example.winavf.MAVK_LIVE_EXPERIMENT");
+        } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+            return false;
+        }
+    }
+
     static MavkRuntimeAssets load(Context context)throws Exception {
         if (!ENABLED) throw new java.io.IOException("Mavk is disabled for U-AVF 1.2.5");
+        return readBundledAssets(context);
+    }
+
+    static MavkRuntimeAssets loadLiveExperiment(Context context)throws Exception {
+        if (!liveExperiment(context)) throw new java.io.IOException("Mavk Live is available only in the graphics test build.");
+        return readBundledAssets(context);
+    }
+
+    private static MavkRuntimeAssets readBundledAssets(Context context)throws Exception {
         String text;
         try(InputStream in=context.getAssets().open(MANIFEST)){
             byte[] bytes=in.readNBytes(8193);

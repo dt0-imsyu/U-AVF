@@ -99,7 +99,10 @@ final class UbuntuDisplaySession {
     }
 
     private void openTransport(Object vm, int epoch, boolean forceRaw) {
-        if (!forceRaw && MavkRuntimeAssets.ENABLED && preferences.getBoolean("linux_current_boot_mavk", false)) {
+        boolean liveExperiment = preferences.getBoolean("linux_current_boot_temporary", false)
+                && MavkRuntimeAssets.liveExperiment(activity);
+        if (!forceRaw && (MavkRuntimeAssets.ENABLED || liveExperiment)
+                && preferences.getBoolean("linux_current_boot_mavk", false)) {
             openMavk(vm, epoch);
             return;
         }
@@ -264,8 +267,7 @@ final class UbuntuDisplaySession {
     private boolean compatibilityWorkspaceBoot() {
         return GraphicsProfile.Mode.PLATFORM_2D.name().equals(
                     preferences.getString("linux_current_boot_graphics_profile", ""))
-                && !preferences.getBoolean("linux_current_boot_temporary", false)
-                && UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences);
+                && !preferences.getBoolean("linux_current_boot_temporary", false);
     }
 
     private void connectRaw(Object vm, int epoch, long deadline, long recoveryBudget,

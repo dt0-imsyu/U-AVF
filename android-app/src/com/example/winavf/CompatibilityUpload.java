@@ -105,6 +105,20 @@ final class CompatibilityUpload {
             if(fields.has(name))payload.put(name,fields.get(name));
         if (usesShortDevicePath && fields.has("failureCodes")) payload.put("failureCodes", fields.get("failureCodes"));
         if (usesShortDevicePath && fields.has("failureContext")) payload.put("failureContext", fields.get("failureContext"));
+        JSONObject snapshot = usesShortDevicePath ? fields.optJSONObject("avfSnapshot") : null;
+        JSONObject snapshotWrite = null;
+        if (snapshot != null) {
+            String hash = snapshot.getString("hash");
+            payload.put("avfSnapshotHash", value(hash));
+            if (fields.has("avfApiFailure")) payload.put("avfApiFailure", fields.get("avfApiFailure"));
+            var snapshotFields = new JSONObject().put("hash", value(hash)).put("owner", value(uid))
+                    .put("jarSha256", value(snapshot.getString("jarSha256")))
+                    .put("moduleVersion", value(snapshot.getString("moduleVersion")))
+                    .put("inventory", value(snapshot.getString("inventory")));
+            snapshotWrite = new JSONObject().put("update", new JSONObject()
+                    .put("name", DOCUMENTS + "/avf_api_snapshots/" + hash + "/installations/" + uid)
+                    .put("fields", snapshotFields));
+        }
         payload.put("schemaVersion",integer(CompatibilityReportSchema.VERSION))
                 .put("owner",value(uid)).put("testId",value(testId))
                 .put("timestamp",value(testId.substring(0,23)))
@@ -117,7 +131,9 @@ final class CompatibilityUpload {
             JSONObject write=create(report,payload).put("updateTransforms",new JSONArray().put(
                     new JSONObject().put("fieldPath","submittedAt").put("setToServerValue","REQUEST_TIME")));
             try {
-                post(FIRESTORE+":commit","application/json",new JSONObject().put("writes",new JSONArray().put(write)).toString(),token);
+                var writes = new JSONArray();
+                if (snapshotWrite != null) writes.put(snapshotWrite);
+                post(FIRESTORE+":commit","application/json",new JSONObject().put("writes",writes.put(write)).toString(),token);
                 if (usesShortDevicePath) rememberSharedRun(auth, testId, directModel);
                 return "Report sent to developers";
             } catch(IOException error) {

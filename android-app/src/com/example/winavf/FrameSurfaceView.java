@@ -21,18 +21,18 @@ final class FrameSurfaceView extends View {
         default void onPointerCaptureChanged(boolean captured) { }
     }
 
-    private Bitmap bitmap;
-    private boolean encodedMode;
-    private int encodedWidth, encodedHeight;
+    private volatile Bitmap bitmap;
+    private volatile boolean encodedMode;
+    private volatile int encodedWidth, encodedHeight;
     synchronized void setEncodedMode(boolean enabled, int width, int height) {
         encodedMode=enabled; encodedWidth=width; encodedHeight=height;
         setBackgroundColor(enabled ? Color.TRANSPARENT : Color.BLACK);
         invalidate();
     }
-    private int imageWidth() { return encodedMode ? encodedWidth : bitmap.getWidth(); }
-    private int imageHeight() { return encodedMode ? encodedHeight : bitmap.getHeight(); }
+    private int imageWidth() { Bitmap b = bitmap; return encodedMode ? encodedWidth : (b != null ? b.getWidth() : 0); }
+    private int imageHeight() { Bitmap b = bitmap; return encodedMode ? encodedHeight : (b != null ? b.getHeight() : 0); }
     private int[] argb;
-    private InputListener inputListener;
+    private volatile InputListener inputListener;
     private boolean captureRequested;
     private int capturedButtons;
     private long preparedFrames;
@@ -180,35 +180,38 @@ final class FrameSurfaceView extends View {
         }
     }
 
-    @Override public synchronized boolean onTouchEvent(MotionEvent event) {
-        if ((!encodedMode && bitmap == null) || inputListener == null) return false;
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        InputListener listener = inputListener;
+        int imgW = imageWidth(), imgH = imageHeight();
+        if ((!encodedMode && bitmap == null) || listener == null || imgW <= 0 || imgH <= 0) return false;
         int action = event.getActionMasked();
         if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
                 && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return false;
-        float scale = Math.min(getWidth() / (float) imageWidth(), getHeight() / (float) imageHeight());
-        float left = (getWidth() - imageWidth() * scale) / 2f;
-        float top = (getHeight() - imageHeight() * scale) / 2f;
+        float scale = Math.min(getWidth() / (float) imgW, getHeight() / (float) imgH);
+        float left = (getWidth() - imgW * scale) / 2f;
+        float top = (getHeight() - imgH * scale) / 2f;
         int x = (int) ((event.getX() - left) / scale);
         int y = (int) ((event.getY() - top) / scale);
         if (action == MotionEvent.ACTION_DOWN &&
-                (x < 0 || y < 0 || x >= imageWidth() || y >= imageHeight())) return false;
-        x = Math.max(0, Math.min(imageWidth() - 1, x));
-        y = Math.max(0, Math.min(imageHeight() - 1, y));
+                (x < 0 || y < 0 || x >= imgW || y >= imgH)) return false;
+        x = Math.max(0, Math.min(imgW - 1, x));
+        y = Math.max(0, Math.min(imgH - 1, y));
         // Mouse button transitions arrive through onGenericMotionEvent; do
         // not turn a right click into a simultaneous left click here.
-        inputListener.onPointer(x, y, event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+        listener.onPointer(x, y, event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
                 ? MotionEvent.ACTION_MOVE : action);
         return true;
     }
 
-    @Override public synchronized boolean onGenericMotionEvent(MotionEvent event) {
-        if ((!encodedMode && bitmap == null) || inputListener == null || !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE))
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        InputListener listener = inputListener;
+        if ((!encodedMode && bitmap == null) || listener == null || !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE))
             return super.onGenericMotionEvent(event);
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_SCROLL) {
             int horizontal = Math.round(event.getAxisValue(MotionEvent.AXIS_HSCROLL));
             int vertical = Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL));
-            if (horizontal != 0 || vertical != 0) inputListener.onScroll(horizontal, vertical);
+            if (horizontal != 0 || vertical != 0) listener.onScroll(horizontal, vertical);
             return true;
         }
         if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
@@ -217,16 +220,18 @@ final class FrameSurfaceView extends View {
                     : button == MotionEvent.BUTTON_TERTIARY ? 2
                     : button == MotionEvent.BUTTON_SECONDARY ? 3 : 0;
             if (xButton == 0) return false;
-            inputListener.onMouseButton(xButton, action == MotionEvent.ACTION_BUTTON_PRESS);
+            listener.onMouseButton(xButton, action == MotionEvent.ACTION_BUTTON_PRESS);
             return true;
         }
         if (action == MotionEvent.ACTION_HOVER_MOVE) {
-            float scale = Math.min(getWidth() / (float) imageWidth(), getHeight() / (float) imageHeight());
-            float left = (getWidth() - imageWidth() * scale) / 2f;
-            float top = (getHeight() - imageHeight() * scale) / 2f;
-            int x = Math.max(0, Math.min(imageWidth() - 1, (int) ((event.getX() - left) / scale)));
-            int y = Math.max(0, Math.min(imageHeight() - 1, (int) ((event.getY() - top) / scale)));
-            inputListener.onPointer(x, y, MotionEvent.ACTION_MOVE);
+            int imgW = imageWidth(), imgH = imageHeight();
+            if (imgW <= 0 || imgH <= 0) return false;
+            float scale = Math.min(getWidth() / (float) imgW, getHeight() / (float) imgH);
+            float left = (getWidth() - imgW * scale) / 2f;
+            float top = (getHeight() - imgH * scale) / 2f;
+            int x = Math.max(0, Math.min(imgW - 1, (int) ((event.getX() - left) / scale)));
+            int y = Math.max(0, Math.min(imgH - 1, (int) ((event.getY() - top) / scale)));
+            listener.onPointer(x, y, MotionEvent.ACTION_MOVE);
             return true;
         }
         return super.onGenericMotionEvent(event);

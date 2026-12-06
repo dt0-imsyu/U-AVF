@@ -23,6 +23,7 @@ p.add_argument('--qa-isolated',action='store_true',help='Private side-by-side ac
 p.add_argument('--qa-debuggable',action='store_true',help='Enable run-as only for the isolated acceptance app')
 p.add_argument('--mavk-runtime-dir',type=Path,help='Opt-in experimental Live prefix/manifest')
 p.add_argument('--mavk-native-library',type=Path)
+p.add_argument('--mavk-installer-prefix',type=Path,help='Audited replacement for uavf-install-platform-mavk-r2.img')
 p.add_argument('--require-ubuntu-desktop-choices',action='store_true')
 p.add_argument('--windows-display-broker',type=Path)
 p.add_argument('--windows-setup-fat-library',type=Path)
@@ -60,12 +61,25 @@ if a.mavk_runtime_dir:
                   'lib/arm64-v8a/libmavk_runtime_probe.so':a.mavk_native_library}
 repo=Path(__file__).resolve().parents[2]
 compatibility_entries={}
-if a.compatibility_assets or a.shared_compatibility_firmware:
+require_shared_firmware = bool(re.match(r'^1\.(?:2\.[56]|3)(?:$|[.-])', a.version_name))
+require_mavk_firmware = bool(a.mavk_runtime_dir and require_shared_firmware)
+if a.compatibility_assets or a.shared_compatibility_firmware or require_mavk_firmware:
     spec=importlib.util.spec_from_file_location('compatibility_assets', Path(__file__).with_name('compatibility-assets.py'))
     compatibility_module=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(compatibility_module)
 if a.compatibility_assets:
     compatibility_entries=compatibility_module.validate(a.base,a.compatibility_assets)
+if a.mavk_installer_prefix:
+    installer=a.mavk_installer_prefix
+    if installer.stat().st_size != 128 * 1024**2:
+        p.error('The Mavk Ubuntu installer must be a 128 MiB prefix')
+    media_source = repo/'android-app/src/com/example/winavf/UbuntuWorkspaceMedia.java'
+    expected, = re.findall(r'UBUNTU_INSTALL_MAVK_PREFIX_SHA256 = "([0-9A-F]{64})"', media_source.read_text(encoding='utf-8'))
+    with installer.open('rb') as stream:
+        actual = hashlib.file_digest(stream, 'sha256').hexdigest().upper()
+    if actual != expected:
+        p.error('The Mavk Ubuntu installer does not match UBUNTU_INSTALL_MAVK_PREFIX_SHA256')
+    mavk_entries['assets/uavf-install-platform-mavk-r2.img']=installer
 if a.compatibility_ubuntu_installer:
     name='assets/uavf-compat125-ubuntu-installer.img'
     if name in compatibility_entries:
@@ -164,6 +178,10 @@ installer_check=[__import__('sys').executable,str(Path(__file__).with_name('veri
 if a.require_ubuntu_desktop_choices:
     installer_check.append('--require-desktop-choices')
 a.output.mkdir(parents=True,exist_ok=False)
+if require_mavk_firmware:
+    mavk_stage = tempfile.TemporaryDirectory(prefix='mavk-live-', dir=a.output)
+    mavk_entries.update(compatibility_module.stage_mavk_firmware(
+        a.base, Path(mavk_stage.name), prefix, description, windows_entries.get(windows_runtime)))
 android='{http://schemas.android.com/apk/res/android}'
 ET.register_namespace('android','http://schemas.android.com/apk/res/android')
 manifest=ET.parse(repo/'android-app/AndroidManifest.xml')
@@ -183,6 +201,11 @@ if a.qa_isolated:
             if name.startswith('.'):component.set(android+attribute,original_package+name)
     app.set(android+'label','U-AVF Release QA')
     qa_args=['--rename-manifest-package','com.example.winavf.releaseqa']
+    if require_mavk_firmware and re.match(r'^1\.3(?:$|[.-])', a.version_name):
+        ET.SubElement(app, 'meta-data', {
+            android+'name': 'com.example.winavf.MAVK_LIVE_EXPERIMENT',
+            android+'value': 'true',
+        })
 manifest.write(a.output/'AndroidManifest.xml',encoding='utf-8',xml_declaration=True)
 resources=subprocess.run([str(a.aapt2),'dump','resources',str(a.base)],capture_output=True,text=True,check=True).stdout
 ids=re.findall(r'resource (0x[0-9a-fA-F]+) ([\w]+/[\w]+)',resources)
@@ -242,19 +265,23 @@ with zipfile.ZipFile(a.base) as original,zipfile.ZipFile(a.output/'resource-base
     for name,path in legal.items():result.writestr('assets/legal/'+name,path.read_bytes())
     result.writestr('assets/legal/THIRD_PARTY_NOTICES.txt',notice_text.encode('utf-8'))
 subprocess.run(installer_check,check=True)
-require_shared_firmware = bool(re.match(r'^1\.2\.5(?:$|[.-])', a.version_name))
 if windows_runtime in windows_assets or require_shared_firmware:
     command = [__import__('sys').executable, str(Path(__file__).with_name('verify-windows-iso-runtime.py')),
                '--apk', str(a.output/'unsigned.apk'),
                '--source', str(repo/'android-app/src/com/example/winavf/WindowsIsoBootRuntime.java')]
     if require_shared_firmware:
         command.append('--require-shared-firmware')
+    if require_mavk_firmware:
+        command.append('--require-mavk-firmware')
     subprocess.run(command, check=True)
 # A packaged .so with missing JNI methods passed every earlier check and broke
 # Windows ISO selection at runtime. Fail the build instead.
 native_check=[__import__('sys').executable,str(Path(__file__).with_name('verify-native-symbols.py')),
               '--apk',str(a.output/'unsigned.apk'),'--source',str(repo/'android-app/src'),
               '--allow-missing','com_example_winavf_MavkDisplayService.getPresentedExtent']
+if a.qa_isolated and a.mavk_runtime_dir:
+    # Older reference renderers omit the optional FPS counter. The app hides it.
+    native_check.extend(('--allow-missing', 'com_example_winavf_MavkDisplayService.getPresentedFps'))
 subprocess.run(native_check,check=True)
 # libudfread pinned the UDF partition number to 0 while retail Windows ARM64
 # ISOs use 2989, so every ISO selection failed with "Could not read the UDF

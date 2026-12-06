@@ -108,13 +108,9 @@ final class UbuntuVmConfig {
 
     private static Gpu gpu(SharedPreferences prefs, Intent intent, Options options) {
         var profile = options.graphics(prefs, intent);
-        if (!profile.display() || profile.mode() == GraphicsProfile.Mode.PLATFORM_2D
-                || profile.mode() == GraphicsProfile.Mode.SOFTWARE_X11) return null;
+        if (!profile.gpu()) return null;
         if (profile.mode() == GraphicsProfile.Mode.VIRGL) {
             return new Gpu("virglrenderer", false, new String[]{"virgl2"}, null);
-        }
-        if (profile.mode() == GraphicsProfile.Mode.MAVK) {
-            return options.hostVirgl() ? new Gpu("virglrenderer", false, new String[]{"virgl2"}, null) : null;
         }
         boolean alignedRingProbe = intent != null && intent.getBooleanExtra("gfxstream_aligned_ring_probe", false);
         boolean venusProbe = intent != null && intent.getBooleanExtra("venus_gpu_probe", false);
@@ -177,9 +173,9 @@ final class UbuntuVmConfig {
     private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
             throws Exception {
         Object vm = AvfConfigAdapter.vmBuilder(context, options.memoryBytes(), options.cpuTopology());
-        set(vm, "setDebugLevel", int.class, 1);
-        set(vm, "setConsoleInputDevice", String.class, "ttyS0");
-        set(vm, "setVmOutputCaptured", boolean.class, true);
+        AvfCapabilities.optional(vm, "setDebugLevel", int.class, 1);
+        AvfConfigAdapter.configureUart(vm);
+        AvfCapabilities.optional(vm, "setVmOutputCaptured", boolean.class, true);
         AvfCapabilities.optional(vm, "setVmConsoleInputSupported", boolean.class, true);
         set(vm, "setCustomImageConfig", imageType, image);
         return finish(vm);

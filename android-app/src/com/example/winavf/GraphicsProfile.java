@@ -78,8 +78,8 @@ public final class GraphicsProfile {
             case VIRGL -> new Effective(mode, "virglrenderer", "virgl", "auto", true, true, conflict);
             case MAVK -> {
                 if (!mavk) throw new IllegalStateException("Explicit MAVK requires the existing Mavk media/transport selection");
-                yield new Effective(mode, hostVirgl ? "virglrenderer" : "platform-default",
-                        "mavk-preserved", "mavk", true, hostVirgl, conflict);
+                // Mavk renders on Android through vsock; AVF only supplies the guest display.
+                yield new Effective(mode, "platform-default", "mavk-preserved", "mavk", true, false, conflict);
             }
             case BASELINE -> {
                 boolean aligned = intent != null && intent.getBooleanExtra("gfxstream_aligned_ring_probe", false);

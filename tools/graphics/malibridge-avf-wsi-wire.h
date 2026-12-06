@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+enum {
+    UAVF_WSI_IMAGE_COUNT = 3,
+    UAVF_WSI_MAX_WIDTH = 4096,
+    UAVF_WSI_MAX_HEIGHT = 2160,
+    UAVF_WSI_MAX_WAITS = 32,
+};
+
+enum uavf_wsi_operation {
+    UAVF_WSI_IMAGES,
+    UAVF_WSI_ACQUIRE,
+    UAVF_WSI_PRESENT,
+    UAVF_WSI_RETIRE,
+};
+
+#define UAVF_WSI_RENDER_USAGE (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | \
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)

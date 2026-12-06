@@ -123,9 +123,8 @@ final class UbuntuLaunchFlow {
         requireLaunchPermissions();
         var prepared = workspace.prepare(plan, host.running());
         launchDiagnostic("MEDIA_PREPARED", "installed=" + prepared.installed() + ",handoff=" + prepared.handoff());
-        if (UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences)
-                && (prepared.handoff() || (mode == GraphicsProfile.Mode.BASELINE && !prepared.mavk()))) {
-            mode = GraphicsProfile.Mode.PLATFORM_2D;
+        if (mode == GraphicsProfile.Mode.BASELINE) {
+            mode = prepared.mavk() ? GraphicsProfile.Mode.MAVK : GraphicsProfile.Mode.PLATFORM_2D;
         }
         int refreshHz = requestedRefreshHz();
         var media = prepared.media();
@@ -168,6 +167,10 @@ final class UbuntuLaunchFlow {
     }
 
     void startLive(Profile profile, boolean useProductDefaults) {
+        startLive(profile, useProductDefaults, false);
+    }
+
+    void startLive(Profile profile, boolean useProductDefaults, boolean mavkExperiment) {
         if (host.running() || !lifecycle.beginStart()) {
             host.show("The workspace is already starting, running or stopping.");
             return;
@@ -177,7 +180,7 @@ final class UbuntuLaunchFlow {
         host.resetFrame();
         host.showBootStatus("Preparing Ubuntu live session…");
         try {
-            startPreparedLive(profile, useProductDefaults);
+            startPreparedLive(profile, useProductDefaults, mavkExperiment);
         } catch (Exception failure) {
             if (finishCancelledBoot()) return;
             // Preserve diagnostics even when an AVF callback has already reported ERROR.
@@ -187,18 +190,19 @@ final class UbuntuLaunchFlow {
         }
     }
 
-    private void startPreparedLive(Profile profile, boolean useProductDefaults) throws Exception {
+    private void startPreparedLive(Profile profile, boolean useProductDefaults, boolean mavkExperiment) throws Exception {
         if (host.mayBeRunning()) throw new IllegalStateException("Stop the VM before preparing Live media");
         requireLaunchPermissions();
         boolean skipDigest = preferences.getBoolean("skip_disk_validation", false);
         if (skipDigest) host.show("Disk verification skipped for official Ubuntu ISO.");
         boolean inspectInstalled = requestsLocalDiskInspection(activity.getIntent());
-        var prepared = live.prepare(profile, useProductDefaults, displaySettings, skipDigest, inspectInstalled);
+        var prepared = live.prepare(profile, useProductDefaults, displaySettings, skipDigest, inspectInstalled, mavkExperiment);
         launchDiagnostic("MEDIA_PREPARED", "profile=" + profile.name()
                 + ",bootMedia=" + prepared.layout().name());
         int refreshHz = requestedRefreshHz();
         boolean mavk = prepared.mavk() != null;
-        var mode = prepared.layout() == com.example.winavf.storage.UbuntuLiveMedia.Profile.SOFTWARE_X11
+        var mode = mavkExperiment ? GraphicsProfile.Mode.MAVK
+                : prepared.layout() == com.example.winavf.storage.UbuntuLiveMedia.Profile.SOFTWARE_X11
                 ? GraphicsProfile.Mode.SOFTWARE_X11 : GraphicsProfile.requested(preferences);
         Object configuration = configuration(prepared.kernel(), prepared.disk(),
                 profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true, mode);
@@ -299,7 +303,8 @@ final class UbuntuLaunchFlow {
         // software H.264 service is independent of that device.
         boolean acceptsEncoded = graphics.display() && encoded
                 && (!"raw-rfb".equals(graphics.transport())
-                    || (installed && graphics.mode() == GraphicsProfile.Mode.PLATFORM_2D));
+                    || ((installed || !UbuntuWorkspaceMedia.usesCompatibilityPlatform(preferences))
+                        && graphics.mode() == GraphicsProfile.Mode.PLATFORM_2D));
         preferences.edit().putBoolean("linux_current_boot_installed", installed)
                 .putBoolean("linux_current_boot_temporary", temporary)
                 .putString("linux_current_boot_graphics_profile", graphics.mode().name())

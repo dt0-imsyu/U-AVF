@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 
-def verify(apk, source, *, require_shared_firmware=False):
+def verify(apk, source, *, require_shared_firmware=False, require_mavk_firmware=False):
     java = source.read_text(encoding="utf-8")
     asset, = re.findall(r'\bASSET = "([^"]+)";', java)
     allowlist, = re.findall(r'\bENTRIES = Set\.of\((.*?)\);', java, re.S)
@@ -38,17 +38,19 @@ def verify(apk, source, *, require_shared_firmware=False):
                 allowed.update(re.findall(r'\b(?:COMPAT|SHARED_DEBUG|DUAL_TABLES|FAST_BDS)_FIRMWARE_SHA = "([0-9A-F]{64})";', java))
             if hashlib.sha256(bundle.read(name)).hexdigest().upper() not in allowed:
                 raise ValueError(f"Packaged WinPE file fingerprint differs: {name}")
-        if require_shared_firmware:
-            return verify_shared_firmware(apk, bundle.read("qemu_efi.fd"))
+        if require_shared_firmware or require_mavk_firmware:
+            return verify_shared_firmware(apk, bundle.read("qemu_efi.fd"), require_mavk_firmware)
 
 
-def verify_shared_firmware(apk, firmware):
+def verify_shared_firmware(apk, firmware, include_mavk=False):
     from pyfatfs.PyFatFS import PyFatBytesIOFS
 
     digest = hashlib.sha256(firmware).hexdigest().upper()
     firmware_path = "/EFI/EDK2/QEMU_EFI.fd"
     images = ("uavf-compat125-ubuntu-installer.img", "uavf-compat125-software-x11-prefix.img",
               "uavf-compat125-v1-boot.img")
+    if include_mavk:
+        images += ("p7-platform-prefix-mavk-live.img",)
     with zipfile.ZipFile(apk) as package:
         try:
             manifest = json.loads(package.read("assets/uavf-compat125-v1-manifest.json"))
@@ -68,9 +70,11 @@ def main():
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--require-shared-firmware", action="store_true")
+    parser.add_argument("--require-mavk-firmware", action="store_true")
     args = parser.parse_args()
     try:
-        digest = verify(args.apk, args.source, require_shared_firmware=args.require_shared_firmware)
+        digest = verify(args.apk, args.source, require_shared_firmware=args.require_shared_firmware,
+                        require_mavk_firmware=args.require_mavk_firmware)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         parser.exit(1, f"WINDOWS_ISO_RUNTIME=FAIL {error}\n")
     print("WINDOWS_ISO_RUNTIME=PASS")

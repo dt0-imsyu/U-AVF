@@ -35,9 +35,11 @@ final class CompatibilityAudit {
     private DiagnosticRun diagnosticRun = new DiagnosticRun();
     private long testedRequestedMemory;
     private String avfInterfaceReport = "";
+    private AvfCapabilities.Failure apiFailure;
 
     record Result(String id, CompatibilityStatus status, String[] checks, long guestMemoryBytes,
-                  DiagnosticRun diagnostics, DeviceCompatibilityProfile profile, long requestedMemoryBytes) {
+                  DiagnosticRun diagnostics, DeviceCompatibilityProfile profile, long requestedMemoryBytes,
+                  AvfApiSnapshot snapshot, AvfCapabilities.Failure apiFailure) {
         boolean permissionGranted() {
             return PERMISSION_GRANTED.equals(checks[CompatibilityChecks.AVF_PERMISSIONS]);
         }
@@ -52,6 +54,7 @@ final class CompatibilityAudit {
     Result run(BiConsumer<Integer, String> progress) {
         String[] checks = new String[CompatibilityChecks.LABELS.size()];
         Arrays.fill(checks, "Not checked");
+        AvfApiSnapshot snapshot = AvfApiSnapshot.collect(context);
         Evidence evidence;
         try {
             evidence = collectEvidence(checks, progress);
@@ -74,7 +77,8 @@ final class CompatibilityAudit {
                 appVersion(context), runtimeIdentity(), Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL,
                 "NOT_TESTED", memory.totalMem, Runtime.getRuntime().availableProcessors(),
                 diagnosticRun, testedRequestedMemory);
-        String readable = formatReport(checks, evidence) + avfInterfaceReport + diagnosticRun.report() + profile.report();
+        String readable = formatReport(checks, evidence) + avfInterfaceReport + diagnosticRun.report() + profile.report()
+                + "\n" + snapshot.text();
         writeReport("uavf-avf-compatibility.txt", readable);
         String id = UUID.randomUUID().toString().replace("-", "");
         save(id, checks, evidence.status(), readable);
@@ -86,7 +90,7 @@ final class CompatibilityAudit {
                 .putString("compatibility_checked_runtime", runtimeIdentity())
                 .putString("compatibility_tested_at", diagnosticRun.timestamp().toString()).apply();
         return new Result(id, evidence.status(), checks, evidence.guestMemoryBytes(), diagnosticRun, profile,
-                testedRequestedMemory);
+                testedRequestedMemory, snapshot, apiFailure);
     }
 
     private Evidence collectEvidence(String[] checks, BiConsumer<Integer, String> progress) {
@@ -110,12 +114,13 @@ final class CompatibilityAudit {
         }
         if (!managerError.isEmpty()) return unavailable(managerError);
         var api=AvfCapabilities.commonPreflight(context);
-        avfInterfaceReport = api + AvfCapabilities.windowsPreflight(context).toString();
+        avfInterfaceReport = AvfCapabilities.describe(context);
         setCheck(checks, progress, CompatibilityChecks.AVF_INTERFACES,
                 api.available() ? "Passed · Required AVF methods and signatures are available."
                         : "Failed · " + api.failures.get(0).getMessage());
         if(!api.available()) {
             var failure=api.failures.get(0);
+            apiFailure = failure;
             diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF,DiagnosticRun.Status.UNSUPPORTED,
                     failure.kind.name(),failure.getMessage());
             return unavailable(api.toString());
@@ -181,6 +186,7 @@ final class CompatibilityAudit {
             }
         });
         var result = probe.run();
+        apiFailure = probe.apiFailure();
         testedRequestedMemory=probe.requestedMemoryBytes();
         for (var entry : result.diagnostics().results().entrySet()) {
             if (entry.getValue().status() == DiagnosticRun.Status.NOT_TESTED) continue;

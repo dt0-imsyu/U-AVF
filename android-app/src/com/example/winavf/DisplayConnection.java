@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit;
 final class DisplayConnection implements AutoCloseable {
     private static final byte[] MAGIC = {'U', 'I', 'N', '1'};
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicInteger inputSeq = new java.util.concurrent.atomic.AtomicInteger();
+    private volatile long lastMoveTraceNs;
     private int epoch;
     private boolean closed;
     private ParcelFileDescriptor rawSocket;
@@ -63,11 +65,26 @@ final class DisplayConnection implements AutoCloseable {
     void send(int kind, int state, int first, int second) {
         OutputStream stream = input;
         if (stream == null) return;
+        long touchNs = System.nanoTime();
+        int seq = (inputSeq.incrementAndGet() & 0xffff);
+        if (seq == 0) seq = (inputSeq.incrementAndGet() & 0xffff);
+        boolean trace = (kind == 2 || kind == 3) ||
+                (kind == 1 && (touchNs - lastMoveTraceNs) >= 250_000_000L);
+        if (trace && kind == 1) lastMoveTraceNs = touchNs;
         byte[] packet = packet(kind, state, first, second);
+        final int logSeq = seq;
         try {
             writer.execute(() -> {
                 try {
                     writeIfCurrent(stream, packet, false);
+                    if (trace) {
+                        try {
+                            Log.i("UavfInputTrace", "id=" + logSeq + " kind=" + kind + " state=" + state
+                                    + " t_touch_ns=" + touchNs + " t_write_ns=" + System.nanoTime());
+                        } catch (RuntimeException ignored) {
+                            // Unit tests run against stubbed android.util.Log.
+                        }
+                    }
                 } catch (IOException error) {
                     Log.w("U-AVF", "Guest input write failed", error);
                 }
@@ -102,8 +119,12 @@ final class DisplayConnection implements AutoCloseable {
     }
 
     static byte[] packet(int kind, int state, int first, int second) {
+        return packet(kind, state, 0, first, second);
+    }
+
+    static byte[] packet(int kind, int state, int seq, int first, int second) {
         return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).put(MAGIC)
-                .put((byte) kind).put((byte) state).putShort((short) 0).putInt(first).putInt(second).array();
+                .put((byte) kind).put((byte) state).putShort((short) (seq & 0xffff)).putInt(first).putInt(second).array();
     }
 
     @Override public synchronized void close() {

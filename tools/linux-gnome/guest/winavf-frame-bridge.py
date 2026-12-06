@@ -1334,13 +1334,18 @@ def frame(sequence, encoder):
 INPUT_PACKET = struct.Struct("<4sBBHii")
 
 
-def input_loop(*, allow_greeter=False, session_env=None):
+def input_loop(*, allow_greeter=True, session_env=None):
     """Read only host-owned fixed-size input records from the socket stdin."""
     try:
+        import select
         x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
         xtst = ctypes.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
         x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.restype = ctypes.c_int
+        x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x11.XConnectionNumber.restype = ctypes.c_int
         x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         x11.XKeysymToKeycode.restype = ctypes.c_uint
         x11.XFlush.argtypes = [ctypes.c_void_p]
@@ -1351,7 +1356,28 @@ def input_loop(*, allow_greeter=False, session_env=None):
                                                ctypes.c_int, ctypes.c_ulong]
         xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint,
                                             ctypes.c_int, ctypes.c_ulong]
+
+        def display_alive(dpy, disp_name):
+            if not dpy or not disp_name or not disp_name.startswith(":"):
+                return False
+            num = disp_name[1:].split(".", 1)[0]
+            if not os.path.exists("/tmp/.X11-unix/X" + num):
+                return False
+            try:
+                fd = x11.XConnectionNumber(dpy)
+                if fd < 0:
+                    return False
+                poller = select.poll()
+                poller.register(fd, select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                events = poller.poll(0)
+                if events and (events[0][1] & (select.POLLHUP | select.POLLERR | select.POLLNVAL)):
+                    return False
+                return True
+            except OSError:
+                return False
+
         display = None
+        env = None
         for _ in range(180):
             env = session_env if session_env is not None else find_display(allow_greeter=allow_greeter)
             if env and env.get("DISPLAY"):
@@ -1371,6 +1397,9 @@ def input_loop(*, allow_greeter=False, session_env=None):
             raise RuntimeError("INPUT_XTEST_EXTENSION_UNAVAILABLE")
         print("INPUT_XTEST_READY", file=os.sys.stderr, flush=True)
         installer_launch_requested = False
+        trace_input = os.environ.get("UAVF_INPUT_TRACE", "0") == "1"
+        current_key = (env.get("DISPLAY"), env.get("XAUTHORITY"))
+        last_display_check = time.monotonic()
         while True:
             packet = bytearray()
             while len(packet) < INPUT_PACKET.size:
@@ -1378,7 +1407,33 @@ def input_loop(*, allow_greeter=False, session_env=None):
                 if not part:
                     return
                 packet.extend(part)
-            magic, kind, value, _reserved, x, y = INPUT_PACKET.unpack(packet)
+            alive = display_alive(display, env.get("DISPLAY", "") if env else "")
+            if session_env is None and (not alive or time.monotonic() - last_display_check >= 0.5):
+                last_display_check = time.monotonic()
+                new_env = find_display(allow_greeter=allow_greeter)
+                if new_env and new_env.get("DISPLAY"):
+                    new_key = (new_env.get("DISPLAY"), new_env.get("XAUTHORITY"))
+                    if not alive or new_key != current_key:
+                        if "XAUTHORITY" in new_env:
+                            os.environ["XAUTHORITY"] = new_env["XAUTHORITY"]
+                        else:
+                            os.environ.pop("XAUTHORITY", None)
+                        new_display = x11.XOpenDisplay(new_env["DISPLAY"].encode())
+                        if new_display:
+                            if alive and display_alive(display, env.get("DISPLAY", "")):
+                                try:
+                                    x11.XCloseDisplay(display)
+                                except Exception:
+                                    pass
+                            display = new_display
+                            env = new_env
+                            current_key = new_key
+                            alive = True
+                            print("INPUT_DISPLAY_SWITCHED=" + env["DISPLAY"],
+                                  file=os.sys.stderr, flush=True)
+            if not alive:
+                continue
+            magic, kind, value, seq, x, y = INPUT_PACKET.unpack(packet)
             if magic != b"UIN1":
                 raise RuntimeError("INPUT_BAD_MAGIC")
             if kind == 1 and 0 <= x < 4096 and 0 <= y < 4096:
@@ -1415,8 +1470,10 @@ def input_loop(*, allow_greeter=False, session_env=None):
                 print("INPUT_INVALID_RECORD", file=os.sys.stderr, flush=True)
                 continue
             x11.XFlush(display)
-            print("INPUT_EVENT kind=%d accepted=%d" % (kind, result),
-                  file=os.sys.stderr, flush=True)
+            if trace_input and (kind in (2, 3) or seq == 0):
+                print("INPUT_TRACE id=%d kind=%d val=%d accepted=%d mono_ns=%d" % (
+                      seq, kind, value, result, time.monotonic_ns()),
+                      file=os.sys.stderr, flush=True)
     except Exception as error:
         print("INPUT_ERROR=" + str(error), file=os.sys.stderr, flush=True)
 

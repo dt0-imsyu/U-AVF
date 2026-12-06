@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$BaseApk,[Parameter(Mandatory)][string]$OutputDir,
       [string]$VersionName='1.0',[int]$VersionCode=14,[switch]$QaIsolated,[switch]$QaDebuggable,
-      [string]$MavkRuntimeDir='',[string]$MavkNativeLibrary='',[switch]$RequireUbuntuDesktopChoices,
+      [string]$MavkRuntimeDir='',[string]$MavkNativeLibrary='',[string]$MavkInstallerPrefix='',[switch]$RequireUbuntuDesktopChoices,
       [string]$WindowsDisplayBroker='',[string]$WindowsSetupFatLibrary='',[string]$WindowsGuidedProfile='',
       [string]$WindowsIsoLibrary='',[string]$UdfreadLibrary='',[string]$WindowsWimLibrary='',
       [string]$WindowsIsoBootRuntime='',[string]$CompatibilityAssets='',[string]$CompatibilityUbuntuInstaller='',
@@ -27,6 +27,7 @@ if($QaDebuggable){$qaArgs+=@('--qa-debuggable')}
 if($RequireUbuntuDesktopChoices){$qaArgs+=@('--require-ubuntu-desktop-choices')}
 if([bool]$MavkRuntimeDir -ne [bool]$MavkNativeLibrary){throw 'Mavk guest and host must be supplied together'}
 if($MavkRuntimeDir){$qaArgs+=@('--mavk-runtime-dir',$MavkRuntimeDir,'--mavk-native-library',$MavkNativeLibrary)}
+if($MavkInstallerPrefix){$qaArgs+=@('--mavk-installer-prefix',$MavkInstallerPrefix)}
 if($WindowsDisplayBroker -and -not $WindowsSetupFatLibrary){throw 'A new Windows display broker requires the matching FAT library'}
 if($WindowsDisplayBroker){$qaArgs+=@('--windows-display-broker',$WindowsDisplayBroker)}
 if($WindowsSetupFatLibrary){$qaArgs+=@('--windows-setup-fat-library',$WindowsSetupFatLibrary)}

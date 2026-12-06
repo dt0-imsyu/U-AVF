@@ -29,6 +29,7 @@ final class WorkspaceScreens {
       void selectWindows(boolean windows);
       void returnToVm();
       void launchSelected();
+      void startMavkLive();
       void startUbuntu();
       void resumeUbuntu();
       WorkspaceConfig config();
@@ -319,7 +320,10 @@ final class WorkspaceScreens {
          return;
       }
       var actions = new java.util.ArrayList<QuickAction>();
-      if (isoPresent()) actions.add(QuickAction.START);
+      if (isoPresent()) {
+         actions.add(QuickAction.START);
+         if (MavkRuntimeAssets.liveExperiment(activity)) actions.add(QuickAction.START_MAVK);
+      }
       actions.addAll(java.util.List.of(QuickAction.PICK_ISO, QuickAction.DOWNLOAD_ISO, QuickAction.RESOURCES));
       ProductDialog.quickMenu(activity, "Временная Live-сессия", "Ubuntu 24.04.5 Desktop ARM64 · запуск без установки",
             actions, action -> {
@@ -327,6 +331,10 @@ final class WorkspaceScreens {
             case START -> {
                host.selectWindows(false);
                host.launchSelected();
+            }
+            case START_MAVK -> {
+               host.selectWindows(false);
+               host.startMavkLive();
             }
             case PICK_ISO -> host.pickLiveIso();
             case DOWNLOAD_ISO -> ubuntu.openOfficialDownload();
