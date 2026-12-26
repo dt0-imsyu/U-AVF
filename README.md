@@ -2,11 +2,7 @@
 
 [Releases](https://github.com/dt0-imsyu/U-AVF/releases) · [Report a bug / Сообщить об ошибке](https://github.com/dt0-imsyu/U-AVF/issues)
 
-<img src="docs/screenshots/home.jpg" alt="U-AVF home screen with Ubuntu and Windows workspaces" width="100%">
-> [!NOTE]
-> U-avf находится в разработке. Могут встречаться ошибки, просим сообщать о них при первой возможности. 
->В разработке большое обновление 1.3, с графическим ускорерием убунту виндовс, улучшенной совместимостью и другим. 
->Следите за обновлениями и тестовой веткой. 
+<img src="docs/screenshots/home.jpg" alt="U-AVF home screen with Ubuntu and Windows workspaces" width="100%"> 
 <details open>
 <summary><b>English</b></summary>
 
