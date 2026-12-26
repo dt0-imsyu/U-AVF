@@ -5,11 +5,10 @@
 <img src="docs/screenshots/home.jpg" alt="U-AVF home screen with Ubuntu and Windows workspaces" width="100%"> 
 
 > [!NOTE]
-
 > **U-AVF is currently under active development.** You may encounter bugs—please report them at your earliest convenience.
-
+>
 > A major **1.3** update is in the works, featuring graphics acceleration for Ubuntu and Windows, improved compatibility, and more.
-
+>
 > Stay tuned for updates and keep an eye on the testing branch!
 
 
