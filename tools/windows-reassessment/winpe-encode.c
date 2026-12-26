@@ -31,6 +31,9 @@ static enum UavfIddCaptureChoice idd_current_capture_choice(void) {
 #include <dwmapi.h>
 #endif
 #include "codec_api.h"
+#ifdef UAVF_QA_CAPTURE_LEASE
+#include "windows-capture-lease.h"
+#endif
 #if defined(UAVF_EXPERIMENTAL_EIGHT_CODEC) || defined(UAVF_EXPERIMENTAL_X264)
 #include "windows-experimental-codec.h"
 #ifdef UAVF_EXPERIMENTAL_X264
@@ -102,7 +105,13 @@ static bool write_all(HANDLE f,const void *p,DWORD n) {
     }
     return true;
 }
+#ifdef UAVF_GDI_ONLY_CAPTURE
+#define COBJMACROS
+#include <dxgi1_2.h>
+#include <d3d11.h>
+#else
 #include "windows-dxgi-probe.h"
+#endif
 #include "windows-dxgi-capture.h"
 #ifdef UAVF_OVERLAPPED_CAPTURE
 #include "windows-capture-worker.h"
@@ -215,6 +224,10 @@ int wmain(int argc,wchar_t **argv) {
     ISVCEncoder *enc=NULL;ISVCDecoder *dec=NULL;bool initialized=false,dec_ready=false;
     HDC screen=NULL,mem=NULL;HBITMAP bmp=NULL;HGDIOBJ old=NULL;void *pixels=NULL;
     DxgiCapture direct={0};bool use_direct=false;
+#ifdef UAVF_QA_CAPTURE_LEASE
+    const volatile LONG64 *capture_until=NULL;
+    bool paused=false;
+#endif
 #ifdef UAVF_IDD_PIPE_CAPTURE
     void *idd_source=NULL;uint64_t idd_sequence=0;
 #endif
@@ -231,7 +244,10 @@ int wmain(int argc,wchar_t **argv) {
     wchar_t path[1200];swprintf(path,1200,L"%ls\\%ls",argv[1],live?L"live-encode-report.txt":L"encode-report.txt");
     report=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
     if(report==INVALID_HANDLE_VALUE)goto done;
+    // Keep this probe compatible with installed relays that accept video records only.
+#ifndef UAVF_FRAME_CONTENT_AUDIT
     if(live)diagnostic_report=report;
+#endif
 #if defined(UAVF_EXPERIMENTAL_EIGHT_CODEC) || defined(UAVF_EXPERIMENTAL_X264)
     {
         char codec_line[256];int n=snprintf(codec_line,sizeof(codec_line),
@@ -248,7 +264,9 @@ int wmain(int argc,wchar_t **argv) {
     }
 #endif
     source_inventory(report,"BEFORE_ENCODER_INIT");
+#ifndef UAVF_GDI_ONLY_CAPTURE
     dxgi_probe(report);
+#endif
     for(DWORD index=0;index<8;index++) {
         DISPLAY_DEVICEW device={0};device.cb=sizeof(device);
         if(!EnumDisplayDevicesW(NULL,index,&device,0))break;
@@ -338,9 +356,11 @@ int wmain(int argc,wchar_t **argv) {
     old=SelectObject(mem,bmp);if(!old||old==HGDI_ERROR)goto done;
     source_inventory(report,"GDI_READY");
     if(live) {
-        HRESULT direct_status=dxgi_open(&direct,w,h);use_direct=SUCCEEDED(direct_status);
 #ifdef UAVF_GDI_ONLY_CAPTURE
-        dxgi_close(&direct);use_direct=false;source_inventory(report,"FORCED_GDI_AB");
+        source_inventory(report,"FORCED_GDI_AB");
+        HRESULT direct_status=S_FALSE;
+#else
+        HRESULT direct_status=dxgi_open(&direct,w,h);use_direct=SUCCEEDED(direct_status);
 #endif
         char line[160];int size=snprintf(line,sizeof(line),"CAPTURE_SOURCE=%s open_hr=%08lx\r\n",
             use_direct?"DXGI_SYSTEM_MEMORY":"GDI_FALLBACK",(unsigned long)direct_status);
@@ -352,11 +372,13 @@ int wmain(int argc,wchar_t **argv) {
     swprintf(path,1200,L"%ls\\capture.uvf",argv[1]);
     out=live?GetStdHandle(STD_OUTPUT_HANDLE):CreateFileW(path,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
     if(out==INVALID_HANDLE_VALUE)goto done;
+#ifndef UAVF_FRAME_CONTENT_AUDIT
     if(live) {
         diagnostic_out=out;diagnostic_width=(uint16_t)w;diagnostic_height=(uint16_t)h;
         if(!send_diagnostic(diagnostic_cache,diagnostic_cached))goto done;
         diagnostic_cached=0;
     }
+#endif
     LARGE_INTEGER freq,start,blit_end,gdi_end,cap_end,enc_end,write_end,convert_start;QueryPerformanceFrequency(&freq);
     started=GetTickCount64();
 #ifdef UAVF_IDD_DESKTOP_LIFECYCLE
@@ -373,10 +395,20 @@ int wmain(int argc,wchar_t **argv) {
 #endif
     ULONGLONG last_metrics=started;
     unsigned last_captured=0,last_encoded=0;
+#ifdef UAVF_FRAME_CONTENT_AUDIT
+    ULONGLONG frame_content_sampled=0;
+#endif
     uint64_t last_bytes=0;
     double last_capture_ms=0,last_encode_ms=0,last_write_ms=0;
     double last_gdi_ms=0,last_convert_ms=0,last_blit_ms=0,last_flush_ms=0;
     double last_acquire_ms=0,last_map_ms=0;UINT64 last_acquires=0,last_timeouts=0,last_updates=0;
+#ifdef UAVF_QA_CAPTURE_LEASE
+    if(live && !use_direct
+#ifdef UAVF_IDD_PIPE_CAPTURE
+       && !idd_source
+#endif
+    ) capture_until=MapViewOfFile(GetStdHandle(STD_INPUT_HANDLE),FILE_MAP_READ,0,0,sizeof(LONG64));
+#endif
     // Live lifetime follows the pipe/desktop, not the old 900-frame test limit.
     for(unsigned n=0;live||n<30;n++) {
 #ifdef UAVF_IDD_DESKTOP_LIFECYCLE
@@ -394,6 +426,22 @@ int wmain(int argc,wchar_t **argv) {
             result=10; // Supervisor reconnects/recreates source at the new dimensions.
             goto done;
         }
+#ifdef UAVF_QA_CAPTURE_LEASE
+        /* Keep desktop handover and geometry checks live. The same OpenH264
+         * reference chain survives the pause: no encoded packets are dropped. */
+        if(capture_until && encoded) {
+            if(capture_lease_active(capture_until,GetTickCount64())) {
+                if(!paused)write_all(report,"AHB_PAUSE\r\n",11);
+                paused=true;
+                Sleep(25);
+                continue;
+            }
+            if(paused) {
+                write_all(report,"AHB_RESUME\r\n",12);
+                paused=false;
+            }
+        }
+#endif
         QueryPerformanceCounter(&start);
         unsigned char *frame_yuv=yuv;
 #ifdef UAVF_NATIVE_CAPTURE_WORKLOAD
@@ -461,7 +509,11 @@ int wmain(int argc,wchar_t **argv) {
         } else {
         /* Preserve layered-window capture: the isolated SRCCOPY-only trial
          * did not improve throughput and is not the production fix. */
-        if(!BitBlt(mem,0,0,w,h,screen,0,0,SRCCOPY|CAPTUREBLT))goto done;
+        if(!BitBlt(mem,0,0,w,h,screen,0,0,SRCCOPY|CAPTUREBLT)) {
+            char line[96];int size=snprintf(line,sizeof(line),"CAPTURE_FAILED api=BitBlt win32=%lu\r\n",GetLastError());
+            if(size>0&&size<(int)sizeof(line))write_all(report,line,(DWORD)size);
+            goto done;
+        }
         QueryPerformanceCounter(&blit_end);
         if(!GdiFlush())goto done;
         QueryPerformanceCounter(&gdi_end);
@@ -521,13 +573,33 @@ int wmain(int argc,wchar_t **argv) {
             QueryPerformanceCounter(&send_start);
 #endif
             UvfHeader hdr={{'U','V','F','1'},1,2,1,1,n+1,(uint16_t)w,(uint16_t)h,(uint64_t)pic.uiTimeStamp*1000,length,0};
-#ifdef UAVF_IDD_PIPE_CAPTURE
+#if defined(UAVF_IDD_PIPE_CAPTURE) || defined(UAVF_QA_CAPTURE_LEASE) || defined(UAVF_FRAME_PACING_FIX)
             if(live)hdr.sequence=encoded+1; // Idle iterations are not transmitted-frame drops.
 #endif
-#ifdef UAVF_FRAME_PACING_FIX
-            if(live)hdr.sequence=encoded+1;
-#endif
             if(!write_all(out,&hdr,sizeof(hdr))||!write_all(out,au,(DWORD)length))goto done;
+#ifdef UAVF_FRAME_CONTENT_AUDIT
+            // Sample the same I420 input that produced this transmitted frame.
+            // Log a coarse luma grid and UVF1 identity, without storing pixels.
+            ULONGLONG sample_time=GetTickCount64();
+            if(live&&(!frame_content_sampled||sample_time-frame_content_sampled>=1000)){
+                unsigned luma[16]={0};
+                for(unsigned gy=0;gy<16;gy++){
+                    size_t y=(size_t)((2*gy+1)*h)/32;
+                    for(unsigned gx=0;gx<16;gx++){
+                        size_t x=(size_t)((2*gx+1)*w)/32;
+                        luma[(gy/4)*4+gx/4]+=frame_yuv[y*(size_t)w+x];
+                    }
+                }
+                char line[320];
+                int size=snprintf(line,sizeof(line),
+                    "CAPTURE_LUMA seq=%u pts_us=%llu extent=%dx%d grid=%u,%u,%u,%u/%u,%u,%u,%u/%u,%u,%u,%u/%u,%u,%u,%u\r\n",
+                    (unsigned)hdr.sequence,(unsigned long long)((uint64_t)pic.uiTimeStamp*1000),w,h,
+                    luma[0]/16,luma[1]/16,luma[2]/16,luma[3]/16,luma[4]/16,luma[5]/16,luma[6]/16,luma[7]/16,
+                    luma[8]/16,luma[9]/16,luma[10]/16,luma[11]/16,luma[12]/16,luma[13]/16,luma[14]/16,luma[15]/16);
+                if(size>0&&size<(int)sizeof(line))write_all(report,line,(DWORD)size);
+                frame_content_sampled=sample_time;
+            }
+#endif
             QueryPerformanceCounter(&write_end);
 #ifdef UAVF_FRAME_PACING_FIX
             write_ms+=(write_end.QuadPart-send_start.QuadPart)*1000.0/freq.QuadPart;
@@ -694,6 +766,9 @@ interval_metrics:
     char text[512];int len=snprintf(text,sizeof(text),"RESULT=PASS\r\nwidth=%d\r\nheight=%d\r\ncaptured=30\r\nencoded=%u\r\nlocally_decoded=%u\r\nbytes=%llu\r\ncapture_convert_ms=%.3f\r\nencode_ms=%.3f\r\nmean_luma_absolute_error=%.3f\r\nNOT_A_FPS_BENCHMARK=1\r\n",w,h,encoded,decoded,(unsigned long long)bytes,capture_ms/30,encode_ms/30,count?(double)err/count:-1);
     if((!live && (decoded!=encoded||!decoded))||!write_all(report,text,(DWORD)len))goto done;result=0;
 done:
+#ifdef UAVF_QA_CAPTURE_LEASE
+    if(capture_until)UnmapViewOfFile((const void*)capture_until);
+#endif
 #ifdef UAVF_OVERLAPPED_CAPTURE
     if(worker_active) {
         if(borrowed_slot>=0)fq_return(&worker.queue,borrowed_slot);

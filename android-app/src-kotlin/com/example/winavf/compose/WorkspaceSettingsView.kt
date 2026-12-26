@@ -1,0 +1,328 @@
+package com.example.winavf.compose
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+private val UBUNTU_TABS = listOf(
+    Triple("tab_res", "cpu", 0),
+    Triple("tab_disp", "display", 1),
+    Triple("tab_input", "mouse", 2),
+    Triple("tab_audio", "sound", 3),
+    Triple("tab_storage", "disk", 4),
+)
+
+@Composable
+fun WorkspaceSettingsView(
+    state: AppUiState,
+    actions: OpenAvfActions,
+    phone: Boolean,
+) {
+    val p = LocalPalette.current
+    val s = strings()
+    val ws = state.workspaces.firstOrNull { it.os == state.selectedOs } ?: state.workspaces.firstOrNull()
+    if (ws == null) {
+        Column(
+            Modifier.fillMaxSize().padding(horizontal = if (phone) 14.dp else 28.dp, vertical = if (phone) 12.dp else 22.dp)
+        ) {
+            BackButton(s["btn_back"], { actions.back() })
+            Spacer(Modifier.height(18.dp))
+            Text(s["home_empty_body"], color = p.text2, fontSize = 14.sp)
+        }
+        return
+    }
+    val windows = ws.os == OsKind.WINDOWS
+    val chip = if (windows) "Windows · ARM64" else "Ubuntu · 24.04 LTS"
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(horizontal = if (phone) 14.dp else 28.dp, vertical = if (phone) 12.dp else 22.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                BackButton(s["btn_back"], { actions.back() })
+                DotOrTitle(ws.title)
+            }
+            PillChip(text = chip)
+        }
+
+        if (windows) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (state.windowsMemory in state.windowsRamOptions) {
+                    Card {
+                        Text(s["lbl_ram"], color = p.text2, fontSize = 13.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Segmented(
+                            options = state.windowsRamOptions.map { "$it ${s["gb"]}" },
+                            selected = state.windowsRamOptions.indexOf(state.windowsMemory),
+                            onSelect = { actions.setRam(state.windowsRamOptions[it]) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                Card {
+                    val hzOptions = listOf(60, 120)
+                    Text(s["lbl_refresh"], color = p.text2, fontSize = 13.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Segmented(
+                        options = hzOptions.map { "$it ${s["hz"]}" },
+                        selected = if (state.windowsRefreshHz >= 90) 1 else 0,
+                        onSelect = { actions.setWindowsRefreshHz(hzOptions[it]) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                StorageCard(state, actions, s, p)
+            }
+            return
+        }
+
+        if (phone) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    UBUNTU_TABS.forEach { (key, icon, index) ->
+                        val active = state.wsTab == index
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) p.pillBg else p.surface)
+                                .border(1.dp, if (active) p.pillBg else p.border, RoundedCornerShape(14.dp))
+                                .pressClick({ actions.setWsTab(index) })
+                                .padding(vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            PixelIcon(icon, tint = if (active) p.pillText else p.text2, size = 14.dp)
+                            Text(
+                                s[key],
+                                color = if (active) p.pillText else p.text2,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+                WorkspacePanel(state, actions)
+            }
+        } else {
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Column(Modifier.width(240.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(p.surface)
+                            .border(1.dp, p.border, RoundedCornerShape(18.dp))
+                    ) {
+                        LedMatrix(
+                            shape = LedShape.UBUNTU,
+                            mode = if (state.running) LedMode.RUNNING else LedMode.IDLE,
+                            progress = 100f,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(p.surface)
+                            .border(1.dp, p.border, RoundedCornerShape(18.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        UBUNTU_TABS.forEach { (key, icon, index) ->
+                            val active = state.wsTab == index
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (active) p.pillBg else p.surface)
+                                    .pressClick({ actions.setWsTab(index) }, pressScale = 0.97f)
+                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                PixelIcon(icon, tint = if (active) p.pillText else p.text2, size = 14.dp)
+                                Text(
+                                    s[key],
+                                    color = if (active) p.pillText else p.text2,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    AnimatedContent(
+                        targetState = state.wsTab,
+                        transitionSpec = {
+                            val dir = if (targetState > initialState) 1 else -1
+                            (fadeIn(tween(240)) + slideInVertically(tween(300)) { dir * it / 9 } + scaleIn(tween(300), initialScale = 0.985f)) togetherWith
+                                (fadeOut(tween(140)) + slideOutVertically(tween(200)) { -dir * it / 14 })
+                        },
+                        label = "ws-tab",
+                    ) { tab ->
+                        WorkspacePanel(state.copy(wsTab = tab), actions)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspacePanel(state: AppUiState, actions: OpenAvfActions) {
+    val p = LocalPalette.current
+    val s = strings()
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        when (state.wsTab) {
+            0 -> {
+                val ramOptions = listOf(2, 3, 4, 6)
+                val ramIndex = ramOptions.indexOf(state.ramGiB).coerceAtLeast(0)
+                Card {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(s["lbl_ram"], color = p.text2, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("${state.ramGiB} ${s["gb"]}", color = p.text, style = OpenAvfType.mono.copy(fontSize = 12.sp))
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Segmented(
+                        options = ramOptions.map { "$it ${s["gb"]}" },
+                        selected = ramIndex,
+                        onSelect = { actions.setRam(ramOptions[it]) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Card {
+                    Text(s["lbl_cpu"], color = p.text2, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Spacer(Modifier.height(14.dp))
+                    Segmented(
+                        options = listOf("${s["cpu_all"]} (8)", "1 vCPU"),
+                        selected = if (state.oneCpu) 1 else 0,
+                        onSelect = { actions.setOneCpu(it == 1) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            1 -> {
+                Card {
+                    Text(s["lbl_gfx_profile"], color = p.text2, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Spacer(Modifier.height(14.dp))
+                    Segmented(
+                        options = state.graphicsLabels,
+                        selected = state.graphicsIndex.coerceIn(0, (state.graphicsLabels.size - 1).coerceAtLeast(0)),
+                        onSelect = { actions.setGraphics(it) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Card {
+                    SectionLabel(s["res_resolution"])
+                    Spacer(Modifier.height(6.dp))
+                    Dropdown(
+                        options = state.resolutions,
+                        selected = state.resolutions.indexOf(state.resolution).coerceAtLeast(0),
+                        onSelect = { actions.setResolution(state.resolutions[it]) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            2 -> {
+                Card {
+                    SettingRow(
+                        title = s["cur_clip"],
+                        showDivider = false,
+                        trailing = { SpringSwitch(state.clipboard, { actions.setSessionToggle("clipboard", it) }) },
+                    )
+                }
+            }
+            3 -> {
+                Card {
+                    SettingRow(
+                        title = s["snd_audio"],
+                        trailing = { SpringSwitch(state.sound, { actions.setSessionToggle("sound", it) }) },
+                    )
+                    SettingRow(
+                        title = s["snd_network"],
+                        showDivider = false,
+                        trailing = { SpringSwitch(state.network, { actions.setSessionToggle("network", it) }) },
+                    )
+                }
+            }
+            else -> StorageCard(state, actions, s, p)
+        }
+    }
+}
+
+@Composable
+private fun StorageCard(state: AppUiState, actions: OpenAvfActions, s: OpenAvfStrings, p: Palette) {
+    val ws = state.workspaces.firstOrNull { it.os == state.selectedOs } ?: state.workspaces.firstOrNull()
+    Card {
+        SettingRow(
+            title = s["st_title"],
+            icon = "disk",
+            trailing = { ValueChip(state.diskCapacity.ifEmpty { "—" }) },
+        )
+        SettingRow(
+            title = s["st_iso"],
+            icon = "folder",
+            trailing = {
+                ValueChip(
+                    if (ws?.os == OsKind.WINDOWS) {
+                        if (state.hasWindowsIso) "Windows ISO" else s["live_iso_missing"]
+                    } else if (state.hasUbuntuIso) "ubuntu-24.04.5-desktop-arm64.iso" else s["live_iso_missing"],
+                    modifier = Modifier.width(200.dp),
+                )
+            },
+        )
+        SettingRow(
+            title = s["st_available"],
+            icon = "folder",
+            showDivider = false,
+            trailing = { ValueChip(state.availableSpace.ifEmpty { "—" }) },
+        )
+    }
+}

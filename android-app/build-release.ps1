@@ -4,7 +4,7 @@ param([Parameter(Mandatory)][string]$BaseApk,[Parameter(Mandatory)][string]$Outp
       [string]$MavkRuntimeDir='',[string]$MavkNativeLibrary='',[string]$MavkInstallerPrefix='',[switch]$RequireUbuntuDesktopChoices,
       [string]$WindowsDisplayBroker='',[string]$WindowsSetupFatLibrary='',[string]$WindowsGuidedProfile='',
       [string]$WindowsIsoLibrary='',[string]$UdfreadLibrary='',[string]$WindowsWimLibrary='',
-      [string]$WindowsIsoBootRuntime='',[string]$CompatibilityAssets='',[string]$CompatibilityUbuntuInstaller='',
+      [string]$WindowsIsoBootRuntime='',[string]$WindowsQaRecoveryRelay='',[string]$CompatibilityAssets='',[string]$CompatibilityUbuntuInstaller='',
       [string]$SharedCompatibilityFirmware='',[string]$CompatibilityLivePrefix='',[string]$CompatibilityProbeDir='',
       [string]$JdkDir=$env:JAVA_HOME,[string]$SdkDir=$env:ANDROID_HOME,[string]$Python='python',
       [switch]$DiscardIntermediateApks)
@@ -36,6 +36,7 @@ if($WindowsIsoLibrary){$qaArgs+=@('--windows-iso-library',$WindowsIsoLibrary)}
 if($UdfreadLibrary){$qaArgs+=@('--udfread-library',$UdfreadLibrary)}
 if($WindowsWimLibrary){$qaArgs+=@('--windows-wim-library',$WindowsWimLibrary)}
 if($WindowsIsoBootRuntime){$qaArgs+=@('--windows-iso-boot-runtime',$WindowsIsoBootRuntime)}
+if($WindowsQaRecoveryRelay){$qaArgs+=@('--windows-qa-recovery-relay',$WindowsQaRecoveryRelay)}
 if($CompatibilityAssets){$qaArgs+=@('--compatibility-assets',$CompatibilityAssets)}
 if($CompatibilityUbuntuInstaller){$qaArgs+=@('--compatibility-ubuntu-installer',$CompatibilityUbuntuInstaller)}
 if($SharedCompatibilityFirmware){$qaArgs+=@('--shared-compatibility-firmware',$SharedCompatibilityFirmware)}
@@ -47,7 +48,7 @@ if($LASTEXITCODE -ne 0){throw 'Release base failed'}
 if($LASTEXITCODE -ne 0){throw 'Packaged platform integrity generation failed'}
 New-Item -ItemType Directory -Path "$OutputDir\classes","$OutputDir\dex" | Out-Null
 $generatedJava = @(Get-ChildItem "$OutputDir\generated" -Recurse -Filter '*.java' | Select-Object -ExpandProperty FullName)
-& (Join-Path $root 'compile-java.ps1') -Javac "$java\javac.exe" -AndroidJar $androidJar -ClassesDir "$OutputDir\classes" -GeneratedSources $generatedJava
+& (Join-Path $root 'compile-java.ps1') -Javac "$java\javac.exe" -AndroidJar $androidJar -ClassesDir "$OutputDir\classes" -GeneratedSources $generatedJava -IncludeWindowsQaSsh:($QaIsolated -and $QaDebuggable)
 $env:JAVA_HOME=Split-Path -Parent $java
 & "$java\jar.exe" cf "$OutputDir\classes.jar" -C "$OutputDir\classes" .
 if($LASTEXITCODE -ne 0){throw 'Release class archive failed'}

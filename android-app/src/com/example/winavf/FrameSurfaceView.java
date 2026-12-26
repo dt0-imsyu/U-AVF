@@ -35,6 +35,7 @@ final class FrameSurfaceView extends View {
     private volatile InputListener inputListener;
     private boolean captureRequested;
     private int capturedButtons;
+    private float capturedRemX, capturedRemY;
     private long preparedFrames;
     private long drawnFrames;
     private long lastDrawnGeneration;
@@ -75,6 +76,13 @@ final class FrameSurfaceView extends View {
         setFocusableInTouchMode(true);
     }
 
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            requestUnbufferedDispatch(android.view.InputDevice.SOURCE_ANY);
+        }
+    }
+
     @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         if (hasWindowFocus) requestPointerCaptureWhenReady();
@@ -86,7 +94,11 @@ final class FrameSurfaceView extends View {
         if (focused) requestPointerCaptureWhenReady();
     }
 
+    private volatile long rawFrames;
+    long rawFrames() { return rawFrames; }
+
     synchronized void present(ConsoleFrameDecoder.Frame frame) {
+        rawFrames++;
         long started = System.nanoTime();
         if (bitmap == null || bitmap.getWidth() != frame.width || bitmap.getHeight() != frame.height) {
             bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888);
@@ -181,6 +193,7 @@ final class FrameSurfaceView extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        requestUnbufferedDispatch(event);
         InputListener listener = inputListener;
         int imgW = imageWidth(), imgH = imageHeight();
         if ((!encodedMode && bitmap == null) || listener == null || imgW <= 0 || imgH <= 0) return false;
@@ -190,6 +203,15 @@ final class FrameSurfaceView extends View {
         float scale = Math.min(getWidth() / (float) imgW, getHeight() / (float) imgH);
         float left = (getWidth() - imgW * scale) / 2f;
         float top = (getHeight() - imgH * scale) / 2f;
+        boolean mouse = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE);
+        if (action == MotionEvent.ACTION_MOVE) {
+            int hist = event.getHistorySize();
+            for (int h = 0; h < hist; h++) {
+                int hx = Math.max(0, Math.min(imgW - 1, (int) ((event.getHistoricalX(h) - left) / scale)));
+                int hy = Math.max(0, Math.min(imgH - 1, (int) ((event.getHistoricalY(h) - top) / scale)));
+                listener.onPointer(hx, hy, MotionEvent.ACTION_MOVE);
+            }
+        }
         int x = (int) ((event.getX() - left) / scale);
         int y = (int) ((event.getY() - top) / scale);
         if (action == MotionEvent.ACTION_DOWN &&
@@ -198,15 +220,18 @@ final class FrameSurfaceView extends View {
         y = Math.max(0, Math.min(imgH - 1, y));
         // Mouse button transitions arrive through onGenericMotionEvent; do
         // not turn a right click into a simultaneous left click here.
-        listener.onPointer(x, y, event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
-                ? MotionEvent.ACTION_MOVE : action);
+        listener.onPointer(x, y, mouse ? MotionEvent.ACTION_MOVE : action);
         return true;
     }
 
     @Override public boolean onGenericMotionEvent(MotionEvent event) {
         InputListener listener = inputListener;
-        if ((!encodedMode && bitmap == null) || listener == null || !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE))
+        boolean pointerSource = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+                || event.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD)
+                || event.isFromSource(android.view.InputDevice.SOURCE_STYLUS);
+        if ((!encodedMode && bitmap == null) || listener == null || !pointerSource)
             return super.onGenericMotionEvent(event);
+        requestUnbufferedDispatch(event);
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_SCROLL) {
             int horizontal = Math.round(event.getAxisValue(MotionEvent.AXIS_HSCROLL));
@@ -229,6 +254,12 @@ final class FrameSurfaceView extends View {
             float scale = Math.min(getWidth() / (float) imgW, getHeight() / (float) imgH);
             float left = (getWidth() - imgW * scale) / 2f;
             float top = (getHeight() - imgH * scale) / 2f;
+            int hist = event.getHistorySize();
+            for (int h = 0; h < hist; h++) {
+                int hx = Math.max(0, Math.min(imgW - 1, (int) ((event.getHistoricalX(h) - left) / scale)));
+                int hy = Math.max(0, Math.min(imgH - 1, (int) ((event.getHistoricalY(h) - top) / scale)));
+                listener.onPointer(hx, hy, MotionEvent.ACTION_MOVE);
+            }
             int x = Math.max(0, Math.min(imgW - 1, (int) ((event.getX() - left) / scale)));
             int y = Math.max(0, Math.min(imgH - 1, (int) ((event.getY() - top) / scale)));
             listener.onPointer(x, y, MotionEvent.ACTION_MOVE);
@@ -239,6 +270,7 @@ final class FrameSurfaceView extends View {
 
     @Override public boolean onCapturedPointerEvent(MotionEvent event) {
         if (inputListener == null) return false;
+        requestUnbufferedDispatch(event);
         int action = event.getActionMasked();
         int buttons = event.getButtonState();
         // Captured mouse events use SOURCE_MOUSE_RELATIVE and do not pass
@@ -248,13 +280,29 @@ final class FrameSurfaceView extends View {
         if (action == MotionEvent.ACTION_CANCEL) buttons = 0;
         updateCapturedButtons(buttons);
         if (action == MotionEvent.ACTION_MOVE) {
-            inputListener.onRelativePointer(Math.round(event.getX()), Math.round(event.getY()));
+            int hist = event.getHistorySize();
+            for (int h = 0; h < hist; h++) {
+                emitRelativeDelta(event.getHistoricalX(h), event.getHistoricalY(h));
+            }
+            emitRelativeDelta(event.getX(), event.getY());
         } else if (action == MotionEvent.ACTION_SCROLL) {
             int horizontal = Math.round(event.getAxisValue(MotionEvent.AXIS_HSCROLL));
             int vertical = Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL));
             if (horizontal != 0 || vertical != 0) inputListener.onScroll(horizontal, vertical);
         }
         return true;
+    }
+
+    private void emitRelativeDelta(float rawDx, float rawDy) {
+        float fx = capturedRemX + rawDx;
+        float fy = capturedRemY + rawDy;
+        int dx = (int) fx;
+        int dy = (int) fy;
+        capturedRemX = fx - dx;
+        capturedRemY = fy - dy;
+        if (dx != 0 || dy != 0) {
+            inputListener.onRelativePointer(dx, dy);
+        }
     }
 
     private void updateCapturedButtons(int buttons) {
@@ -271,7 +319,11 @@ final class FrameSurfaceView extends View {
 
     @Override public void onPointerCaptureChange(boolean hasCapture) {
         super.onPointerCaptureChange(hasCapture);
-        if (!hasCapture) updateCapturedButtons(0);
+        if (!hasCapture) {
+            updateCapturedButtons(0);
+            capturedRemX = 0f;
+            capturedRemY = 0f;
+        }
         if (inputListener != null) inputListener.onPointerCaptureChanged(hasCapture);
     }
 }

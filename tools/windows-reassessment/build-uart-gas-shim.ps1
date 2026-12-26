@@ -1,4 +1,4 @@
-param([ValidateSet('control','gas8','gas8-runtime-quiet-ro','gas8-gic-audit','gas8-gic-ds-probe','gas8-gic-ds-fix','gas8-gic-ds-ebs')][string[]]$Modes=@('control','gas8','gas8-runtime-quiet-ro'),[string]$OutputDirectory='', [datetime]$RtcUtc=[datetime]::MinValue,[switch]$WindowsCam,[switch]$DynamicGic,[switch]$PsciEntryReserve,[switch]$PsciRuntimeReserve,[switch]$PsciRuntimeAllCpus,[switch]$PsciRuntimeEntryMarker,[switch]$PsciRuntimeCachePublish,[switch]$WindowsRamGop,[switch]$WddmPnp)
+param([ValidateSet('control','gas8','gas8-runtime-quiet-ro','gas8-gic-audit','gas8-gic-ds-probe','gas8-gic-ds-fix','gas8-gic-ds-ebs')][string[]]$Modes=@('control','gas8','gas8-runtime-quiet-ro'),[string]$OutputDirectory='', [datetime]$RtcUtc=[datetime]::MinValue,[switch]$WindowsCam,[switch]$DynamicGic,[switch]$PsciEntryReserve,[switch]$PsciRuntimeReserve,[switch]$PsciRuntimeAllCpus,[switch]$PsciRuntimeEntryMarker,[switch]$PsciRuntimeCachePublish,[switch]$WindowsRamGop,[switch]$WddmPnp,[switch]$FdtPciRanges,[switch]$CpuTopology,[string]$CamObjectPath="")
 $ErrorActionPreference='Stop'
 $root=Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
 $llvm=Join-Path $root 'tools/toolchains/llvm-mingw-20260826-clean-extract/llvm-mingw-20260826-ucrt-x86_64/bin'
@@ -7,6 +7,7 @@ $output=Join-Path $root 'build-logs/windows-post-linux-reassessment-20261004'
 if($RtcUtc -ne [datetime]::MinValue){
     if(!$WindowsCam -or !$OutputDirectory -or $Modes.Count -ne 1 -or $Modes[0] -ne 'gas8-gic-ds-ebs'){throw 'RTC A/B requires exact CAM platform, distinct output and proven isolated shim mode'}
 }
+if(($FdtPciRanges -or $CamObjectPath) -and !$WindowsCam){throw 'CAM options require WindowsCam'}
 if($WindowsCam -and (!$OutputDirectory -or $Modes.Count -ne 1 -or $Modes[0] -ne 'gas8-gic-ds-ebs')){throw 'CAM build must preserve frozen outputs and exact mode'}
 if($DynamicGic -and (!$WindowsCam -or !$OutputDirectory -or $RtcUtc -ne [datetime]::MinValue)){throw 'Dynamic GIC requires isolated CAM build and no clock experiment'}
 if($PsciEntryReserve -and (!$WindowsCam -or !$OutputDirectory -or $DynamicGic -or $RtcUtc -ne [datetime]::MinValue)){throw 'PSCI own reserve requires isolated fixed eight CPU build only'}
@@ -39,6 +40,7 @@ foreach($mode in $Modes) {
     $camArgs=@();$camObjects=@()
     if($WindowsCam){
         $camObject=Join-Path $root 'build-logs/windows-post-linux-reassessment-20261004/windows-cam-ssdt.obj'
+        if($CamObjectPath){$camObject=(Resolve-Path -LiteralPath $CamObjectPath).Path}
         if((Get-FileHash -Algorithm SHA256 -LiteralPath $camObject).Hash -ne '3BB6E30F07D510C374A9DAEADB113D5F6B5508669A0F3983F02D94895BAD9C68'){throw 'Frozen CAM SSDT object changed'}
         $camArgs=@('-DWINDOWS_CAM=1');$camObjects=@($camObject)
     }
@@ -56,7 +58,14 @@ foreach($mode in $Modes) {
         if($LASTEXITCODE -or (Get-FileHash -Algorithm SHA256 -LiteralPath $controlEfi).Hash -ne '893B7859B6E27598B8392F5EC9A9FB33C948FCAF4EF1918F28072ED5AB402E8B'){throw 'Exact known-good control reproduction required; do not deploy RTC candidate'}
         'RTC_CONTROL_BYTE_PARITY=PASS'
     }
-    $gicArgs=@();if($DynamicGic){$gicArgs=@('-DGIC_DYNAMIC=1')}
+    $gicArgs=@();if($CpuTopology){
+    $topoTest=Join-Path $output 'windows-cpu-topology-selftest.exe'
+    & "$llvm/clang.exe" -O2 -Wall -Wextra -Werror -I $include -I "$include/X64" "$PSScriptRoot/windows-cpu-topology-selftest.c" -o $topoTest
+    if($LASTEXITCODE){throw 'CPU topology selftest compile failed'}
+    & $topoTest
+    if($LASTEXITCODE){throw 'CPU topology selftest failed'}
+}
+if($DynamicGic){$gicArgs=@('-DGIC_DYNAMIC=1')}
     if($PsciEntryReserve){
         $fixedObj=Join-Path $output 'fixed-eight-control.obj';$fixedEfi=Join-Path $output 'fixed-eight-control.efi'
         & "$llvm/clang.exe" @flags -DGIC_FIXED_EIGHT=1 -c "$PSScriptRoot/uart-gas-shim.c" -o $fixedObj
@@ -98,6 +107,13 @@ foreach($mode in $Modes) {
         $gicArgs+='-DWINDOWS_WDDM_PNP=1'
         $camObjects+=$tableObj
     }
+    if($FdtPciRanges){
+        $gicArgs+=@('-DWINDOWS_FDT_RANGES=1','-O2','-I',"$root/firmware-work/edk2/EmbeddedPkg/Include",
+                    '-I',"$PSScriptRoot/../../firmware/compat125/source/OvmfPkg/Include")
+    }
+    if($CpuTopology){
+        $gicArgs+='-DWINDOWS_CPU_TOPOLOGY=1'
+    }
     & "$llvm/clang.exe" @flags @rtcArgs @gicArgs -c "$PSScriptRoot/uart-gas-shim.c" -o $obj
     if($LASTEXITCODE){throw "Compile $mode failed"}
     & "$llvm/ld.lld.exe" -flavor link /subsystem:efi_application /entry:efi_main /nodefaultlib /machine:arm64 /timestamp:0 "/out:$efi" $obj @camObjects
@@ -109,6 +125,16 @@ if($LASTEXITCODE){throw 'Self-test build failed'}
 & $test
 if($LASTEXITCODE){throw 'Self-test failed'}
 'UART_GAS_SELFTEST=PASS'
+if($FdtPciRanges){
+    $template=Join-Path $output 'cam-template.aml'
+    $rangeTest=Join-Path $output 'windows-cam-ranges-selftest.exe'
+    & "$llvm/llvm-objcopy.exe" --dump-section ".rdata=$template" $camObject "$output/cam-template.obj"
+    if($LASTEXITCODE){throw 'CAM template extraction failed'}
+    & "$llvm/clang.exe" -O2 -I $include -I "$include/X64" -I "$PSScriptRoot/../../firmware/compat125/source/OvmfPkg/Include" "$PSScriptRoot/windows-cam-ranges-selftest.c" -o $rangeTest
+    if($LASTEXITCODE){throw 'CAM range test compilation failed'}
+    & $rangeTest $template
+    if($LASTEXITCODE){throw 'CAM resource table test failed'}
+}
 if($WindowsRamGop){
     $ramTest=Join-Path $output 'windows-ram-gop-selftest.exe'
     & "$llvm/clang.exe" -O2 -Wall -Wextra -Werror -I $include -I "$include/X64" "$PSScriptRoot/windows-ram-gop-selftest.c" -o $ramTest
@@ -133,6 +159,13 @@ if($PsciEntryReserve){
         if($LASTEXITCODE){throw 'Runtime map test failed'}
         'OWN_PSCI_RUNTIME_MAP_TEMPLATE_SELFTEST=PASS'
     }
+}
+if($CpuTopology){
+    $topoTest=Join-Path $output 'windows-cpu-topology-selftest.exe'
+    & "$llvm/clang.exe" -O2 -Wall -Wextra -Werror -I $include -I "$include/X64" "$PSScriptRoot/windows-cpu-topology-selftest.c" -o $topoTest
+    if($LASTEXITCODE){throw 'CPU topology selftest compile failed'}
+    & $topoTest
+    if($LASTEXITCODE){throw 'CPU topology selftest failed'}
 }
 if($DynamicGic){
     $gicTest=Join-Path $output 'windows-gic-layout-selftest.exe'

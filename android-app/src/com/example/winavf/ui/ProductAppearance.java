@@ -108,7 +108,7 @@ public final class ProductAppearance {
     static String wallpaper(Context context) { return ASSETS + "Wallpaper " + theme(context).asset + ".png"; }
     static String iconAsset(Color color) { return ASSETS + "Icon " + color.asset + ".png"; }
 
-    static Color launcherIcon(Context context) {
+    public static Color launcherIcon(Context context) {
         var manager = context.getPackageManager();
         for (Color color : Color.values()) {
             if (manager.getComponentEnabledSetting(alias(context, color)) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
@@ -118,7 +118,7 @@ public final class ProductAppearance {
         return Color.BLUE;
     }
 
-    static void setLauncherIcon(Context context, Color selected) {
+    public static void setLauncherIcon(Context context, Color selected) {
         var settings = new ArrayList<PackageManager.ComponentEnabledSetting>();
         for (Color color : Color.values()) {
             settings.add(new PackageManager.ComponentEnabledSetting(alias(context, color),

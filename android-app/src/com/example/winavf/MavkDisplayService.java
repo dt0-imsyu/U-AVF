@@ -29,6 +29,7 @@ public final class MavkDisplayService extends Service {
     private static native int runRelayLane(int channel);
     private static native boolean updateSurface(Surface surface);
     private static native void setTargetRefreshHz(int hz);
+    private static native void setWindowsViewportMode(boolean enabled);
     private static native String probeHostVulkan();
     private static native void stopNative();
 
@@ -43,6 +44,7 @@ public final class MavkDisplayService extends Service {
     }
     private static native boolean hasPresented();
     private static native long getPresentedExtent();
+    private static native long lastPresentNs();
     private static native int getPresentedFps();
     private static native void resetPresented();
 
@@ -103,29 +105,35 @@ public final class MavkDisplayService extends Service {
             }
             if(code==STATUS){
                 int state;
-                long extent=0;
+                long extent=0, presentedNs=0;
                 synchronized(MavkDisplayService.this){
                     state=!running || owner!=requestedOwner?-1:nativeLoaded&&hasPresented()?1:0;
                     if(state==1) {
                         try{extent=getPresentedExtent();}
                         catch(UnsatisfiedLinkError legacy){extent=legacyPresentedExtent();}
+                        try{presentedNs=lastPresentNs();}
+                        catch(UnsatisfiedLinkError legacy){/* Old presenters keep H.264 running. */}
                     }
                 }
-                reply.writeNoException();reply.writeInt(state);reply.writeLong(extent);return true;
+                reply.writeNoException();reply.writeInt(state);reply.writeLong(extent);reply.writeLong(presentedNs);return true;
             }
             ParcelFileDescriptor fd=data.readTypedObject(ParcelFileDescriptor.CREATOR);
             Surface target=data.readTypedObject(Surface.CREATOR);
             int targetRefreshHz=data.dataAvail()>=Integer.BYTES?data.readInt():60;
+            boolean fitWindows=data.dataAvail()>=Integer.BYTES && data.readInt()!=0;
             data.enforceNoDataAvail();
             synchronized(MavkDisplayService.this){
                 if(running||requestedOwner==0||fd==null||target==null||!target.isValid()){
                     close(fd);if(target!=null)target.release();
                     throw new IllegalStateException("Renderer already active or invalid channel/Surface");
                 }
-                running=true;owner=requestedOwner;nativeLoaded=false;legacyExtent=0;activeReport=null;channel=fd;surface=target;
+                running=true;owner=requestedOwner;nativeLoaded=false;legacyExtent=0;activeReport=null;channel=fitWindows?null:fd;surface=target;
             }
+            // START received a duplicate. On Windows only ADD_LANE may read the first stream.
+            if(fitWindows)close(fd);
             System.loadLibrary("mavk_runtime_probe");
             try{setTargetRefreshHz(targetRefreshHz);}catch(UnsatisfiedLinkError ignored){}
+            try{setWindowsViewportMode(fitWindows);}catch(UnsatisfiedLinkError ignored){}
             resetPresented();
             nativeLoaded=true;
             new Thread(()->{
@@ -137,7 +145,7 @@ public final class MavkDisplayService extends Service {
                     activeReport=report;
                     File socketDir=new File(getFilesDir(),"vkb");
                     socketDir.mkdirs();
-                    status=runNative(socketDir.getAbsolutePath(),fd.getFd(),target);
+                    status=runNative(socketDir.getAbsolutePath(),fitWindows?-1:fd.getFd(),target);
                 }catch(Throwable error){
                     android.util.Log.e("UAVF-Mavk","Renderer stopped",error);
                 }finally{

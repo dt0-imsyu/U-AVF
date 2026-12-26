@@ -1,0 +1,992 @@
+package com.example.winavf
+
+import com.example.winavf.ui.ProductAppearance
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import com.example.winavf.compose.AppUiState
+import com.example.winavf.compose.AppView
+import com.example.winavf.compose.DiagItem
+import com.example.winavf.compose.DiagSub
+import com.example.winavf.compose.DialogState
+import com.example.winavf.compose.OpenAvfActions
+import com.example.winavf.compose.OpenAvfApp
+import com.example.winavf.compose.OpenAvfStrings
+import com.example.winavf.compose.OsKind
+import com.example.winavf.compose.StringsData
+import com.example.winavf.compose.UiTheme
+import com.example.winavf.compose.WorkspaceItem
+import com.example.winavf.diagnostics.CompatibilityChecks
+import com.example.winavf.navigation.ProductScreen
+import com.example.winavf.ui.ProductDialog
+import com.example.winavf.ui.UiLanguage
+import com.example.winavf.workspace.DisplaySettings
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
+
+/**
+ * Bridge between the resident Java engine (MainActivity) and the Compose UI.
+ *
+ * MainActivity keeps owning controllers, VM lifecycle, display and input; this
+ * host publishes a snapshot of that state to Compose and forwards user intents
+ * back to the existing Java entry points. Lives in `com.example.winavf` so it
+ * can read the package-private engine types without widening their API.
+ */
+class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
+    var state by mutableStateOf(AppUiState())
+        private set
+
+    private var composeView: ComposeView? = null
+    private var overrideView: AppView? = null
+    private var lastScreen: String? = null
+    private var mappedView: AppView = AppView.HOME
+    private var messageSeq = 0
+    private var message: String? = null
+    private var recentLabel: String? = null
+    private var dialog: DialogState? = null
+    private var onDialogConfirm: (() -> Unit)? = null
+    private var onDialogChoice: ((Int) -> Unit)? = null
+    private var onDialogSave: ((String) -> Unit)? = null
+    private var createName: String = ""
+    private var createOs: OsKind? = null
+    private var liveRam: Int? = null
+    private var liveOneCpu: Boolean? = null
+    private var liveGfx: Int? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val ticker = object : Runnable {
+        override fun run() {
+            refresh()
+            handler.postDelayed(this, 450)
+        }
+    }
+
+    // Ubuntu only ships two real renderers: CPU software rendering
+    // (llvmpipe, with softpipe as its fallback) and MaliBridge (Mavk/AHB).
+    // Index: 0 = llvmpipe, 1 = softpipe, 2 = MaliBridge.
+    private val gfxNames = listOf("llvmpipe", "softpipe", "MaliBridge")
+
+    private val prefs get() = activity.getPreferences(0)
+    private val langIndex get() = UiLanguage.selected()
+    private val langCode get() = StringsData.codeFor(langIndex)
+    private val strings get() = OpenAvfStrings(langCode)
+
+    private val ownDialogs: Boolean get() = composeView != null
+
+    companion object {
+        @Volatile
+        private var instance: OpenAvfHost? = null
+
+        /** The active host, if the Compose UI is attached to this process. */
+        @JvmStatic
+        fun active(): OpenAvfHost? = instance
+    }
+
+    fun attach(parent: ViewGroup) {
+        val view = ComposeView(activity)
+        view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+        view.setContent { OpenAvfApp(state, this) }
+        parent.addView(view, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        composeView = view
+        instance = this
+        refresh()
+        handler.postDelayed(ticker, 450)
+    }
+
+    fun detach() {
+        handler.removeCallbacks(ticker)
+        if (instance === this) instance = null
+        composeView = null
+    }
+
+    /** MainActivity calls this after any Java-side state change. */
+    fun onJavaStateChanged() = refresh()
+
+    fun handleBack(): Boolean {
+        if (dialog != null) { dismissDialog(); return true }
+        if (state.drawerOpen) { setDrawerOpen(false); return true }
+        if (overrideView != null && state.view == overrideView) { overrideView = null; refresh(); return true }
+        if (state.view != AppView.HOME && state.view != AppView.SESSION && state.view != AppView.INSTALLER) {
+            back()
+            return true
+        }
+        return false
+    }
+
+    fun drawerVisible() = state.drawerOpen
+    fun bringToFront() {
+        if (android.os.Looper.myLooper() != handler.looper) {
+            handler.post { composeView?.bringToFront() }
+            return
+        }
+        composeView?.bringToFront()
+    }
+    fun toggleDrawer() { setDrawerOpen(!state.drawerOpen) }
+    fun openDrawer() { setDrawerOpen(true) }
+
+    fun notifyUser(text: String) = showMessage(text)
+
+    private var finishAt = 0L
+    override fun refresh() {
+        if (android.os.Looper.myLooper() != handler.looper) {
+            handler.post { refresh() }
+            return
+        }
+        val fresh = buildState()
+        // Finish the last segment only when the backend has presented a frame.
+        if (state.booting && fresh.view == AppView.SESSION) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (finishAt == 0L) {
+                finishAt = now + 850
+                handler.postDelayed({ if (instance === this) refresh() }, 850)
+            }
+            if (now < finishAt) {
+                if (state.bootProgress != 100) state = state.copy(bootProgress = 100)
+                return
+            }
+        }
+        finishAt = 0L
+        if (fresh != state) state = fresh
+    }
+
+    // ------------------------------------------------------------ legacy dialog bridge
+
+    /**
+     * Called by ProductDialog before it would show a Java dialog. Returns true
+     * when Compose took ownership of the dialog.
+     */
+    fun dialogConfirm(title: String, body: String, confirmLabel: String?, destructive: Boolean, onConfirm: Runnable?): Boolean {
+        if (!ownDialogs) return false
+        dialog = DialogState.Message(
+            title = title, body = body,
+            confirmLabel = confirmLabel ?: if (destructive) strings["btn_delete"] else strings["btn_ok"],
+            cancelLabel = if (onConfirm != null) strings["btn_cancel"] else null,
+            destructive = destructive,
+        )
+        onDialogConfirm = onConfirm?.let { r -> { r.run() } }
+        refresh()
+        return true
+    }
+
+    /** Localized label for a legacy ProductDialog.QuickAction menu row. */
+    fun quickActionLabel(action: ProductDialog.QuickAction): String = when (action) {
+        ProductDialog.QuickAction.RENAME -> strings["qa_rename"]
+        ProductDialog.QuickAction.SETTINGS -> strings["qa_settings"]
+        ProductDialog.QuickAction.DIAGNOSTICS -> strings["qa_diagnostics"]
+        ProductDialog.QuickAction.REINSTALL -> strings["qa_reinstall"]
+        ProductDialog.QuickAction.DELETE -> strings["qa_delete"]
+        ProductDialog.QuickAction.START -> strings["qa_start"]
+        ProductDialog.QuickAction.START_MAVK -> strings["qa_start_mavk"]
+        ProductDialog.QuickAction.PICK_ISO -> strings["qa_pick_iso"]
+        ProductDialog.QuickAction.DOWNLOAD_ISO -> strings["qa_download_iso"]
+        ProductDialog.QuickAction.RESOURCES -> strings["qa_resources"]
+        ProductDialog.QuickAction.MEMORY -> strings["qa_memory"]
+        ProductDialog.QuickAction.CPU -> strings["qa_cpu"]
+    }
+
+    fun dialogNotice(title: String, body: String): Boolean {
+        if (!ownDialogs) return false
+        dialog = DialogState.Message(title = title, body = body)
+        onDialogConfirm = null
+        refresh()
+        return true
+    }
+
+    fun dialogPermissions(title: String, body: String, commands: String): Boolean {
+        if (!ownDialogs) return false
+        dialog = DialogState.Message(
+            title = strings["dlg_permissions_title"],
+            body = strings["dlg_permissions_body"],
+            monoBlock = commands,
+        )
+        onDialogConfirm = null
+        refresh()
+        return true
+    }
+
+    fun dialogChoice(title: String, body: String, options: Array<String>, selected: Int, primary: Int, icons: List<String>?, onPick: java.util.function.IntConsumer): Boolean {
+        if (!ownDialogs) return false
+        dialog = DialogState.Choice(
+            title = title, body = body, options = options.toList(),
+            selected = selected, primary = primary, icons = icons,
+        )
+        onDialogChoice = { index -> onPick.accept(index) }
+        refresh()
+        return true
+    }
+
+    fun dialogInput(title: String, initial: String, maxLength: Int, onSave: java.util.function.Consumer<String>): Boolean {
+        if (!ownDialogs) return false
+        dialog = DialogState.Input(
+            title = title.ifEmpty { strings["dlg_rename_title"] },
+            initial = initial, maxLength = maxLength,
+        )
+        onDialogSave = { value -> onSave.accept(value) }
+        refresh()
+        return true
+    }
+
+    // ------------------------------------------------------------ snapshot
+
+    private fun mapScreen(name: String): AppView = when (name) {
+        "MODE_SELECTION", "SYSTEMS", "LINUX_HOME", "WINDOWS_HOME" -> AppView.HOME
+        "VM_SETTINGS", "INPUT_SETTINGS" -> AppView.WS_SETTINGS
+        "APP_SETTINGS" -> AppView.APP_SETTINGS
+        "DIAGNOSTICS", "DIAGNOSTIC_LOG", "DIAGNOSTIC_RUNS", "COMPATIBILITY", "ONBOARDING", "VM_PERMISSION" -> AppView.DIAGNOSTICS
+        "LINUX_SETUP" -> AppView.LIVE
+        "CREATE_OS", "CREATE_IMAGE", "CREATE_STORAGE", "CREATE_REVIEW" -> AppView.CREATE
+        "INSTALL_STATUS", "INSTALL_RECOVERY" -> AppView.INSTALLER
+        else -> AppView.HOME
+    }
+
+    // Only the QA Windows runtime provides configurable guest memory.
+    private val windowsResources by lazy {
+        runCatching { Class.forName("com.example.winavf.WindowsWorkspaceInterfaces") }.getOrNull()
+    }
+    private val windowsRamOptions by lazy {
+        runCatching {
+            (windowsResources?.getDeclaredField("RAM_OPTIONS")?.get(null) as? IntArray)?.toList()
+        }.getOrNull().orEmpty()
+    }
+
+    private fun buildState(): AppUiState {
+        val p = prefs
+        val s = strings
+        val screen = activity.composeProductScreen()
+        val mapped = mapScreen(screen)
+        if (screen != lastScreen) {
+            lastScreen = screen
+            mappedView = mapped
+            overrideView = null
+        }
+        val running = activity.composeRunning()
+        val frameVisible = activity.composeFrameVisible()
+        val productVisible = activity.composeProductVisible()
+        val transitionVisible = activity.composeTransitionVisible()
+        val mode = activity.composeTransitionMode()
+        val events = activity.composeTransitionEvents()
+        val operation = activity.composeTransitionOperation()
+        val errorMode = mode == "ERROR"
+        val booting = transitionVisible && !errorMode && (mode == "BOOT" || mode == "REBOOT" || mode == "DISPLAY_RECONNECT")
+        val shuttingDown = transitionVisible && !errorMode && operation == "SHUTDOWN" && mode != "BOOT" && mode != "REBOOT"
+        val desktop = frameVisible && !productVisible && !transitionVisible
+        val view = when {
+            desktop -> AppView.SESSION
+            errorMode || booting || shuttingDown -> AppView.HOME
+            else -> overrideView ?: mappedView
+        }
+
+        val lang = langCode
+        val gb = s["gb"]
+        val ram = p.getInt("linux_ram_gib", 4).coerceIn(2, 6)
+        val oneCpu = p.getBoolean("linux_one_cpu", false)
+
+        // Real workspaces straight from app storage.
+        val hasUbuntu = activity.composeHasUbuntuDisk()
+        val hasWindows = activity.composeHasWindowsDisk()
+        val workspaces = ArrayList<WorkspaceItem>(2)
+        if (hasWindows) {
+            val title = p.getString("windows_workspace_title", "Windows") ?: "Windows"
+            val ready = activity.composeWindowsDiskReady()
+            workspaces.add(WorkspaceItem(OsKind.WINDOWS, title, true, "ARM64 · " + (if (ready) "MaliBridge" else s["ws_not_installed"])))
+        }
+        if (hasUbuntu) {
+            val title = p.getString("ubuntu_workspace_title", "Ubuntu") ?: "Ubuntu"
+            workspaces.add(WorkspaceItem(OsKind.UBUNTU, title, true, "24.04 LTS · $ram $gb"))
+        }
+        val javaSelected = if (activity.composeWindowsSelected()) OsKind.WINDOWS else OsKind.UBUNTU
+        val selectedOs: OsKind? = when {
+            booting || desktop || shuttingDown || running -> javaSelected
+            workspaces.any { it.os == javaSelected } -> javaSelected
+            workspaces.isNotEmpty() -> workspaces.first().os
+            else -> null
+        }
+
+        val ds = DisplaySettings(p)
+        val selectedMode = ds.selected { MavkRuntimeAssets.isBundled(activity) }
+        val resolution = ds.resolution(selectedMode).replace("x", "×")
+        val resolutions = listOf("1280×800", "1920×1080", "1920×1200")
+        val gfxIndex = currentGfxIndex(p)
+        val gfxLabels = gfxNames
+
+        val diag = buildDiagItems(s)
+        val runningCheck = activity.composeCompatibilityRunning()
+        val diagStatus = when {
+            runningCheck -> "scan"
+            diag.observed == 0 -> "wait"
+            diag.passed == diag.total -> "pass"
+            diag.passed == 0 -> "fail"
+            else -> "partial"
+        }
+
+        val hasUbuntuIso = activity.composeHasUbuntuIso()
+        val hasWindowsIso = activity.composeWindowsIsoSelected()
+        val buildOs = createOs ?: if (p.getString("create_workspace_os", "windows") == "ubuntu") OsKind.UBUNTU else OsKind.WINDOWS
+        val createIsoPresent = if (buildOs == OsKind.WINDOWS) hasWindowsIso else hasUbuntuIso
+        val createIso = if (buildOs == OsKind.WINDOWS) {
+            if (hasWindowsIso) "Windows ISO" else ""
+        } else if (hasUbuntuIso) UbuntuIsoImport.NAME else ""
+
+        val storageLabel = buildStorageLabel()
+
+        if (!booting) {
+            winBootStartMs = 0L
+            winKernelSeenMs = 0L
+        }
+        return AppUiState(
+            view = view,
+            workspaces = workspaces,
+            selectedOs = selectedOs,
+            running = running,
+            booting = booting,
+            shuttingDown = shuttingDown,
+            desktopVisible = desktop,
+            bootProgress = if (booting) bootProgress(events, mode, selectedOs == OsKind.WINDOWS) else if (shuttingDown) 100 else 100,
+            transitionMode = if (transitionVisible && errorMode) "ERROR" else mode,
+            transitionWaiting = transitionVisible && activity.composeTransitionWaiting(),
+            canForceStop = activity.composeCanForceStop(),
+            transitionError = if (errorMode) activity.composeTransitionDetail() else "",
+            transitionStorageError = errorMode && activity.composeTransitionStorageError(),
+            hasUbuntuIso = hasUbuntuIso,
+            hasWindowsIso = hasWindowsIso,
+            wsTab = wsTabIndex(activity.composeWorkspaceTab()),
+            language = lang,
+            theme = UiTheme.entries.firstOrNull { it.key == p.getString("openavf_theme", "oled") } ?: UiTheme.OLED,
+            iconStyle = when (ProductAppearance.launcherIcon(activity)) {
+                ProductAppearance.Color.GREY -> "light"
+                ProductAppearance.Color.PURPLE -> "matrix"
+                else -> "dark"
+            },
+            verifyIso = !p.getBoolean("skip_disk_validation", false),
+            telemetry = p.getBoolean("compatibility_share_results", false),
+            ramGiB = ram,
+            oneCpu = oneCpu,
+            graphicsIndex = gfxIndex,
+            graphicsLabels = gfxLabels,
+            resolution = resolution,
+            resolutions = resolutions,
+            clipboard = if (selectedOs == OsKind.WINDOWS) winToggleChecked("clipboard", p.getBoolean("linux_text_clipboard_enabled", false)) else p.getBoolean("linux_text_clipboard_enabled", false),
+            sound = if (selectedOs == OsKind.WINDOWS) winToggleChecked("sound", p.getBoolean("linux_audio_output_enabled", true)) else p.getBoolean("linux_audio_output_enabled", true),
+            network = if (selectedOs == OsKind.WINDOWS) winToggleChecked("network", p.getBoolean("linux_internet_enabled", true)) else p.getBoolean("linux_internet_enabled", true),
+            sharedFolder = if (selectedOs == OsKind.WINDOWS) winToggleChecked("sharedFolder", p.getBoolean("openavf_shared_folder", true)) else p.getBoolean("openavf_shared_folder", true),
+            showFps = p.getBoolean("openavf_show_fps", true),
+            mouseCaptured = desktop && activity.composeMouseCaptured(),
+            androidCursor = if (selectedOs == OsKind.WINDOWS) winToggleChecked("androidCursor", true) else true,
+            vmCursor = if (selectedOs == OsKind.WINDOWS) winToggleChecked("vmCursor", p.getBoolean("openavf_vm_cursor", true)) else p.getBoolean("openavf_vm_cursor", true),
+            captureHotkeys = activity.composeHotkeys(),
+            drawerOpen = desktop && state.drawerOpen,
+            fpsLabel = activity.composeFps(desktop && p.getBoolean("openavf_show_fps", true))
+                .takeIf { it >= 0 }?.let { "$it FPS" }.orEmpty(),
+            liveIso = if (hasUbuntuIso) UbuntuIsoImport.NAME else "",
+            liveIsoPresent = hasUbuntuIso,
+            liveRamMiB = liveRam ?: p.getInt("ubuntu_live_ram_mib", p.getInt("ubuntu_live_ram_gib", 4) * 1024),
+            liveOneCpu = liveOneCpu ?: p.getBoolean("ubuntu_live_one_cpu", false),
+            liveGfx = liveGfx ?: gfxIndex,
+            liveNetwork = p.getBoolean("linux_internet_enabled", true),
+            liveSound = p.getBoolean("linux_audio_output_enabled", true),
+            diagRunning = runningCheck,
+            diagPassed = diag.passed,
+            diagObserved = diag.observed,
+            diagTotal = diag.total,
+            diagStatus = diagStatus,
+            diagItems = diag.items,
+            permissionsGranted = activity.composeHasAvfPermissions(),
+            createOs = buildOs,
+            createName = createName,
+            createRamGiB = ram,
+            createIso = createIso,
+            createIsoPresent = createIsoPresent,
+            installActive = running && screen == "INSTALL_STATUS",
+            installProgress = if (screen == "INSTALL_STATUS") bootProgress(events, if (booting) mode else "BOOT", false) else 100,
+            message = message,
+            dialog = dialog,
+            recentLabel = buildRecentLabel(),
+            versionLabel = activity.composeVersionLabel(),
+            storageLabel = storageLabel,
+            diskCapacity = if (view == AppView.WS_SETTINGS) {
+                val disk = if (selectedOs == OsKind.WINDOWS) activity.composeWindowsDiskFile() else activity.composeUbuntuDiskFile()
+                disk?.takeIf { it.isFile }?.let { String.format("%.1f %s", it.length().toDouble() / (1L shl 30), gb) }.orEmpty()
+            } else "",
+            availableSpace = if (view == AppView.WS_SETTINGS)
+                String.format("%.1f %s", activity.filesDir.usableSpace.toDouble() / (1L shl 30), gb) else "",
+            windowsRamOptions = windowsRamOptions,
+            windowsMemory = if (view == AppView.WS_SETTINGS && selectedOs == OsKind.WINDOWS)
+                runCatching { windowsResources?.getMethod("windowsRamGib", android.content.Context::class.java)
+                    ?.invoke(null, activity) as? Int }.getOrNull() ?: 0 else 0,
+            windowsRefreshHz = if (p.getInt("windows_refresh_hz", 120) >= 90) 120 else 60,
+            platform = "Android " + android.os.Build.VERSION.RELEASE + " · AVF",
+        )
+    }
+
+    private fun currentGfxIndex(p: android.content.SharedPreferences): Int {
+        if (GraphicsProfile.requested(p) == GraphicsProfile.Mode.MAVK) return 2
+        return if (p.getString("linux_software_renderer", "llvmpipe") == "softpipe") 1 else 0
+    }
+
+    private fun applyGfx(index: Int) {
+        val editor = prefs.edit()
+        if (index == 2) {
+            editor.putString(GraphicsProfile.PREFERENCE, GraphicsProfile.Mode.MAVK.name).apply()
+            DisplaySettings(prefs).select(DisplaySettings.Mode.MAVK, true, false)
+            return
+        }
+        editor.putString(GraphicsProfile.PREFERENCE, GraphicsProfile.Mode.BASELINE.name)
+        editor.putString("linux_software_renderer", if (index == 1) "softpipe" else "llvmpipe")
+        editor.apply()
+        val ds = DisplaySettings(prefs)
+        if (ds.selected { MavkRuntimeAssets.isBundled(activity) } == DisplaySettings.Mode.MAVK) {
+            ds.select(DisplaySettings.Mode.H264, true, false)
+        }
+    }
+
+    private fun wsTabIndex(tab: String): Int = when (tab) {
+        "Display" -> 1
+        "Input" -> 2
+        "Audio" -> 3
+        "Storage" -> 4
+        else -> 0
+    }
+
+    private var winBootStartMs = 0L
+    private var winKernelSeenMs = 0L
+    private var winVkbLogSizeAtBoot = 0L
+    private var winVkbLogMtimeAtBoot = 0L
+
+    private fun bootProgress(events: Map<String, String>, mode: String, isWindows: Boolean): Int {
+        if (mode == "SHUTDOWN") return 100
+        var value = 5
+        fun hit(name: String, percent: Int) { if (events.containsKey(name)) value = maxOf(value, percent) }
+        hit("Start requested", 6)
+        hit("Virtual machine created", 19)
+        hit("Windows kernel", 36)
+        hit("Windows SMP online", 54)
+        hit("UEFI started", 34)
+        hit("Linux kernel", 39)
+        hit("systemd userspace", 66)
+        hit("GDM started", 85)
+        hit("Ubuntu session starting", 87)
+        hit("GDM display sharing", 86)
+        hit("Display connected", 93)
+        hit("Desktop presented", 100)
+        hit("Windows setup frame", 96)
+        if (isWindows && mode != "ERROR") {
+            val nowWall = System.currentTimeMillis()
+            val nowMono = android.os.SystemClock.uptimeMillis()
+            if (winBootStartMs == 0L) {
+                winBootStartMs = nowWall
+                winKernelSeenMs = 0L
+                val vkbLog = File(activity.filesDir, "vkb/vkb-server.log")
+                winVkbLogSizeAtBoot = if (vkbLog.isFile) vkbLog.length() else 0L
+                winVkbLogMtimeAtBoot = if (vkbLog.isFile) vkbLog.lastModified() else 0L
+            }
+            val serial = File(activity.filesDir, "windows-setup-runtime/serial.bin")
+            val serialLen = if (serial.isFile && serial.lastModified() >= winBootStartMs - 2000L) serial.length() else 0L
+            if (serialLen > 2048L) value = maxOf(value, 22)
+            if (events.containsKey("Windows kernel") || serialLen > 32768L) {
+                if (winKernelSeenMs == 0L) winKernelSeenMs = nowMono
+                value = maxOf(value, 36)
+                // After KD completes (8 CPUs online), Windows initializes drivers (GPU) then services.
+                val sinceKernelSec = (nowMono - winKernelSeenMs) / 1000L
+                if (sinceKernelSec >= 10L) value = maxOf(value, 55) // Stage 4: GPU
+                if (sinceKernelSec >= 35L) value = maxOf(value, 76) // Stage 5: Services
+            }
+            val vkbLog = File(activity.filesDir, "vkb/vkb-server.log")
+            if (vkbLog.isFile && vkbLog.lastModified() > maxOf(winBootStartMs, winVkbLogMtimeAtBoot)) {
+                val len = vkbLog.length()
+                value = maxOf(value, 76) // GPU/vkbridge active -> Services stage
+                if (len != winVkbLogSizeAtBoot && len > 4096L) value = maxOf(value, 84)
+            }
+        }
+        if (events.isEmpty()) value = 6
+        return value.coerceIn(0, 100)
+    }
+
+    /** Real workspaces + ISO total on disk, shown in the "Images & disks" chip. */
+    private fun buildStorageLabel(): String {
+        return try {
+            var total = 0L
+            runCatching { activity.composeUbuntuDiskFile()?.takeIf { it.isFile }?.length() }.getOrNull()?.let { total += it }
+            runCatching { activity.composeWindowsDiskFile()?.takeIf { it.isFile }?.length() }.getOrNull()?.let { total += it }
+            runCatching {
+                val iso = File(activity.getExternalFilesDir(null), UbuntuIsoImport.NAME)
+                if (iso.isFile) total += iso.length()
+            }
+            if (total <= 0) "" else String.format(java.util.Locale.US, "%.1f %s", total / (1024.0 * 1024.0 * 1024.0), strings["gb"])
+        } catch (t: Throwable) { "" }
+    }
+
+    private fun buildRecentLabel(): String? {
+        val p = prefs
+        val last = maxOf(
+            p.getLong("last_desktop_ubuntu", 0L),
+            p.getLong("last_desktop_windows", 0L),
+            p.getLong("last_setup_windows", 0L),
+        )
+        if (last <= 0L) return null
+        val now = System.currentTimeMillis()
+        val sameDay = android.text.format.DateUtils.isToday(last) ||
+            (now - last < 86_400_000L && DateFormat.getDateInstance(DateFormat.SHORT).format(Date(last)) ==
+                DateFormat.getDateInstance(DateFormat.SHORT).format(Date(now)))
+        return if (sameDay) strings["chip_recent"]
+        else DateFormat.getDateInstance(DateFormat.SHORT).format(Date(last))
+    }
+
+    private class DiagResult(val items: List<DiagItem>, val passed: Int, val total: Int, val observed: Int)
+
+    private fun buildDiagItems(s: OpenAvfStrings): DiagResult {
+        val results = activity.composeCompatibilityResults()
+        val defs = listOf(
+            Triple("diag_perm", "shield", intArrayOf(2, 1)),
+            Triple("diag_avf", "cpu", intArrayOf(0, 26, 4, 3)),
+            Triple("diag_uefi", "display", intArrayOf(9, 10, 11, 12, 14, 15)),
+            Triple("diag_guest", "live", intArrayOf(5, 16, 6, 13, 7, 8, 17)),
+            Triple("diag_gpu", "mouse", intArrayOf(24, 29, 30, 31)),
+            Triple("diag_audio", "sound", intArrayOf(27, 28)),
+            Triple("diag_lifecycle", "clock", intArrayOf(18, 19)),
+        )
+        val running = activity.composeCompatibilityRunning()
+        var totalPassed = 0
+        var totalCount = 0
+        var totalObserved = 0
+        val out = ArrayList<DiagItem>(defs.size)
+        for ((key, icon, indices) in defs) {
+            var passed = 0
+            var observed = 0
+            var failedAny = false
+            val subs = ArrayList<DiagSub>(indices.size)
+            for (idx in indices) {
+                val raw = results.getOrNull(idx) ?: "Not checked"
+                if (raw.startsWith("NOT_TESTED") && raw.contains("NOT_YET_OBSERVED")) continue
+                val ok = raw.startsWith("Passed") || raw.startsWith("PASS")
+                val fail = raw.startsWith("Failed") || raw.startsWith("FAIL") || raw.startsWith("TIMEOUT") || raw.startsWith("UNSUPPORTED")
+                val waiting = raw == "Waiting" || raw.isEmpty() || raw == "Not checked"
+                if (ok) passed++
+                if (!waiting && (ok || fail || raw.startsWith("SKIP") || raw.startsWith("Skipped"))) observed++
+                if (fail) failedAny = true
+                val value = when {
+                    ok -> "OK"
+                    fail -> raw.substringBefore(' ').take(16)
+                    waiting -> if (raw == "Waiting") "…" else "—"
+                    else -> raw.take(28)
+                }
+                subs.add(DiagSub(s["chk_$idx"], value, ok, fail))
+            }
+            val count = subs.size
+            if (count == 0) continue
+            val status = when {
+                passed == count -> "pass"
+                running && observed < count -> "scan"
+                observed == 0 -> "wait"
+                failedAny && passed == 0 -> "fail"
+                else -> "partial"
+            }
+            totalPassed += passed
+            totalCount += count
+            totalObserved += observed
+            out.add(DiagItem(s[key], passed, count, observed, status, icon, subs))
+        }
+        return DiagResult(out, totalPassed, totalCount, totalObserved)
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    override fun navigate(view: AppView) {
+        when (view) {
+            AppView.HOME -> { overrideView = null; activity.composeNavigate("MODE_SELECTION") }
+            AppView.WS_SETTINGS -> {
+                if (state.workspaces.isEmpty()) { navigate(AppView.CREATE); return }
+                overrideView = null; activity.composeNavigate("VM_SETTINGS")
+            }
+            AppView.APP_SETTINGS -> { overrideView = null; activity.composeNavigate("APP_SETTINGS") }
+            AppView.DIAGNOSTICS -> { overrideView = null; activity.composeNavigate("DIAGNOSTICS") }
+            AppView.CREATE -> { overrideView = null; activity.composeNavigate("CREATE_OS") }
+            AppView.INSTALLER -> { overrideView = null; activity.composeNavigate("INSTALL_STATUS") }
+            AppView.LIVE -> { overrideView = AppView.LIVE }
+            AppView.COMPONENTS -> { overrideView = AppView.COMPONENTS }
+            AppView.SESSION -> openSession()
+        }
+        refresh()
+    }
+
+    override fun openWorkspace(os: OsKind) {
+        if (state.running || state.booting) return
+        if (state.workspaces.none { it.os == os }) return
+        activity.composeSelectWorkspace(os == OsKind.WINDOWS)
+        overrideView = null
+        if (mappedView != AppView.HOME || lastScreen != "MODE_SELECTION") {
+            activity.composeNavigate("MODE_SELECTION")
+        }
+        refresh()
+    }
+
+    override fun launchSelected() {
+        val os = state.selectedOs ?: return
+        dialog = null
+        activity.composeOpenWorkspace(os == OsKind.WINDOWS)
+        refresh()
+    }
+
+    override fun launchLive() {
+        livePrefs()
+        activity.composeStartLive()
+        refresh()
+    }
+
+    override fun stopVm() {
+        setDrawerOpen(false)
+        if (state.shuttingDown) activity.composeForceStopNow()
+        else activity.composeStop()
+        refresh()
+    }
+
+    override fun forceStopVm() {
+        setDrawerOpen(false)
+        activity.composeForceStopNow()
+        refresh()
+    }
+
+    override fun openSession() {
+        overrideView = null
+        activity.composeBackToRunningVm()
+        refresh()
+    }
+
+    override fun back() {
+        if (overrideView != null) {
+            overrideView = null
+            refresh()
+            return
+        }
+        activity.composeBack()
+        refresh()
+    }
+
+    override fun setLanguage(code: String) {
+        UiLanguage.select(activity, StringsData.indexFor(code))
+        refresh()
+    }
+
+    override fun setTheme(theme: UiTheme) {
+        prefs.edit().putString("openavf_theme", theme.key).apply()
+        refresh()
+    }
+
+    override fun setIconStyle(style: String) {
+        val alias = when (style) {
+            "dark" -> ProductAppearance.Color.BLUE
+            "light" -> ProductAppearance.Color.GREY
+            "matrix" -> ProductAppearance.Color.PURPLE
+            else -> return
+        }
+        if (ProductAppearance.launcherIcon(activity) != alias) ProductAppearance.setLauncherIcon(activity, alias)
+        prefs.edit().putString("openavf_icon_style", style).apply()
+        refresh()
+    }
+
+    override fun setVerifyIso(value: Boolean) {
+        prefs.edit().putBoolean("skip_disk_validation", !value).apply()
+        refresh()
+    }
+
+    override fun setTelemetry(value: Boolean) {
+        prefs.edit().putBoolean("compatibility_share_results", value).apply()
+        refresh()
+    }
+
+    override fun setWsTab(index: Int) {
+        val tabs = arrayOf("Performance", "Display", "Input", "Audio", "Storage")
+        activity.composeSetWorkspaceTab(tabs[index.coerceIn(0, tabs.size - 1)])
+        refresh()
+    }
+
+    override fun setRam(gib: Int) {
+        if (activity.composeRunning()) return
+        val mem = android.app.ActivityManager.MemoryInfo()
+        activity.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(mem)
+        if (gib * (1L shl 30) > mem.totalMem - 3L * (1L shl 30)) {
+            showMessage(if (langCode == "ru") "Недостаточно памяти Android для $gib ГБ (нужен запас 3 ГБ)." else "Not enough Android memory for $gib GB (3 GB reserve required).")
+            return
+        }
+        if (state.selectedOs == OsKind.WINDOWS) {
+            if (gib !in state.windowsRamOptions) return
+            prefs.edit().putInt("windows_ram_gib", gib).apply()
+        } else prefs.edit().putInt("linux_ram_gib", gib).apply()
+        refresh()
+    }
+
+    override fun setWindowsRefreshHz(hz: Int) {
+        val clamped = if (hz >= 90) 120 else 60
+        prefs.edit().putInt("windows_refresh_hz", clamped).apply()
+        if (activity.composeRunning() && state.selectedOs == OsKind.WINDOWS) {
+            activity.applySessionRefreshRate(clamped)
+        }
+        refresh()
+    }
+
+    override fun setOneCpu(one: Boolean) {
+        if (activity.composeRunning()) return
+        prefs.edit().putBoolean("linux_one_cpu", one).apply()
+        refresh()
+    }
+
+    override fun setGraphics(index: Int) {
+        if (index !in gfxNames.indices) return
+        applyGfx(index)
+        refresh()
+    }
+
+    override fun setResolution(res: String) {
+        val value = res.replace("×", "x")
+        val ds = DisplaySettings(prefs)
+        val mode = ds.selected { MavkRuntimeAssets.isBundled(activity) }
+        ds.setResolution(mode, value)
+        refresh()
+    }
+
+    private fun winToggleChecked(key: String, fallback: Boolean): Boolean =
+        runCatching {
+            windowsResources?.getMethod("composeChecked", android.app.Activity::class.java, String::class.java)
+                ?.invoke(null, activity, key) as? Boolean
+        }.getOrNull() ?: fallback
+
+    private fun winToggleInvoke(key: String): Boolean =
+        runCatching {
+            windowsResources?.getMethod("composeToggle", android.app.Activity::class.java, String::class.java)
+                ?.invoke(null, activity, key)
+            true
+        }.getOrDefault(false)
+
+    override fun setSessionToggle(key: String, value: Boolean) {
+        val isWin = state.selectedOs == OsKind.WINDOWS
+        val editor = prefs.edit()
+        when (key) {
+            "showFps" -> {
+                editor.putBoolean("openavf_show_fps", value)
+                if (isWin) winToggleInvoke("showFps")
+            }
+            "mouseCaptured" -> activity.composeCaptureMouse(value)
+            "androidCursor" -> if (isWin) winToggleInvoke("androidCursor")
+            "vmCursor" -> {
+                editor.putBoolean("openavf_vm_cursor", value)
+                if (isWin) winToggleInvoke("vmCursor")
+            }
+            "captureHotkeys" -> if (value != activity.composeHotkeys()) activity.composeToggleHotkeys()
+            "sound" -> {
+                editor.putBoolean("linux_audio_output_enabled", value)
+                if (isWin) winToggleInvoke("sound")
+            }
+            "network" -> {
+                editor.putBoolean("linux_internet_enabled", value)
+                if (isWin) winToggleInvoke("network")
+            }
+            "clipboard" -> {
+                editor.putBoolean("linux_text_clipboard_enabled", value)
+                if (isWin) winToggleInvoke("clipboard")
+            }
+            "sharedFolder" -> {
+                editor.putBoolean("openavf_shared_folder", value)
+                if (isWin) winToggleInvoke("sharedFolder")
+            }
+        }
+        editor.apply()
+        if (!isWin && key == "clipboard") activity.composeClipboardPreferenceChanged()
+        refresh()
+    }
+
+    override fun setLiveIso(iso: String) { refresh() }
+    override fun livePickIso() { activity.composePickLiveIso() }
+    override fun setLiveRam(mib: Int) { liveRam = mib; refresh() }
+    override fun setLiveOneCpu(one: Boolean) { liveOneCpu = one; refresh() }
+    override fun setLiveGfx(index: Int) { liveGfx = index; refresh() }
+    override fun setLiveToggle(key: String, value: Boolean) {
+        when (key) {
+            "network" -> prefs.edit().putBoolean("linux_internet_enabled", value).apply()
+            "sound" -> prefs.edit().putBoolean("linux_audio_output_enabled", value).apply()
+        }
+        refresh()
+    }
+
+    private fun livePrefs() {
+        liveRam?.let { prefs.edit().putInt("ubuntu_live_ram_mib", it).apply() }
+        liveOneCpu?.let { prefs.edit().putBoolean("ubuntu_live_one_cpu", it).apply() }
+        liveGfx?.let { index -> if (index in gfxNames.indices) applyGfx(index) }
+    }
+
+    override fun rerunDiagnostics() {
+        activity.composeStartCompatibility()
+        refresh()
+    }
+
+    override fun exportDiagnostics() {
+        val s = strings
+        val text = buildString {
+            appendLine("OpenAVF ${activity.composeVersionLabel()} diagnostics")
+            appendLine("status: ${activity.composeCompatibilityStatus()}  checks: ${state.diagPassed}/${state.diagTotal}")
+            state.diagItems.forEach { item ->
+                appendLine("[${item.status}] ${item.name}: ${item.passed}/${item.total}")
+                item.items.forEach { sub -> appendLine("   ${sub.label} = ${sub.value}") }
+            }
+        }
+        try {
+            val cm = activity.getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newPlainText("OpenAVF diagnostics", text))
+            showMessage(if (langCode == "ru") "Диагностика скопирована в буфер обмена" else "Diagnostics copied to clipboard")
+        } catch (t: Throwable) {
+            showMessage("Clipboard unavailable")
+        }
+    }
+
+    override fun showAbout() {
+        val s = strings
+        dialog = DialogState.Message(
+            title = s["dlg_about_title"],
+            body = "OpenAVF ${activity.composeVersionLabel()}\n" + s["dlg_about_body"],
+        )
+        onDialogConfirm = null
+        refresh()
+    }
+
+    override fun showPrivacy() {
+        dialog = DialogState.Message(title = strings["dlg_privacy_title"], body = ProductDialog.privacyText())
+        onDialogConfirm = null
+        refresh()
+    }
+
+    override fun showContact() {
+        val s = strings
+        dialog = DialogState.Choice(
+            title = s["dlg_contact_title"],
+            body = s["dlg_contact_body"],
+            options = listOf(s["dlg_contact_issues"], s["dlg_contact_diag"]),
+        )
+        onDialogChoice = { index ->
+            if (index == 0) {
+                runCatching {
+                    activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://github.com/dt0-imsyu/OpenAVF/issues")))
+                }
+            } else {
+                navigate(AppView.DIAGNOSTICS)
+            }
+        }
+        refresh()
+    }
+
+    override fun openWorkspaceMenu() {
+        val os = state.selectedOs ?: return
+        val windows = os == OsKind.WINDOWS
+        if (state.running || state.booting) { showMessage(strings["msg_busy"]); return }
+        activity.composeWorkspaceActions(windows)
+    }
+
+    override fun setCreateOs(os: OsKind) {
+        createOs = os
+        prefs.edit().putString("create_workspace_os", if (os == OsKind.WINDOWS) "windows" else "ubuntu").apply()
+        refresh()
+    }
+
+    override fun setCreateName(name: String) { createName = name; refresh() }
+    override fun setCreateRam(gib: Int) = setRam(gib)
+    override fun pickCreateIso() {
+        when (createOs ?: state.createOs) {
+            OsKind.WINDOWS -> activity.composePickWindowsIso()
+            OsKind.UBUNTU -> activity.composePickUbuntuIso()
+        }
+    }
+
+    override fun createWorkspace() {
+        val os = createOs ?: state.createOs
+        val title = createName.trim().ifEmpty {
+            if (os == OsKind.WINDOWS) strings["create_name_win"] else strings["create_name_ubu"]
+        }
+        activity.composeSelectWorkspace(os == OsKind.WINDOWS)
+        if (os == OsKind.WINDOWS) {
+            // Windows setup handles ISO selection and preparation from its real workspace screen.
+            activity.composeCreateWindows(title)
+        } else {
+            activity.composeCreateUbuntu(title)
+        }
+        refresh()
+    }
+
+    override fun cancelInstall() { activity.composeStop(); refresh() }
+    override fun finishInstall() { navigate(AppView.HOME) }
+
+    override fun dismissDialog() {
+        dialog = null
+        onDialogConfirm = null
+        onDialogChoice = null
+        onDialogSave = null
+        refresh()
+    }
+
+    override fun dialogConfirm() {
+        val callback = onDialogConfirm
+        dialog = null
+        onDialogConfirm = null
+        callback?.invoke()
+        refresh()
+    }
+
+    override fun dialogChoice(index: Int) {
+        val callback = onDialogChoice
+        dialog = null
+        onDialogChoice = null
+        callback?.invoke(index)
+        refresh()
+    }
+
+    override fun dialogSaveInput(text: String) {
+        if (text.isEmpty()) return
+        val callback = onDialogSave
+        dialog = null
+        onDialogSave = null
+        callback?.invoke(text)
+        refresh()
+    }
+
+    override fun setDrawerOpen(open: Boolean) {
+        if (open) bringToFront()
+        state = state.copy(drawerOpen = open)
+        activity.composeDrawerStateChanged(open)
+    }
+
+    override fun sendHotkey(hotkey: String) { activity.composeSendHotkey(hotkey) }
+
+    override fun minimizeSession() {
+        setDrawerOpen(false)
+        activity.composeMinimizeSession()
+    }
+
+    override fun restartSession() {
+        setDrawerOpen(false)
+        activity.composeRestartSession()
+    }
+
+    override fun transitionWait() { activity.composeTransitionWait(); refresh() }
+    override fun transitionStop() {
+        if (state.shuttingDown) activity.composeForceStopNow()
+        else activity.composeTransitionStop()
+        refresh()
+    }
+    override fun transitionDismiss() { activity.composeTransitionDismiss(); refresh() }
+    override fun transitionReport() { activity.composeTransitionReport(); refresh() }
+
+    private fun showMessage(text: String) {
+        message = text
+        val seq = ++messageSeq
+        handler.postDelayed({ if (seq == messageSeq) { message = null; refresh() } }, 2600)
+        refresh()
+    }
+
+    // Kept for ProductDialog.quickMenu / choose arrays that arrive as Object arrays.
+    @Suppress("unused")
+    private fun optionsOf(values: Array<out Any?>): Array<String> = values.map { it?.toString() ?: "" }.toTypedArray()
+}

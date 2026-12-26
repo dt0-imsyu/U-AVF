@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Javac,
     [Parameter(Mandatory)][string]$AndroidJar,
     [Parameter(Mandatory)][string]$ClassesDir,
-    [Parameter(Mandatory)][string[]]$GeneratedSources
+    [Parameter(Mandatory)][string[]]$GeneratedSources,
+    [switch]$IncludeWindowsQaSsh
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,7 @@ $modules = @('navigation', 'storage', 'diagnostics', 'runtime') | ForEach-Object
 $core = @()
 $app = @()
 foreach ($source in Get-ChildItem -LiteralPath $sourceRoot -Recurse -Filter '*.java' -File) {
+    if (!$IncludeWindowsQaSsh -and $source.FullName -eq (Join-Path $packageRoot 'WindowsQaSshBridge.java')) { continue }
     $isCore = $false
     foreach ($module in $modules) {
         if ($source.FullName.StartsWith($module, [StringComparison]::OrdinalIgnoreCase)) {

@@ -58,7 +58,7 @@ import java.io.InputStream;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends androidx.activity.ComponentActivity {
    private volatile String plasmaInstallState = "unavailable";
    private static final String UBUNTU_PERSISTENT_REPORT_NAME = "ubuntu-install-runtime-report.txt";
    private TextView status;
@@ -112,6 +112,8 @@ public final class MainActivity extends Activity {
    private final SessionEdgeGesture edgeGesture = new SessionEdgeGesture();
    private String currentNotice;
    private Handler uiHandler;
+   private OpenAvfHost composeHost;
+   private FrameLayout uiSink;
 
    public MainActivity() {
       this.selectedProfile = MainActivity.LaunchProfile.WINDOWS;
@@ -130,6 +132,8 @@ public final class MainActivity extends Activity {
       this.addProductControls();
       this.initializeFrameDecoder();
       this.setContentView(this.page);
+      this.composeHost = new OpenAvfHost(this);
+      this.composeHost.attach(this.page);
       this.page.setFocusableInTouchMode(true);
       this.page.requestFocus();
       if (!this.windowsSetup.handleFirmwareControl(this.getIntent(), this.lifecycle))
@@ -221,8 +225,7 @@ public final class MainActivity extends Activity {
             result = "Не удалось отправить отчёт об ошибке";
          }
          String message = result;
-         uiHandler.post(() -> android.widget.Toast.makeText(app, UiLanguage.text(message),
-               android.widget.Toast.LENGTH_SHORT).show());
+         uiHandler.post(() -> MainActivity.this.show(message));
       }, "U-AVF-runtime-report").start();
    }
    private UbuntuGuestServices createUbuntuGuestServices() {
@@ -374,7 +377,8 @@ public final class MainActivity extends Activity {
       this.ubuntuDisplay = this.createUbuntuDisplaySession();
       this.windowsSession = this.createWindowsSessionViewport();
       this.status = this.createViewportStatus();
-      this.page.addView(this.status, new FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM));
+      // Compose owns the visible UI; the Java screens are built detached for
+      // their callbacks and the frame surface stays underneath the overlay.
    }
 
    private TextView createViewportStatus() {
@@ -411,7 +415,7 @@ public final class MainActivity extends Activity {
          }
 
          @Override public void onPointerCaptureChanged(boolean captured) {
-            show(captured ? "Mouse captured. Press Ctrl + Alt + Shift + Esc to open controls and release it."
+            show(captured ? "Mouse captured. Press Ctrl + Alt + Shift + M to open controls and release it."
                   : "Mouse released.");
             if (sessionControls != null && sessionControls.isOpen()) sessionControls.populate();
          }
@@ -472,6 +476,9 @@ public final class MainActivity extends Activity {
       VmKeyboardAccessibilityService.foreground(this);
       if(this.page!=null) this.page.post(() -> {
          this.displaySurfaces.resumeDecoder();
+         if (this.desktopHasFocus() && this.selectedProfile == LaunchProfile.WINDOWS) {
+            this.applySessionRefreshRate(this.requestedWindowsRefreshHz());
+         }
          if(this.awaitingKeyboardCapture) {
             this.awaitingKeyboardCapture=false;
             this.getPreferences(0).edit().putBoolean("linux_system_keyboard_capture",this.keyboardServiceEnabled()).apply();
@@ -496,6 +503,9 @@ public final class MainActivity extends Activity {
          this.displaySurfaces.fitEncoded();
          this.updateRuntimeEdgeExclusion();
          this.displaySurfaces.resumeDecoder();
+         if (this.desktopHasFocus() && this.selectedProfile == LaunchProfile.WINDOWS) {
+            this.applySessionRefreshRate(this.requestedWindowsRefreshHz());
+         }
       });
    }
 
@@ -505,11 +515,14 @@ public final class MainActivity extends Activity {
 
    private boolean guestKeyboardAvailable() {
       return this.desktopHasFocus() && this.displayConnection.hasInput()
-            && !this.sessionControls.isOpen();
+            && !this.sessionControls.isOpen() && (composeHost == null || !composeHost.drawerVisible());
    }
 
    private int panelShortcutKey() {
-      return this.getPreferences(0).getInt("runtime_panel_shortcut", KeyEvent.KEYCODE_ESCAPE);
+      int saved = this.getPreferences(0).getInt("runtime_panel_shortcut", KeyEvent.KEYCODE_M);
+      // Migrate away from KEYCODE_ESCAPE: Samsung One UI PhoneWindowManager reserves Alt+Esc/Ctrl+Alt+Shift+Esc.
+      if (saved == KeyEvent.KEYCODE_ESCAPE) return KeyEvent.KEYCODE_M;
+      return saved;
    }
 
    boolean systemKeyboardCaptureActive() {
@@ -519,10 +532,15 @@ public final class MainActivity extends Activity {
    }
 
    boolean runtimePanelShortcut(KeyEvent event) {
-      return !this.activityDestroyed && this.hasWindowFocus() && this.desktopHasFocus()
-            && !this.transition.visible()
-            && this.getPreferences(0).getBoolean("linux_system_keyboard_capture", false)
-            && this.guestInput.isPanelShortcut(event, this.panelShortcutKey());
+      return runtimePanelShortcut(event, false, false, false);
+   }
+
+   boolean runtimePanelShortcut(KeyEvent event, boolean svcCtrl, boolean svcAlt, boolean svcShift) {
+      return false;
+   }
+
+   boolean handleAccessibilityPanelShortcut(KeyEvent event) {
+      return false;
    }
 
    void finishCapturedAccessibilityKey(KeyEvent event) {
@@ -549,6 +567,7 @@ public final class MainActivity extends Activity {
       if (this.ubuntuServices != null) this.ubuntuServices.close();
       this.guestInput.releaseKeys();
       this.displayConnection.close();
+      if (this.composeHost != null) this.composeHost.detach();
       super.onDestroy();
    }
 
@@ -557,23 +576,33 @@ public final class MainActivity extends Activity {
    }
 
    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+      if (event.getAction() == KeyEvent.ACTION_DOWN && this.runtimePanelShortcut(event)) {
+         if (this.handleAccessibilityPanelShortcut(event)) {
+            android.util.Log.i("UAVF-Keys", "Activity intercepted panel shortcut code=" + event.getKeyCode());
+            return true;
+         }
+      }
       var focus = new GuestInput.Focus(this.guestKeyboardAvailable(), this.desktopHasFocus(), this.transition.visible());
       if (this.guestInput.handleKey(event, focus, this.panelShortcutKey(), this::toggleSessionDrawer)) return true;
       return super.dispatchKeyEvent(event);
    }
 
    private void toggleSessionDrawer() {
+      if (this.composeHost != null) { this.composeHost.toggleDrawer(); return; }
       this.sessionControls.toggle();
    }
 
    private void onGuestPointer(int x, int y, int action) {
-      long interval = this.displaySurfaces.renderer() != null ? 8 : 33;
-      this.guestInput.pointer(x, y, action, SystemClock.uptimeMillis(), interval);
+      this.guestInput.pointer(x, y, action, SystemClock.uptimeMillis(), 0L);
    }
 
    private void onGuestRelativePointer(int dx, int dy) {
-      if (this.frameSession.visible()) this.guestInput.relativePointer(dx, dy,
-              this.frameSession.width(), this.frameSession.height());
+      if (!this.frameSession.visible()) return;
+      if (this.selectedProfile == LaunchProfile.WINDOWS) {
+         this.guestInput.relativePointerRaw(dx, dy);
+      } else {
+         this.guestInput.relativePointer(dx, dy, this.frameSession.width(), this.frameSession.height());
+      }
    }
 
    private void updateRuntimeEdgeExclusion() {
@@ -594,6 +623,7 @@ public final class MainActivity extends Activity {
 
    private void openDrawerFromEdge() {
       this.guestInput.releaseKeys();
+      if (this.composeHost != null) { this.composeHost.openDrawer(); return; }
       this.sessionControls.open();
    }
 
@@ -637,6 +667,7 @@ public final class MainActivity extends Activity {
    }
 
    public void onBackPressed() {
+      if (this.composeHost != null && this.composeHost.handleBack()) return;
       this.handleBackAction();
    }
 
@@ -682,14 +713,14 @@ public final class MainActivity extends Activity {
 
    private void addProductControls() {
       this.homePanel = new FrameLayout(this);
+      this.uiSink = new FrameLayout(this);
       this.applyWallpaper();
-      this.page.addView(this.homePanel, new FrameLayout.LayoutParams(-1, -1));
       this.sessionControls = this.createSessionControls();
       this.restoreProfile();
    }
 
    private SessionControls createSessionControls() {
-      return new SessionControls(this, this.page, this.frameSurface, this.displaySurfaces, this.displayConnection,
+      return new SessionControls(this, this.uiSink, this.frameSurface, this.displaySurfaces, this.displayConnection,
             this.guestInput, new SessionControls.Host() {
          @Override public boolean frameVisible() { return MainActivity.this.frameSession.visible(); }
          @Override public boolean homeVisible() { return homePanel.getVisibility() == View.VISIBLE; }
@@ -732,8 +763,7 @@ public final class MainActivity extends Activity {
             if("ready".equals(next)) {
                this.saveDisplayMode(Mode.MAVK, false);
                prefs.edit().remove(UbuntuWorkspaceMedia.PLASMA_PENDING).apply();
-               android.widget.Toast.makeText(this,UiLanguage.text("Plasma установлена. Перезапустите Ubuntu."),
-                     android.widget.Toast.LENGTH_LONG).show();
+               this.show("Plasma установлена. Перезапустите Ubuntu.");
             } else if("failed".equals(next)) {
                prefs.edit().remove(UbuntuWorkspaceMedia.PLASMA_PENDING).apply();
                this.show("Plasma installation failed. See Ubuntu installer diagnostics.");
@@ -808,6 +838,7 @@ public final class MainActivity extends Activity {
          View content=this.homePanel.getChildAt(this.homePanel.getChildCount()-1);
          com.example.winavf.ui.PageMotion.enter(content,this.returningBack);
       }
+      if (this.composeHost != null) this.composeHost.onJavaStateChanged();
    }
 
    private void renderProductContent(ProductScreen screen) {
@@ -1168,17 +1199,22 @@ public final class MainActivity extends Activity {
    }
 
    private boolean keyboardCaptureEnabled() {
-      return this.getPreferences(0).getBoolean("linux_system_keyboard_capture",false) && this.keyboardServiceEnabled();
+      return this.getPreferences(0).getBoolean("linux_system_keyboard_capture",false)
+            && this.keyboardServiceEnabled()
+            && VmKeyboardAccessibilityService.connected();
    }
 
    private void toggleSystemKeyboardCapture() {
       if(this.keyboardCaptureEnabled()) {
          this.getPreferences(0).edit().putBoolean("linux_system_keyboard_capture",false).apply();
          this.releaseSystemKeyboardCapture();
-      } else if(this.keyboardServiceEnabled()) {
+      } else if(this.keyboardServiceEnabled() && VmKeyboardAccessibilityService.connected()) {
          this.getPreferences(0).edit().putBoolean("linux_system_keyboard_capture",true).apply();
       } else {
          this.awaitingKeyboardCapture=true;
+         if (this.keyboardServiceEnabled() && !VmKeyboardAccessibilityService.connected()) {
+            this.show(UiLanguage.text("Служба клавиатуры не подключена (переключите OpenAVF VM keyboard в настройках)."));
+         }
          this.startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
       }
    }
@@ -1305,6 +1341,7 @@ public final class MainActivity extends Activity {
          this.homePanel.setVisibility(8);
          this.sessionControls.hideButton();
          this.status.setVisibility(8);
+         if (this.composeHost != null) this.composeHost.onJavaStateChanged();
       });
    }
 
@@ -1322,6 +1359,10 @@ public final class MainActivity extends Activity {
          this.status.setVisibility(8);
          this.updateRuntimeEdgeExclusion();
          this.sessionControls.revealButton();
+         if (this.composeHost != null) {
+            this.composeHost.bringToFront();
+            this.composeHost.onJavaStateChanged();
+         }
       });
    }
 
@@ -1377,7 +1418,39 @@ public final class MainActivity extends Activity {
          transition.event("Shutdown requested","Windows stop confirmed in U-AVF",android.os.SystemClock.elapsedRealtime());
          transitionController.refresh();
       }
+      int gen = transition.generation();
       new Thread(setup::stop,"U-AVF-Windows-stop").start();
+      uiHandler.postDelayed(() -> {
+         if (!activityDestroyed && VmRuntimeService.windowsSetup() == setup && VmRuntimeService.windowsSetupBusy()
+               && transition.generation() == gen) {
+            Log.w("UAVF-lifecycle", "Windows stop watchdog fired after 5s; forcing reset");
+            forceStopWindowsNow(setup);
+         }
+      }, 5_000L);
+   }
+
+   private void forceStopWindowsNow(WindowsSetupRuntime setup) {
+      new Thread(() -> {
+         try {
+            if (setup != null) setup.stop();
+         } catch (Throwable err) {
+            Log.w("UAVF-lifecycle", "Windows forced stop error", err);
+         }
+         VmRuntimeService.forceReleaseWindows(this, setup);
+         runOnUiThread(() -> {
+            if (activityDestroyed) return;
+            if (windowsSession != null) windowsSession.close();
+            if (displaySurfaces != null) displaySurfaces.close();
+            displayConnection.close();
+            frameSession.reset();
+            sessionControls.closeImmediately();
+            if (composeHost != null) composeHost.setDrawerOpen(false);
+            transition.dismiss();
+            transitionController.hideOverlay();
+            renderProductScreen(ProductScreen.MODE_SELECTION);
+            if (composeHost != null) composeHost.onJavaStateChanged();
+         });
+      }, "U-AVF-Windows-force-stop").start();
    }
 
    private void openUbuntuIsoPicker() {
@@ -1422,6 +1495,7 @@ public final class MainActivity extends Activity {
          @Override public void begin(RuntimeTransition.Mode mode) { beginRuntimeTransition(mode); }
          public void refreshTransition() { MainActivity.this.transitionController.refresh(); }
          @Override public void showWorkspace() {
+            applySessionRefreshRate(0);
             renderProductScreen(ProductScreen.WINDOWS_HOME);
             transitionController.hideOverlay();
          }
@@ -1431,10 +1505,60 @@ public final class MainActivity extends Activity {
             frameSession.observeGeometry(width, height);
          }
          @Override public void present(int width, int height) {
+            applySessionRefreshRate(requestedWindowsRefreshHz());
             frameSurface.setEncodedMode(true, width, height);
             frameSession.markVisible();
             completeDesktopTransition();
             showRunningDesktop();
+         }
+      });
+   }
+
+   int requestedWindowsRefreshHz() {
+      return this.getPreferences(0).getInt("windows_refresh_hz", 120) >= 90 ? 120 : 60;
+   }
+
+   public void applySessionRefreshRate(int requestedHz) {
+      this.runOnUiThread(() -> {
+         if (this.activityDestroyed || this.getWindow() == null) return;
+         android.view.WindowManager.LayoutParams attrs = this.getWindow().getAttributes();
+         int targetModeId = 0;
+         float targetRate = 0f;
+         if (requestedHz >= 60) {
+            android.view.Display display = this.getDisplay();
+            if (display != null) {
+               android.view.Display.Mode current = display.getMode();
+               android.view.Display.Mode best = null;
+               float bestDiff = Float.MAX_VALUE;
+               for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                  if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
+                     float diff = Math.abs(mode.getRefreshRate() - requestedHz);
+                     if (diff < bestDiff) {
+                        bestDiff = diff;
+                        best = mode;
+                     }
+                  }
+               }
+               if (best != null) {
+                  targetModeId = best.getModeId();
+                  targetRate = best.getRefreshRate();
+               } else {
+                  targetRate = requestedHz;
+               }
+            } else {
+               targetRate = requestedHz;
+            }
+         }
+         if (attrs.preferredDisplayModeId != targetModeId || attrs.preferredRefreshRate != targetRate) {
+            attrs.preferredDisplayModeId = targetModeId;
+            attrs.preferredRefreshRate = targetRate;
+            this.getWindow().setAttributes(attrs);
+            android.util.Log.i("UAVF-Refresh", "Window preferredDisplayModeId=" + targetModeId
+                  + " preferredRefreshRate=" + targetRate + " (requested=" + requestedHz + " Hz)");
+         }
+         if (requestedHz >= 60 && this.displaySurfaces != null && this.displaySurfaces.renderer() != null) {
+            this.displaySurfaces.renderer().setRefreshHz(requestedHz);
          }
       });
    }
@@ -1608,9 +1732,17 @@ public final class MainActivity extends Activity {
    }
 
    /** Surfaces a status line. Serial noise is recorded but never shown. */
-   private void show(String message) {
+   public void show(String message) {
       this.runOnUiThread(() -> {
          this.currentNotice = message;
+         if (this.composeHost != null) {
+            if (message.startsWith("VM error:") || message.startsWith("Plasma") ||
+                  message.startsWith("Ubuntu передаёт") || message.startsWith("Включён резервный") ||
+                  message.startsWith("Compatibility report")) {
+               this.composeHost.notifyUser(UiLanguage.text(message));
+            }
+            return;
+         }
          if(message.startsWith("SERIAL:") || message.startsWith("Writing complete VM serial log") || message.startsWith("Console closed:")) {
             return;
          }
@@ -1631,4 +1763,305 @@ public final class MainActivity extends Activity {
       WINDOWS,
       LINUX
    }
+   // ---------------- Compose bridge helpers (read-only state + intents) ----------------
+
+   public void composeNavigate(String screen) { this.renderProductScreen(ProductScreen.valueOf(screen)); }
+   public String composeTransitionOperation() { return transition.operation().name(); }
+   public String composeTransitionDetail() { return transition.detail(); }
+   public boolean composeTransitionWaiting() {
+      return transition.waiting(SystemClock.elapsedRealtime(), this.selectedProfile == LaunchProfile.WINDOWS);
+   }
+   public boolean composeCanForceStop() { return this.isManagedVmRunning(); }
+   public boolean composeTransitionStorageError() {
+      return transition.mode() == RuntimeTransition.Mode.ERROR && RuntimeTransition.isStorageFailure(transition.detail());
+   }
+   public void composeTransitionWait() {
+      transition.keepWaiting(SystemClock.elapsedRealtime());
+      if (this.composeHost != null) this.composeHost.onJavaStateChanged();
+   }
+   public void composeTransitionStop() {
+      if (this.selectedProfile == LaunchProfile.WINDOWS) {
+         WindowsSetupRuntime setup = VmRuntimeService.windowsSetup();
+         if (setup != null && VmRuntimeService.windowsSetupBusy()) this.requestWindowsStop(setup);
+      } else if (this.transition.operation() == RuntimeTransition.Mode.DISPLAY_RECONNECT) {
+         this.sessionControls.closeImmediately();
+         new Thread(this::stopSelectedProfile, "OpenAVF-stop-confirmed").start();
+      } else {
+         this.beginRuntimeTransition(RuntimeTransition.Mode.SHUTDOWN);
+         this.guestSession.stopBoot();
+      }
+   }
+   public void composeTransitionDismiss() {
+      this.transition.dismiss();
+      this.transitionController.hideOverlay();
+      this.renderProductScreen(ProductScreen.MODE_SELECTION);
+   }
+   public void composeTransitionReport() {
+      this.sendRuntimeFailure(this.selectedProfile == LaunchProfile.WINDOWS, this.transition.operation(), this.transition.detail());
+      this.transition.dismiss();
+      this.transitionController.hideOverlay();
+      this.renderProductScreen(ProductScreen.MODE_SELECTION);
+   }
+   public boolean composeMouseCaptured() { return frameSurface.isPointerCaptured(); }
+   public void composeCaptureMouse(boolean capture) {
+      if (capture && desktopHasFocus()) frameSurface.capturePointer();
+      else frameSurface.releaseCapturedPointer();
+   }
+   public boolean composeHotkeys() { return keyboardCaptureEnabled(); }
+   public void composeToggleHotkeys() { toggleSystemKeyboardCapture(); }
+
+   private Object fpsSource;
+   private long fpsSince, fpsFrames;
+   private int sampledFps = -1;
+   public int composeFps(boolean enabled) {
+      var renderer = displaySurfaces.renderer();
+      if (!enabled || renderer != null) {
+         fpsSource = null;
+         return enabled ? renderer.measuredFps() : -1;
+      }
+      var decoder = displaySurfaces.decoder();
+      Object source = decoder == null ? frameSurface : decoder;
+      long count = decoder == null ? frameSurface.rawFrames() : decoder.renderedFrames();
+      long now = SystemClock.elapsedRealtime();
+      if (source != fpsSource || count < fpsFrames || now - fpsSince >= 850) {
+         sampledFps = source == fpsSource && count >= fpsFrames && now > fpsSince
+               ? Math.round(1000f * (count - fpsFrames) / (now - fpsSince)) : -1;
+         fpsSince = now;
+         fpsSource = source;
+         fpsFrames = count;
+      }
+      return sampledFps;
+   }
+   public boolean composeRunning() { return isManagedVmRunning(); }
+   public boolean composeFrameVisible() { return frameSession.visible(); }
+   public boolean composeProductVisible() { return homePanel.getVisibility() == View.VISIBLE; }
+   public boolean composeWindowsSelected() { return selectedProfile == LaunchProfile.WINDOWS; }
+   public String composeProductScreen() { return productScreen.name(); }
+   public String composeWorkspaceTab() { return workspaceSettingsTab; }
+   public boolean composeHasUbuntuDisk() { return persistentUbuntuDiskFile().isFile(); }
+   public File composeUbuntuDiskFile() { return persistentUbuntuDiskFile(); }
+   public File composeWindowsDiskFile() {
+      try { return WindowsSetupDisk.workspace(this).toFile(); } catch (RuntimeException error) { return null; }
+   }
+   public boolean composeHasWindowsDisk() { File f = composeWindowsDiskFile(); return f != null && f.isFile(); }
+   public boolean composeWindowsDiskReady() {
+      try { return this.windowsSetup.diskReady(); } catch (RuntimeException error) { return false; }
+   }
+   public boolean composeWindowsIsoSelected() {
+      try { return this.windowsSetup.isoSelected(); } catch (RuntimeException error) { return false; }
+   }
+   public boolean composeHasUbuntuIso() { return isoPresent(); }
+   public boolean composeHasAvfPermissions() { return hasAvfPermissions(); }
+   public boolean composeTransitionVisible() { return transition.visible(); }
+   public String composeTransitionMode() { return transition.mode().name(); }
+   public java.util.Map<String,String> composeTransitionEvents() { return transition.events(); }
+   public boolean composeCompatibilityRunning() { return compatibility.running(); }
+   public String composeCompatibilityStatus() { return compatibility.status().name(); }
+   public String[] composeCompatibilityResults() {
+      int n = com.example.winavf.diagnostics.CompatibilityChecks.LABELS.size();
+      String[] out = new String[n];
+      for (int i = 0; i < n; i++) out[i] = compatibility.check(i);
+      return out;
+   }
+   public String composeVersionLabel() { return releaseVersionLabel(); }
+   public void composeSetWorkspaceTab(String tab) { this.workspaceSettingsTab = tab; this.renderProductScreen(ProductScreen.VM_SETTINGS); }
+   public void composePickLiveIso() { this.isoPicker.open(GuestIsoPicker.Target.UBUNTU_LIVE); }
+   public void composePickUbuntuIso() { this.openUbuntuIsoPicker(); }
+   public void composePickWindowsIso() { this.openWindowsIsoPicker(); }
+   public void composeClipboardPreferenceChanged() { this.ubuntuServices.syncClipboard(); }
+
+   public void composeSelectWorkspace(boolean windows) {
+      LaunchProfile profile = windows ? LaunchProfile.WINDOWS : LaunchProfile.LINUX;
+      this.selectedProfile = profile;
+      this.getPreferences(0).edit().putString("launch_profile", profile.name()).apply();
+   }
+
+   /** Mirrors the real per-OS workspace home actions (open/resume/launch). */
+   public void composeOpenWorkspace(boolean windows) {
+      boolean vmRunning = this.isManagedVmRunning() || VmLifecycle.compatibilityProbeActive();
+      if (windows) {
+         var workspace = this.windowsSetup.workspace();
+         boolean running = vmRunning && this.selectedProfile == LaunchProfile.WINDOWS;
+         if (running) { this.returnToRunningVm(); return; }
+         if (vmRunning) { this.show("Stop the running VM before opening another workspace."); return; }
+         this.composeSelectWorkspace(true);
+         // WindowsSetupFlow discards asynchronous disk checks after leaving WINDOWS_HOME.
+         this.enterProductScreen(ProductScreen.WINDOWS_HOME, true);
+         boolean chooseIso = workspace.canChooseMedia(vmRunning) && !workspace.isoSelected();
+         if (chooseIso || workspace.setupAvailable()) this.windowsSetup.open();
+         else if (workspace.isoAvailable()) this.openWindowsIsoPicker();
+         else this.launchSelectedProfile();
+         return;
+      }
+      File disk = this.persistentUbuntuDiskFile();
+      boolean exists = disk.isFile();
+      boolean ready = exists && this.getPreferences(0).getBoolean("ubuntu_installed_runtime_ready", false);
+      boolean temporary = this.getPreferences(0).getBoolean("linux_current_boot_temporary", false);
+      boolean runningUbuntu = vmRunning && this.selectedProfile == LaunchProfile.LINUX && !temporary;
+      if (runningUbuntu) { this.returnToRunningVm(); return; }
+      if (vmRunning) { this.show("Stop the running VM before opening another workspace."); return; }
+      this.composeSelectWorkspace(false);
+      if (ready) new Thread(() -> this.startPersistentUbuntu(Request.START_EXISTING), "OpenAVF-ubuntu-open").start();
+      else if (exists) new Thread(() -> this.ubuntuLaunch.resumeOrRepair(), "OpenAVF-ubuntu-resume").start();
+      else this.renderProductScreen(this.isoPresent() ? ProductScreen.CREATE_STORAGE : ProductScreen.CREATE_OS);
+   }
+
+   public void composeCreateWindows(String title) {
+      this.composeSelectWorkspace(true);
+      this.getPreferences(0).edit().putString("windows_workspace_title",
+            title == null || title.isEmpty() ? "Windows" : title).apply();
+      this.renderProductScreen(ProductScreen.WINDOWS_HOME);
+      this.windowsSetup.open();
+   }
+
+   public void composeCreateUbuntu(String title) {
+      this.composeSelectWorkspace(false);
+      this.draftUbuntuTitle = title == null ? "" : title;
+      this.ubuntuActions.confirmInstall(false);
+   }
+
+   public void composeStartLive() { new Thread(this::startUbuntuLive, "OpenAVF-Live").start(); }
+   public void composeStop() {
+      if (this.composeHost != null) this.composeHost.setDrawerOpen(false);
+      this.sessionControls.closeImmediately();
+      WindowsSetupRuntime setup = VmRuntimeService.windowsSetup();
+      if (setup != null && VmRuntimeService.windowsSetupBusy()) {
+         if (this.transition.visible() && this.transition.operation() == RuntimeTransition.Mode.SHUTDOWN) {
+            this.forceStopWindowsNow(setup);
+         } else {
+            this.requestWindowsStop(setup);
+         }
+         return;
+      }
+      if (this.lifecycle.state() == VmLifecycle.State.STOPPING
+            || (this.transition.visible() && this.transition.operation() == RuntimeTransition.Mode.SHUTDOWN)) {
+         this.guestSession.forceStopNow();
+         return;
+      }
+      new Thread(this::stopSelectedProfile, "OpenAVF-stop").start();
+   }
+   public void composeForceStopNow() {
+      if (this.composeHost != null) this.composeHost.setDrawerOpen(false);
+      this.sessionControls.closeImmediately();
+      WindowsSetupRuntime setup = VmRuntimeService.windowsSetup();
+      if (setup != null && VmRuntimeService.windowsSetupBusy()) {
+         this.forceStopWindowsNow(setup);
+         return;
+      }
+      this.guestSession.forceStopNow();
+   }
+   public void composeBackToRunningVm() { this.returnToRunningVm(); }
+   public void composeBack() { this.navigateBack(); }
+
+   public void composeStartCompatibility() {
+      if (this.compatibility.running()) return;
+      if (this.isManagedVmRunning() || VmLifecycle.compatibilityProbeActive()) {
+         this.show("Stop the running VM before starting the compatibility check.");
+         return;
+      }
+      if (!this.compatibility.sharingDecided()) { this.compatibility.confirmFirstRun(); return; }
+      this.compatibility.start();
+   }
+
+   /** Workspace quick actions: rename / settings / diagnostics / reinstall / delete. */
+   public void composeWorkspaceActions(boolean windows) {
+      boolean running = this.isManagedVmRunning();
+      boolean canModify = !windows && this.ubuntuStorage.disk().isFile() && !running;
+      var actions = new java.util.ArrayList<ProductDialog.QuickAction>(java.util.List.of(
+            ProductDialog.QuickAction.RENAME, ProductDialog.QuickAction.SETTINGS,
+            canModify ? ProductDialog.QuickAction.REINSTALL : ProductDialog.QuickAction.DIAGNOSTICS));
+      boolean deletable = false;
+      if (windows) {
+         try {
+            var w = this.windowsSetup.workspace();
+            deletable = w.diskExists() || w.isoSelected();
+         } catch (RuntimeException ignored) {}
+      }
+      if (canModify || (windows && !running && deletable)) actions.add(ProductDialog.QuickAction.DELETE);
+      String title = this.getPreferences(0).getString(windows ? "windows_workspace_title" : "ubuntu_workspace_title",
+            windows ? "Windows" : "Ubuntu");
+      ProductDialog.quickMenu(this, title, null, actions, action -> {
+         switch (action) {
+            case RENAME -> ProductDialog.rename(this, title, name -> {
+               this.getPreferences(0).edit().putString(windows ? "windows_workspace_title" : "ubuntu_workspace_title", name).apply();
+               this.renderProductScreen(windows ? ProductScreen.WINDOWS_HOME : ProductScreen.LINUX_HOME);
+            });
+            case SETTINGS -> {
+               this.composeSelectWorkspace(windows);
+               this.workspaceSettingsTab = "Performance";
+               this.renderProductScreen(ProductScreen.VM_SETTINGS);
+            }
+            case DIAGNOSTICS -> this.renderProductScreen(ProductScreen.DIAGNOSTICS);
+            case REINSTALL -> this.ubuntuActions.confirmReinstall();
+            case DELETE -> {
+               if (windows) this.windowsSetup.confirmReset(false);
+               else this.ubuntuActions.confirmDelete();
+            }
+         }
+      });
+   }
+
+   /** Dispatches a synthesized key chord through the kernel VHF HID / guest input path. */
+   public void composeSendHotkey(String what) {
+      if (this.composeHost != null) this.composeHost.setDrawerOpen(false);
+      if ("cad".equals(what)) {
+         Runnable sendCad = () -> {
+            if (GuestInput.tryVhfCtrlAltDel()) return;
+            long now = SystemClock.uptimeMillis();
+            int meta = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON | KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON;
+            GuestInput.Focus focus = new GuestInput.Focus(true, false, false);
+            this.guestInput.handleKey(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL, 0, meta), focus, 0, () -> {});
+            this.guestInput.handleKey(new KeyEvent(now, now + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD_DEL, 0, meta), focus, 0, () -> {});
+         };
+         if (this.page != null) this.page.postDelayed(sendCad, 80);
+         else sendCad.run();
+         return;
+      }
+      final int keyCode; final int meta;
+      switch (what) {
+         case "winl" -> { keyCode = KeyEvent.KEYCODE_L; meta = KeyEvent.META_META_ON | KeyEvent.META_META_LEFT_ON; }
+         case "alttab" -> { keyCode = KeyEvent.KEYCODE_TAB; meta = KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON; }
+         default -> { return; }
+      }
+      Runnable send = () -> {
+         long now = SystemClock.uptimeMillis();
+         GuestInput.Focus focus = new GuestInput.Focus(true, false, false);
+         this.guestInput.handleKey(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta), focus, 0, () -> {});
+         Runnable release = () -> {
+            long t = SystemClock.uptimeMillis();
+            this.guestInput.handleKey(new KeyEvent(now, t, KeyEvent.ACTION_UP, keyCode, 0, meta), focus, 0, () -> {});
+            this.guestInput.releaseKeys();
+         };
+         if (this.page != null) this.page.postDelayed(release, 45);
+         else release.run();
+      };
+      if (this.page != null) this.page.postDelayed(send, 80);
+      else send.run();
+   }
+
+   public void composeDrawerStateChanged(boolean open) {
+      if (open) {
+         this.guestInput.releaseKeys();
+         if (this.frameSurface != null && this.frameSurface.isPointerCaptured()) {
+            this.frameSurface.releaseCapturedPointer();
+         }
+      } else if (this.sessionControls != null && this.selectedProfile == LaunchProfile.WINDOWS) {
+         this.sessionControls.restoreWindowsAndroidCursor();
+      }
+   }
+
+   public void composeMinimizeSession() { this.moveTaskToBack(true); }
+
+   public void composeRestartSession() {
+      if (this.selectedProfile != LaunchProfile.WINDOWS) {
+         this.guestSession.requestGuestPower(PowerAction.REBOOT);
+         return;
+      }
+      WindowsSetupRuntime setup = VmRuntimeService.windowsSetup();
+      if (setup != null && !setup.setupEnvironment() && setup.active()) {
+         this.beginRuntimeTransition(RuntimeTransition.Mode.REBOOT);
+         new Thread(setup::restartInstalled, "U-AVF-Windows-restart").start();
+      }
+   }
+
 }

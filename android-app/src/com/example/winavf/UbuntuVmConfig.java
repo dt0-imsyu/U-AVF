@@ -44,6 +44,11 @@ final class UbuntuVmConfig {
 
     static Object build(Context context, SharedPreferences prefs, Intent intent, Media media, Options options)
             throws Exception {
+        return build(context, prefs, intent, media, options, true);
+    }
+
+    static Object build(Context context, SharedPreferences prefs, Intent intent, Media media, Options options,
+                        boolean useHugepages) throws Exception {
         Class<?> imageType = AvfConfigAdapter.imageType();
         Object image = AvfConfigAdapter.imageBuilder(imageType, options.name(), "ubuntu-24.04.5-stock", media.kernel());
         boolean networkRequested = prefs.getBoolean("linux_internet_enabled", true);
@@ -51,10 +56,13 @@ final class UbuntuVmConfig {
             Log.w("UAVF-AVF", "Ubuntu network unavailable: AVF builder has no useNetwork(boolean) method");
         }
         configureAudio(imageType, image, prefs);
-        AvfCapabilities.optional(image, "useAutoMemoryBalloon", boolean.class, false);
+        // Android 17 / MT6991 GenieZone virtio_balloon corrupts Ubuntu Live SquashFS (I/O error).
+        boolean balloon = prefs.getBoolean("linux_auto_memory_balloon", false);
+        AvfCapabilities.optional(image, "useAutoMemoryBalloon", boolean.class, balloon);
+        Log.i("UAVF-AVF", "Ubuntu useAutoMemoryBalloon=" + balloon + " ramBytes=" + options.memoryBytes());
         configureDisks(imageType, image, media);
         configureGraphics(imageType, image, prefs, intent, options);
-        return vmConfig(context, options, imageType, finish(image));
+        return vmConfig(context, options, imageType, finish(image), useHugepages);
     }
 
     static void configureGraphics(Class<?> imageType, Object image, SharedPreferences prefs,
@@ -170,9 +178,9 @@ final class UbuntuVmConfig {
         attach(image, "setGpuConfig", finish(config));
     }
 
-    private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
-            throws Exception {
-        Object vm = AvfConfigAdapter.vmBuilder(context, options.memoryBytes(), options.cpuTopology());
+    private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image,
+                                   boolean useHugepages) throws Exception {
+        Object vm = AvfConfigAdapter.vmBuilder(context, options.memoryBytes(), options.cpuTopology(), useHugepages);
         AvfCapabilities.optional(vm, "setDebugLevel", int.class, 1);
         AvfConfigAdapter.configureUart(vm);
         AvfCapabilities.optional(vm, "setVmOutputCaptured", boolean.class, true);

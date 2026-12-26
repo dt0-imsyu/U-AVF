@@ -193,7 +193,7 @@ final class CompatibilitySession {
         }
         String notification = message;
         ui.post(() -> {
-            if (!activity.isDestroyed()) Toast.makeText(activity, UiLanguage.text(notification), Toast.LENGTH_LONG).show();
+            if (!activity.isDestroyed()) { if (activity instanceof MainActivity) ((MainActivity) activity).show(notification); else Toast.makeText(activity, UiLanguage.text(notification), Toast.LENGTH_LONG).show(); }
             Log.i("UAVF-Compat", notification);
         });
     }

@@ -395,4 +395,157 @@ S11, Mali-G925-Immortalis MC12):
 
 ### Next Priorities
 - Begin Windows ARM64 / DXVK system hardware acceleration on top of the shared MaliBridge AVF backend (including honest `HOST_COHERENT` memory semantics for DXVK if required by D3D11/D3D12 workloads).
+
+## Windows WDDM QA
+
+The existing driver package identified itself as `1.3.0.8`. The recorded
+LogonUI AHB output and Vulkan transfer tests establish guest-to-Mali
+execution. DWM composition across sign-in, lock and restart remains a
+separate acceptance gate.
+
+One saved WER report shows `dwmcore.dll` 10.0.26100.9278 at offset
+`0x1909ac` with `STATUS_FATAL_MEMORY_EXHAUSTION` (`0xc00001ad`). The stack
+and the failure path in the current build still need a fresh dump.
+The `blt source: unsupported fmt=65` message comes from the upstream
+windowed Blt path. `65` is `DXGI_FORMAT_A8_UNORM`, an alpha-only byte
+format. The existing coherent source allocator and row copy use four
+bytes per pixel. Handling A8 requires preserving the source and destination
+format semantics through the Blt path.
+
+Build `1.3.0.9` checks the Vulkan frame-slot fence and command recording
+results before reusing resources. It replaces an out-of-date swapchain
+while retaining the old pool token and holding the submission lock.
+The direct AHB path gates on the presentable resource and supported
+primary formats. These changes require a Windows guest regression.
+
+QA driver `1.3.0.10` gives each Triton device its own AHB pool and frame
+slots. Each copy retains its source texture until the slot fence completes.
+The driver checks the actual DXVK image layout, extent, sample count, format
+and transfer usage. The copy preserves encoded sRGB bytes. Device teardown
+drains the Vulkan work before releasing the pool and source textures. The
+ARM64 build and catalog signature passed locally. Guest validation is pending.
+
+The regular Windows relay has no diagnostic listener. `-QaDiagnostics`
+builds a host-CID-only port 4056 listener for `PING`, `UMD_LOG` and
+`CRASHES`, with four workers and bounded request and response sizes.
+The Android receiver is available in debuggable builds to callers with
+`android.permission.DUMP`. The UMD file log records process, thread and
+uptime and caps storage. `enable-qa-crash-dumps.ps1` enables at most three
+minidumps per process for DWM and LogonUI in the Windows QA guest, using
+the corresponding local profile directories. Keep dumps in the QA workflow.
+
+For an existing QA guest, use `install-uavfgpu.ps1 -UpdateInstalledQaAdapter`
+from the read-only driver staging disk. This upgrade mode requires a present
+`ACPI\UAV0001` device and stages the signed package using PnPUtil. Boot and test
+signing setup belongs to the initial installation of the experimental adapter.
+
+On Tab S11, the existing QA guest reached the desktop with the old driver.
+H.264 decoded the 1920×1200 desktop while an opaque AHB layer covered its center.
+The same layer left only fragments of the lock screen visible. SurfaceControl
+reported signaled fences, so those acknowledgements cannot establish that the
+AHB buffer contains the completed desktop composition. Windows defaults to
+H.264 with the MaliBridge surface kept attached and hidden. The installed
+WDDM driver still needs the MaliBridge Vulkan transport. A debuggable QA build can enable
+the experimental path at session attach with the app-private marker
+`files/enable-windows-ahb-qa`.
+
+Triton's `tritonDxgi.c` calls `vgpuFbPresent` on `IsPresentable`, which
+comes from resource creation flags. The KMD separately tracks and retains
+the current VidPN primary. The direct AHB hook currently has no link to
+that selection. A format or size match alone cannot establish that a buffer
+belongs to the desktop or the current display generation.
+The ACPI implementation of `CtrlQueue::QueueBuffer` also returns
+`VIRTIO_GPU_RESP_OK_NODATA` for unhandled control commands, including the
+upstream VirtIO scanout/flush commands. Those local replies do not carry
+an actual scanout operation to MaliBridge. Reuse the KMD's primary selection
+when defining a real scanout handoff, and verify completion through the bridge.
+
+The H.264 receiver also accepts the installed guest's initial 1024×768 video
+mode. When direct AHB is explicitly enabled, H.264 reconnects can replace the
+input/video connection independently of an active AHB surface.
+
+The presenter records extent and submission time on each AHB transaction.
+Readiness and FPS use the signaled present fence and its timestamp. Late
+completions from a retired surface cannot replace the current geometry.
+The Windows viewport tracks geometry changes after the first AHB frame.
+The ARM64 JNI library and Android Java sources built locally. A regression
+exercise covered late completions, resize, duplicate timestamps and reset.
+
+Tab S11 with QA code 160 booted the same installed Windows disk using H.264
+alone. The initial 1024×768 stream decoded and produced render callbacks.
+The connecting overlay stayed up because readiness required a minimum
+number of non-black pixels. Windows now accepts a render callback for an
+access unit from the current stream and surface. The boot overlay no longer
+depends on the colors in that frame. The `1.3.0.10` package was attached
+read-only during the run. The pre-existing guest relay answered `PING`.
+
+On Tab S11, QA code 162 connected both the hidden MaliBridge surface and
+the H.264 viewer on the same installed disk. H.264 resumed at 1920×1200 and
+the connecting overlay closed. Guest input exposed the password prompt and
+the Windows power menu. The login background was still black on H.264 with
+the old guest driver. The new `1.3.0.10` driver remains staged for installation
+after an authorized Windows sign-in.
+
+Repeated KMT exports now reuse the allocation's share ID. Each tracked Vulkan
+allocation importing the share holds a reference. Freeing memory or destroying
+its device drops that reference. The last reference closes the host descriptor
+and invalidates the share ID. Imports compare physical device UUIDs so the
+same GPU can share across Vulkan instances. An ARM64 JNI build and a local
+8,192-allocation stress check passed. The impact on DWM still needs a guest run.
+
+`uavf-vk-smoke.exe --check-kmt-lifetime` checks the Windows ICD against the
+running bridge. It exports the same allocation twice, imports from a second
+Vulkan instance, then tests reopening with one live import and rejection after
+the final free. The ARM64 probe is staged separately from the mounted QA disk.
+Run `uavf-vk-smoke.exe --icd <candidate-dll>` in the Windows QA guest to load
+a new ICD into the probe process. Each run checks the candidate against the
+live bridge while the installed Windows graphics stack stays loaded.
+
+The QA GPU trace forwards UMD log chunks and new DWM/LogonUI Application
+Error events over vsock 4056. The ADB endpoint accepts only the shell UID and
+opens one read-only subscription. Run
+`python tools/windows-graphics/read-qa-gpu-trace.py --serial <adb-serial>` to
+record JSON Lines. Each stream includes Windows QPC, uptime, and UTC plus
+Android monotonic clocks. The host receipt timestamp includes transport
+delay. UMD byte offsets identify overlapping log tails after reconnect.
+The collector emits the bridge share ID and Windows uptime for UMD exports.
+Use the same ID to locate the matching `AVF_KMT_EVENT` in Windows ICD
+debug logs and Android `vkbridge` debug logs for that VM session.
+
+QA native builds accept `-Pdb` for the KMD, UMD, and ICD. Keep each PDB with
+the binary from the same build. Package the QA relay with
+`package-uavfgpu-driver.ps1 -QaCrashDumps` to enable bounded local WER
+minidumps for DWM and LogonUI at service startup. The package keeps the
+signed miniport and requires an explicit driver date, version, and QA
+publisher. The relay preserves existing per-process WER settings.
+To collect its dumps over vsock 4056, run
+`python tools/windows-graphics/collect-qa-gpu-dumps.py --serial <adb-serial> --output <private-directory>`.
+The collector keeps distinct dumps by content hash. Pass `--symbols` to
+analyze new dumps with CDB and `--images` to load matching guest binaries.
+Keep the output private because a minidump can contain guest data.
+After restoring the relay without the capture flag, run
+`disable-qa-crash-dumps.ps1` in the guest to remove matching QA policies and
+retain the dumps.
+Use `python tools/windows-graphics/collect-qa-gpu-etw.py --serial <adb-serial> --output <private-path.etl>`
+to record 15 seconds of GPU and desktop composition events over vsock 4056.
+The QA relay starts a named WPR memory session with 20 MiB of configured
+buffers for scheduling, DWM and DxgKrnl. It reports the Windows QPC when
+recording begins. The collector saves the ETL after the complete transfer.
+Run `analyze-qa-gpu-etw.ps1 -Path <trace.etl>` to match DxgKrnl queue
+events and list synchronization waits seen during the capture window.
+The guest helper `record-qa-gpu-etw.ps1` runs the Windows built-in profiles
+for local captures.
+
+`uavf-d3d11-surface-probe.exe <candidate-dxvk_d3d11.dll>` uses a separate
+producer and consumer process. It checks a shader draw with alpha blending,
+then verifies shared texture contents, keyed mutex handoff, D3D11 fence
+completion and the copied rectangle in GPU readback. The installed
+compositor remains unchanged during this probe.
+
+The upstream `VIOGPU_SUBMIT_PRESENT_FENCE` path relies on a real host queue
+completion. The current ACPI `CtrlQueue::QueueBuffer` calls its completion
+callback locally, before any corresponding Mali work. The UMD's Vulkan fence
+and the WDDM queue acknowledgement therefore describe different events. The
+ACPI path needs a completion signal associated with the actual rendered
+allocation before its flip acknowledgement can establish GPU completion.
 - Full EGL/Zink inside Snap confinement (requires Linux DRM/DRI3 work; deferred to 1.4).

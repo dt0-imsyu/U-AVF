@@ -1,0 +1,72 @@
+[Version]
+Signature = "$Windows NT$"
+Class = Extension
+ClassGuid = {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId = {2246035c-b2ad-4129-960f-a9206587ff3d}
+Provider = %Provider%
+DriverVer = 12/07/2026,1.0.0.0
+CatalogFile = uavfgpu.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = UavfQa,NTARM64.10.0...16299
+
+[UavfQa.NTARM64.10.0...16299]
+%ExtensionDesc% = UavfQa_Install,ACPI\UAV0001
+
+[UavfQa_Install.NT]
+CopyFiles = UavfQa_DriverStore
+
+[UavfQa_Install.NT.Services]
+AddService = UAVFQaSshProvision,0,UavfQa_Provision
+AddService = UAVFMaliBridgeRelay,0,UavfQa_Relay
+
+[UavfQa_Provision]
+DisplayName = %ProvisionDesc%
+ServiceType = 0x10
+StartType = 2
+ErrorControl = 1
+ServiceBinary = %13%\uavf-qa-ssh-provision.exe
+
+[UavfQa_Relay]
+DisplayName = %RelayDesc%
+ServiceType = 0x10
+StartType = 2
+ErrorControl = 1
+ServiceBinary = %13%\uavf-vkb-relay.exe --service
+
+[DestinationDirs]
+UavfQa_DriverStore = 13
+
+[SourceDisksNames]
+1 = %ExtensionDesc%,,,""
+
+[SourceDisksFiles]
+uavf-qa-ssh-provision.exe = 1
+uavf-vkb-relay.exe = 1
+sshd.exe = 1
+sshd-auth.exe = 1
+sshd-session.exe = 1
+ssh-keygen.exe = 1
+ssh-shellhost.exe = 1
+libcrypto.dll = 1
+uavf_sshd_config = 1
+qa_authorized_keys = 1
+
+[UavfQa_DriverStore]
+uavf-qa-ssh-provision.exe
+uavf-vkb-relay.exe
+sshd.exe
+sshd-auth.exe
+sshd-session.exe
+ssh-keygen.exe
+ssh-shellhost.exe
+libcrypto.dll
+uavf_sshd_config
+qa_authorized_keys
+
+[Strings]
+Provider = "U-AVF Project"
+ExtensionDesc = "U-AVF Windows QA SSH extension"
+ProvisionDesc = "U-AVF QA OpenSSH provisioning"
+RelayDesc = "U-AVF MaliBridge AVF Vsock Relay"

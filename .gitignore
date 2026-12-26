@@ -20,3 +20,14 @@ build-logs/
 *.pyc
 firestore-debug.log
 .VSCodeCounter/
+
+android-app/build/
+android-app/.gradle/
+android-app/compose-assets/
+android-app/local.properties
+diagnostics/*.png
+diagnostics/*.jpg
+diagnostics/*.bin
+diagnostics/qa52-live2351/
+README-1.2-draft.md
+

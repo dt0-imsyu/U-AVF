@@ -111,11 +111,119 @@ static BOOL approved_install(const wchar_t *volume) {
 }
 #endif
 
+#if UAVF_GUIDED_INSTALL
+static HANDLE open_recovery_report(void) {
+    wchar_t volume[512], filesystem[32], file[540], selected[512]={0};
+    HANDLE search=FindFirstVolumeW(volume,512);
+    if(search==INVALID_HANDLE_VALUE)return INVALID_HANDLE_VALUE;
+    do {
+        if(!GetVolumeInformationW(volume,NULL,0,NULL,NULL,NULL,filesystem,32)
+                || _wcsicmp(filesystem,L"FAT32"))continue;
+        swprintf(file,540,L"%lsRECOVER.CMD",volume);
+        DWORD attributes=GetFileAttributesW(file);
+        if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_DIRECTORY))continue;
+        if(selected[0]) {
+            FindVolumeClose(search);
+            return INVALID_HANDLE_VALUE;
+        }
+        wcscpy(selected,volume);
+    } while(FindNextVolumeW(search,volume,512));
+    FindVolumeClose(search);
+    if(!selected[0])return INVALID_HANDLE_VALUE;
+    swprintf(file,540,L"%lsQA-BOOT.LOG",selected);
+    SECURITY_ATTRIBUTES inherit={sizeof(inherit),NULL,TRUE};
+    return CreateFileW(file,GENERIC_WRITE,FILE_SHARE_READ,&inherit,CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,NULL);
+}
+
+static void recovery_report(HANDLE report, const char *phase, DWORD status) {
+    if(report==INVALID_HANDLE_VALUE)return;
+    char line[160];
+    int length=snprintf(line,sizeof(line),"%s=%lu\r\n",phase,status);
+    DWORD written;
+    if(length>0 && length<(int)sizeof(line))WriteFile(report,line,(DWORD)length,&written,NULL);
+    FlushFileBuffers(report);
+}
+
+static int run_recovery_relay(const wchar_t *system, const wchar_t *relay) {
+    wchar_t command[1400], diagnostic[160];
+    OutputDebugStringW(L"UAVF_RECOVERY_SERVICE_BOOTSTRAP\n");
+    swprintf(command,1400,L"\"%ls\\Windows\\System32\\drvload.exe\" \"%ls\\Windows\\System32\\uavf-drivers\\viostor\\viostor.inf\"",system,system);
+    int storage=run(command,TRUE);
+    HANDLE report=open_recovery_report();
+    recovery_report(report,"VIOSTOR_DRVLOAD",(DWORD)storage);
+    swprintf(command,1400,L"\"%ls\\Windows\\System32\\drvload.exe\" \"%ls\\Windows\\System32\\uavf-drivers\\viosock\\viosock.inf\"",system,system);
+    int driver=run(command,TRUE);
+    recovery_report(report,"VIOSOCK_DRVLOAD",(DWORD)driver);
+    swprintf(diagnostic,160,L"UAVF_RECOVERY_VIOSOCK_DRVLOAD=%d\n",driver);
+    OutputDebugStringW(diagnostic);
+
+    // A loaded driver can remain available even when drvload reports a problem.
+    // The relay verifies the actual device and opens its listener itself.
+    swprintf(command,1400,L"\"%ls\" --recovery-service",relay);
+    STARTUPINFOW startup={.cb=sizeof(startup)};
+    PROCESS_INFORMATION process={0};
+    HANDLE input=INVALID_HANDLE_VALUE;
+    BOOL redirected=FALSE;
+    if(report!=INVALID_HANDLE_VALUE) {
+        SECURITY_ATTRIBUTES inherit={sizeof(inherit),NULL,TRUE};
+        input=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&inherit,
+                OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        if(input!=INVALID_HANDLE_VALUE) {
+            redirected=TRUE;
+            startup.dwFlags=STARTF_USESTDHANDLES;
+            startup.hStdInput=input;
+            startup.hStdOutput=report;
+            startup.hStdError=report;
+        }
+    }
+    DWORD status;
+    BOOL created=CreateProcessW(relay,command,NULL,NULL,redirected,CREATE_NO_WINDOW,NULL,NULL,&startup,&process);
+    DWORD create_status=created ? ERROR_SUCCESS : GetLastError();
+    if(input!=INVALID_HANDLE_VALUE)CloseHandle(input);
+    if(created) {
+        CloseHandle(process.hThread);
+        OutputDebugStringW(L"UAVF_RECOVERY_SERVICE_PROCESS_STARTED\n");
+        WaitForSingleObject(process.hProcess,INFINITE);
+        if(!GetExitCodeProcess(process.hProcess,&status)) status=GetLastError();
+        CloseHandle(process.hProcess);
+    } else {
+        status=create_status;
+        recovery_report(report,"RELAY_CREATE_ERROR",status);
+        OutputDebugStringW(L"UAVF_RECOVERY_SERVICE_CREATE_FAILED\n");
+    }
+    recovery_report(report,"RELAY_EXIT",status);
+    if(report!=INVALID_HANDLE_VALUE)CloseHandle(report);
+    swprintf(diagnostic,160,L"UAVF_RECOVERY_SERVICE_EXIT=%lu\n",status);
+    OutputDebugStringW(diagnostic);
+
+    // The report is already durable at this point. Leave a short observation
+    // window after failures while successful servicing can reboot immediately.
+    if(status)Sleep(15000);
+    return (int)status;
+}
+#endif
+
 int wmain(int argc,wchar_t **argv) {
     (void)argv;
     if(argc>1) {Sleep(120000);return 0;}
     wchar_t system[260], setup[520];
     if(!GetEnvironmentVariableW(L"SystemDrive",system,260)) return 2;
+#if UAVF_GUIDED_INSTALL
+    wchar_t recovery_tag[520];
+    swprintf(recovery_tag,520,L"%ls\\Windows\\System32\\UAVF-RECOVERY.TAG",system);
+    DWORD attributes=GetFileAttributesW(recovery_tag);
+    BOOL recovery=attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY);
+    if(recovery) {
+        wchar_t relay[520];
+        swprintf(relay,520,L"%ls\\Windows\\System32\\uavf-vkb-recovery.exe",system);
+        DWORD relay_attributes=GetFileAttributesW(relay);
+        if(relay_attributes!=INVALID_FILE_ATTRIBUTES && !(relay_attributes&FILE_ATTRIBUTE_DIRECTORY))
+            return run_recovery_relay(system,relay);
+    }
+#else
+    const BOOL recovery=FALSE;
+#endif
     wchar_t storage[1024];
     swprintf(storage,1024,L"\"%ls\\Windows\\System32\\drvload.exe\" \"%ls\\Windows\\System32\\uavf-drivers\\viostor\\viostor.inf\"",system,system);
     int load=run(storage,TRUE);
@@ -128,9 +236,12 @@ int wmain(int argc,wchar_t **argv) {
     int source=0;
     DWORD flags=0;
 #if UAVF_GUIDED_INSTALL
-    source=find_source(selected);
-    BOOL guided=source>0 && approved_install(selected);
-    if(guided) {
+    if(!recovery)source=find_source(selected);
+    BOOL guided=!recovery && source>0 && approved_install(selected);
+    if(recovery) {
+        swprintf(setup,520,L"\"%ls\\Windows\\System32\\cmd.exe\" /d",system);
+        flags=CREATE_NEW_CONSOLE;
+    } else if(guided) {
         swprintf(setup,520,L"\"%ls\\Windows\\System32\\cmd.exe\" /d /c S:\\UAVF\\INSTALL.CMD --approved",system);
         flags=CREATE_NEW_CONSOLE;
     } else
@@ -139,10 +250,14 @@ int wmain(int argc,wchar_t **argv) {
     STARTUPINFOW si={0}; PROCESS_INFORMATION pi={0}; si.cb=sizeof(si);
     if(!CreateProcessW(NULL,setup,NULL,NULL,FALSE,flags,NULL,NULL,&si,&pi)) return 3;
     CloseHandle(pi.hThread);
-    if(!source)source=find_source(selected);
-    if(source<0) {status_process(L"ambiguous");goto keep_setup;}
-    if(!source) {status_process(L"nofat");goto keep_setup;}
-    status_process(L"foundfat");
+    if(!recovery) {
+        if(!source)source=find_source(selected);
+        if(source<0) {status_process(L"ambiguous");goto keep_setup;}
+        if(!source) {status_process(L"nofat");goto keep_setup;}
+        status_process(L"foundfat");
+    } else {
+        OutputDebugStringW(L"UAVF_RECOVERY_CONSOLE_STARTED\n");
+    }
 #if UAVF_GUIDED_INSTALL
     // Preview and approved install reuse one disk. Keep the transient capture
     // files on WinPE's RAM drive so an earlier run cannot block the producer.
@@ -151,7 +266,7 @@ int wmain(int argc,wchar_t **argv) {
     swprintf(directory,1024,L"%lsUAVF-DISPLAY",selected);
 #endif
     if(!CreateDirectoryW(directory,NULL)) goto keep_setup; /* Preserve evidence. */
-    for(int i=0;i<3;i++) {
+    for(int i=0;!recovery && i<3;i++) {
         Sleep(5000);
         wchar_t command[2048];
         swprintf(command,2048,L"\"%ls\\Windows\\System32\\winpe-screen.exe\" \"%ls\\screen-%d.bmp\"",system,directory,i);
@@ -160,8 +275,11 @@ int wmain(int argc,wchar_t **argv) {
     }
     {
         wchar_t command[2048];
-        swprintf(command,2048,L"\"%ls\\Windows\\System32\\winpe-encode.exe\" \"%ls\"",system,directory);
-        int encode=run(command,TRUE);
+        int encode=0;
+        if(!recovery) {
+            swprintf(command,2048,L"\"%ls\\Windows\\System32\\winpe-encode.exe\" \"%ls\"",system,directory);
+            encode=run(command,TRUE);
+        }
         swprintf(label,32,L"enc%08x",(unsigned)encode);status_process(label);
         if(encode==0) {
             swprintf(command,2048,L"\"%ls\\Windows\\System32\\drvload.exe\" \"%ls\\Windows\\System32\\uavf-drivers\\viosock\\viosock.inf\"",system,system);

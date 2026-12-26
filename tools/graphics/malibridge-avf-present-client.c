@@ -67,6 +67,45 @@ VKB_EXPORT VkResult uavf_avf_present(VkDevice device, uint32_t width, uint32_t h
                           VK_NULL_HANDLE, VK_NULL_HANDLE, 0, NULL, width ? image : NULL, NULL);
 }
 
+VKB_EXPORT VkResult uavf_avf_wsi_create_raw(VkDevice device, uint32_t width, uint32_t height,
+                                            VkFormat format, VkImageUsageFlags usage,
+                                            VkImage old_token, VkImage *images_out)
+{
+    if (!device || !width || !height || !images_out) return VK_ERROR_INITIALIZATION_FAILED;
+    VkSwapchainCreateInfoKHR cfg = {0};
+    cfg.imageFormat = format;
+    cfg.imageUsage = usage;
+    cfg.flags = 0;
+    return swapchain_call(device, UAVF_WSI_IMAGES, (VkExtent2D){width, height}, old_token,
+                          VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, NULL, images_out, &cfg);
+}
+
+VKB_EXPORT VkResult uavf_avf_wsi_acquire_raw(VkDevice device, uint32_t width, uint32_t height,
+                                             VkImage token, uint32_t wait_ms,
+                                             VkSemaphore signal_sem, VkFence fence, VkImage *image_out)
+{
+    if (!device || !width || !height || !image_out) return VK_ERROR_INITIALIZATION_FAILED;
+    return swapchain_call_ex(device, UAVF_WSI_ACQUIRE, (VkExtent2D){width, height}, token,
+                             VK_NULL_HANDLE, signal_sem, fence, 0, NULL, image_out, NULL, wait_ms, 0);
+}
+
+VKB_EXPORT VkResult uavf_avf_wsi_present_raw(VkDevice device, VkImage image, VkQueue queue,
+                                             VkSemaphore wait_sem)
+{
+    if (!device || !image) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t wc = wait_sem != VK_NULL_HANDLE ? 1u : 0u;
+    const VkSemaphore *wp = wc ? &wait_sem : NULL;
+    return swapchain_call_ex(device, UAVF_WSI_PRESENT, (VkExtent2D){0, 0}, image,
+                             queue, VK_NULL_HANDLE, VK_NULL_HANDLE, wc, wp, NULL, NULL, 0, 0);
+}
+
+VKB_EXPORT VkResult uavf_avf_wsi_retire_raw(VkDevice device, VkImage token)
+{
+    if (!device) return VK_ERROR_INITIALIZATION_FAILED;
+    return swapchain_call(device, UAVF_WSI_RETIRE, (VkExtent2D){0, 0}, token,
+                          VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, NULL, NULL, NULL);
+}
+
 int vkb_avf_is_surface(const vkb_surface *surface)
 {
     return surface->kind == VKB_SURF_AVF || surface->kind == VKB_SURF_AVF_XCB;

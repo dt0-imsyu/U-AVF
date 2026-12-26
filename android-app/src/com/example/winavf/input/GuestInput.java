@@ -12,6 +12,7 @@ public final class GuestInput {
     public static final int KEY = 3;
     public static final int SCROLL = 4;
     public static final int START_INSTALLER = 5;
+    public static final int RELATIVE_POINTER = 6;
 
     public interface Sink { void send(int kind, int state, int first, int second); }
     public record Focus(boolean keyboard, boolean shortcut, boolean transitioning) {}
@@ -28,11 +29,42 @@ public final class GuestInput {
         keys = new GuestKeyboard((keysym, down) -> sink.send(KEY, down ? 1 : 0, keysym, 0));
     }
 
+    private static volatile boolean vhfResolved;
+    private static java.lang.reflect.Method vhfHandleKey;
+    private static java.lang.reflect.Method vhfReleaseAll;
+    private static java.lang.reflect.Method vhfSendCad;
+
+    private static void resolveVhf() {
+        if (vhfResolved) return;
+        try {
+            Class<?> cls = Class.forName("com.example.winavf.WindowsVhfKeyboard");
+            vhfHandleKey = cls.getMethod("tryHandleKey", KeyEvent.class);
+            vhfReleaseAll = cls.getMethod("tryReleaseAll");
+            vhfSendCad = cls.getMethod("trySendCtrlAltDel");
+        } catch (Throwable ignored) {}
+        vhfResolved = true;
+    }
+
+    public static boolean tryVhfCtrlAltDel() {
+        resolveVhf();
+        if (vhfSendCad == null) return false;
+        try { return Boolean.TRUE.equals(vhfSendCad.invoke(null)); } catch (Throwable ignored) { return false; }
+    }
+
+    private static boolean tryVhfKey(KeyEvent event) {
+        resolveVhf();
+        if (vhfHandleKey == null) return false;
+        try { return Boolean.TRUE.equals(vhfHandleKey.invoke(null, event)); } catch (Throwable ignored) { return false; }
+    }
+
+    private static void tryVhfReleaseAll() {
+        resolveVhf();
+        if (vhfReleaseAll == null) return;
+        try { vhfReleaseAll.invoke(null); } catch (Throwable ignored) {}
+    }
+
     public boolean isPanelShortcut(KeyEvent event, int preferredKey) {
-        int key = event.getKeyCode();
-        return (key == KeyEvent.KEYCODE_ESCAPE || key == preferredKey)
-                && (ctrl || event.isCtrlPressed()) && (alt || event.isAltPressed())
-                && (shift || event.isShiftPressed());
+        return false;
     }
 
     public boolean handleKey(KeyEvent event, Focus focus, int preferredKey, Runnable togglePanel) {
@@ -59,6 +91,9 @@ public final class GuestInput {
             return true;
         }
         if (!focus.keyboard() || isPanelShortcut(event, preferredKey)) return false;
+
+        // Route Windows physical & system keys through kernel VHF HID keyboard when connected.
+        if (tryVhfKey(event)) return true;
 
         int meta = event.getMetaState();
         int textMeta = meta & ~(KeyEvent.META_CTRL_MASK | KeyEvent.META_ALT_MASK | KeyEvent.META_META_MASK);
@@ -91,7 +126,10 @@ public final class GuestInput {
                 && event.isFromSource(InputDevice.SOURCE_KEYBOARD);
     }
 
-    public void releaseKeys() { keys.releaseAll(); }
+    public void releaseKeys() {
+        keys.releaseAll();
+        tryVhfReleaseAll();
+    }
 
     public void captureEnded() {
         releaseKeys();
@@ -102,15 +140,21 @@ public final class GuestInput {
     public void resetPointer() { x = y = -1; }
 
     public void pointer(int x, int y, int action, long now, long moveInterval) {
-        this.x = x;
-        this.y = y;
         if (action == MotionEvent.ACTION_MOVE) {
-            if (now - lastMove < moveInterval) return;
+            if (x == this.x && y == this.y) return;
+            // Zero artificial throttling: forward every unbuffered/historical sample 1:1.
             lastMove = now;
         }
+        this.x = x;
+        this.y = y;
         sink.send(POINTER, 0, x, y);
         if (action == MotionEvent.ACTION_DOWN) sink.send(BUTTON, 1, 0, 0);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) sink.send(BUTTON, 0, 0, 0);
+    }
+
+    public void relativePointerRaw(int dx, int dy) {
+        if (dx == 0 && dy == 0) return;
+        sink.send(RELATIVE_POINTER, 0, dx, dy);
     }
 
     public void relativePointer(int dx, int dy, int width, int height) {

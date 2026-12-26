@@ -4,6 +4,7 @@
 package com.example.winavf.ui;
 
 import android.app.Dialog;
+import com.example.winavf.OpenAvfHost;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.graphics.Rect;
@@ -38,6 +39,13 @@ public final class ProductDialog {
 
     public static void quickMenu(Context context, String title, String detail, java.util.List<QuickAction> actions,
                                  Consumer<QuickAction> select) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) {
+            String[] labels = new String[actions.size()];
+            for (int i = 0; i < labels.length; i++) labels[i] = host.quickActionLabel(actions.get(i));
+            if (host.dialogChoice(title, detail == null ? "" : detail, labels, -1, -1, null,
+                    index -> select.accept(actions.get(index)))) return;
+        }
         Panel panel = new Panel(context, title);
         panel.description(detail);
         for (QuickAction action : actions) {
@@ -60,6 +68,8 @@ public final class ProductDialog {
     }
 
     public static void confirmRemoval(Context context, String title, String message, Runnable remove) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogConfirm(title, message, null, true, remove)) return;
         Panel panel = new Panel(context, title);
         panel.description(message);
         LinearLayout row = panel.actions();
@@ -90,6 +100,8 @@ public final class ProductDialog {
         control.setCompoundDrawablePadding(panel.dp(12));
     }
     public static Dialog show(Context context,String title,String message,String confirm,boolean destructive,Runnable action) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogConfirm(title, message, confirm, destructive, action)) return null;
         Panel panel=new Panel(context,title);panel.description(message);
         LinearLayout actions=panel.actions();
         panel.action(actions,"Отмена",false,false,panel.dialog::dismiss);
@@ -98,11 +110,15 @@ public final class ProductDialog {
         return panel.dialog;
     }
     public static void notice(Context context,String title,String message) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogNotice(title, message)) return;
         Panel panel=new Panel(context,title);panel.description(message);
         panel.action(panel.actions(),"Понятно",true,false,panel.dialog::dismiss);panel.open();
     }
 
     public static void about(Context context, PackageInfo build) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) { host.showAbout(); return; }
         String version=build==null || build.versionName==null?"":build.versionName;
         var parts=java.util.regex.Pattern.compile("^(\\d+\\.\\d+)[.-]?(.*)$").matcher(version);
         boolean parsed=parts.matches();
@@ -116,11 +132,17 @@ public final class ProductDialog {
         panel.open(400);
     }
 
+    public static String privacyText() { return PrivacyPolicy.current(); }
+
     public static void privacy(Context context) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) { host.showPrivacy(); return; }
         notice(context,"Политика конфиденциальности",PrivacyPolicy.current());
     }
 
     public static void contact(Context context,Runnable diagnostics,Runnable issues) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) { host.showContact(); return; }
         Panel panel=new Panel(context,"Связь с разработчиком");
         panel.description("Если что-то не работает, создайте issue в репозитории U-AVF и приложите экспорт журнала диагностики.");
         panel.link("Экспорт журнала диагностики",()->{panel.dialog.dismiss();diagnostics.run();});
@@ -131,6 +153,8 @@ public final class ProductDialog {
     }
 
     public static void permissions(Context context,String commands) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogPermissions("", "", commands)) return;
         Panel panel=new Panel(context,"Доступ к виртуализации");
         panel.description("Подключите устройство к компьютеру с ADB и включённой отладкой по USB. Выполните команды ниже, затем повторите проверку.");
         TextView code=new TextView(context);
@@ -149,6 +173,8 @@ public final class ProductDialog {
         panel.open(465);
     }
     public static void menu(Context context,String title,String[] options,IntConsumer action) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogChoice(title, "", options, -1, -1, null, action::accept)) return;
         Panel panel=new Panel(context,title);
         for(int i=0;i<options.length;i++) {
             final int index=i;
@@ -165,6 +191,8 @@ public final class ProductDialog {
     }
 
     public static void rename(Context context,String current,Consumer<String> save) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogInput("", current, 42, save::accept)) return;
         Panel panel=new Panel(context,"Название воркспейса");
         EditText input=new EditText(context);
         input.setSingleLine(true);
@@ -184,6 +212,8 @@ public final class ProductDialog {
         panel.open();
     }
     public static void choose(Context context,String title,String message,String[] options,int selected,IntConsumer action) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogChoice(title, message, options, selected, -1, null, action::accept)) return;
         Panel panel=new Panel(context,title);panel.description(message);
         for(int i=0;i<options.length;i++) {
             final int index=i;
@@ -201,6 +231,8 @@ public final class ProductDialog {
 
     public static void choosePrimary(Context context, String title, String message,
                                      String[] labels, int primaryIndex, boolean decisionIcons, IntConsumer action) {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null && host.dialogChoice(title, message, labels, -1, primaryIndex, null, action::accept)) return;
         Panel panel=new Panel(context,title);
         panel.description(message);
         for (int i=0;i<labels.length;i++) {

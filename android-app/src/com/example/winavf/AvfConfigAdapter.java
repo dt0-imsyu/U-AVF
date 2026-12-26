@@ -38,12 +38,22 @@ final class AvfConfigAdapter {
 
     static Object vmBuilder(Context context, long memoryBytes, String topology)
             throws ReflectiveOperationException {
+        return vmBuilder(context, memoryBytes, topology, true);
+    }
+
+    static Object vmBuilder(Context context, long memoryBytes, String topology, boolean useHugepages)
+            throws ReflectiveOperationException {
         Class<?> config = AvfCapabilities.type(AVF + "VirtualMachineConfig");
         Object builder = AvfCapabilities.type(config.getName() + "$Builder").getConstructor(Context.class)
                 .newInstance(context);
         AvfCapabilities.required(builder, "setProtectedVm", boolean.class, false);
         AvfCapabilities.required(builder, "setMemoryBytes", long.class, memoryBytes);
         configureTopology(builder, config, topology);
+        boolean uclamp = AvfCapabilities.optional(builder, "setShouldBoostUclamp", boolean.class, true);
+        boolean hugepages = useHugepages
+                && AvfCapabilities.optional(builder, "setShouldUseHugepages", boolean.class, true);
+        android.util.Log.i("UAVF-AVF", "AVF vmBuilder mem=" + (memoryBytes >> 20)
+                + "MiB topo=" + topology + " boostUclamp=" + uclamp + " hugepages=" + hugepages);
         return builder;
     }
 

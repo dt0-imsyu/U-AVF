@@ -19,7 +19,7 @@ import java.util.zip.ZipInputStream;
 /** Small packaged WinPE additions, applied only to private staging. */
 final class WindowsIsoBootRuntime {
     static final String ASSET = "windows-setup/iso-boot-runtime.zip";
-    static final String EFI_SHA = "359DED6E811F23B011566938B6F3CC8A01DF480D5E8225A320FEFE357CD98E3A";
+    static final String EFI_SHA = "CEF518F352C447832E76DD64243A66A406159670A543F0899EA61D9BAB0D931B";
     static final String FIRMWARE_SHA = "9ED3DD035116A39FEAC7C79A9C0C9AC640EA222D499A8EC3B1C6FCEE1ADFE72F";
     static final String COMPAT_FIRMWARE_SHA = "AF8D4ED5059F909794B43BC95544F3AB66AE24266BF07C545B2C505CEAFBEE11";
     static final String SHARED_DEBUG_FIRMWARE_SHA = "1C61C5E0E4D36F209C598D3AE25483F78E124E68BDC11257B867DBEAD1C683D1";
@@ -71,6 +71,15 @@ final class WindowsIsoBootRuntime {
     }
 
     static FilesForBoot prepare(Context context, ParcelFileDescriptor iso, Path staging) throws IOException {
+        return prepare(context, iso, staging, false);
+    }
+
+    static FilesForBoot prepareRecovery(Context context, ParcelFileDescriptor iso, Path staging) throws IOException {
+        return prepare(context, iso, staging, true);
+    }
+
+    private static FilesForBoot prepare(Context context, ParcelFileDescriptor iso, Path staging, boolean recovery)
+            throws IOException {
         unpack(context, staging);
         Path loader = staging.resolve("bootaa64.efi");
         requireDigest(Files.newInputStream(loader), EFI_SHA);
@@ -92,7 +101,21 @@ final class WindowsIsoBootRuntime {
         if (!SETUP_BCD_SHA.equals(digest(setup))) throw new IOException("Windows Setup BCD digest differs.");
         Files.write(bcd, setup);
         Path wim = staging.resolve("boot.wim");
-        WindowsWimPayload.prepareBootWim(context, iso, wim, staging.resolve("overlay"));
+        Path overlay = staging.resolve("overlay");
+        if (recovery) {
+            Path system = overlay.resolve("Windows/System32");
+            Files.createFile(system.resolve("UAVF-RECOVERY.TAG"));
+            if ("com.example.winavf.releaseqa".equals(context.getPackageName()) &&
+                    (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    Set.of(context.getAssets().list("windows-setup")).contains("qa-recovery-relay.exe")) {
+                try (var input = context.getAssets().open("windows-setup/qa-recovery-relay.exe")) {
+                    Files.copy(input, system.resolve("uavf-vkb-recovery.exe"));
+                }
+                Files.writeString(system.resolve("UAVF-RECOVERY.UTC"), Long.toString(System.currentTimeMillis()),
+                        java.nio.file.StandardOpenOption.CREATE_NEW);
+            }
+        }
+        WindowsWimPayload.prepareBootWim(context, iso, wim, overlay);
         return new FilesForBoot(wim, loader, bcd, firmware);
     }
 

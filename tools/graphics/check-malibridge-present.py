@@ -17,10 +17,10 @@ def main() -> None:
     if args.expected < 2:
         parser.error("expected must be at least two")
 
-    pattern = r"SurfaceControl frame=(\d+) latch=(-?\d+) fence_signaled=([01]) present_ns=(\d+)"
+    pattern = r"SurfaceControl frame=(\d+)(?: submit_ns=\d+)? latch=-?\d+ fence_signaled=([01]) present_ns=(\d+)"
     parsed = re.findall(pattern, args.log.read_text(encoding="utf-8"))
     frames = {}
-    for frame, _, signaled, timestamp in parsed:
+    for frame, signaled, timestamp in parsed:
         frame, timestamp = int(frame), int(timestamp)
         if signaled != "1" or timestamp == 0:
             continue

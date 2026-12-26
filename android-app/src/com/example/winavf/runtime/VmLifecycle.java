@@ -66,6 +66,16 @@ public final class VmLifecycle {
         if (!owns(vm) || confirmedStopped) return false;
         confirmedStopped=true; state=State.STOPPED; stopReason=reason; return true;
     }
+    /** Hard reset used only after a force-stop timeout when AVF fails to deliver onStopped. */
+    public synchronized void forceResetStopped(String reason) {
+        Object prev = owner;
+        confirmedStopped = true;
+        state = State.STOPPED;
+        stopReason = reason;
+        owner = null;
+        if (prev != null) releaseRuntimeOwner(prev);
+        else synchronized (VmLifecycle.class) { runtimeOwner = null; }
+    }
     public synchronized boolean failed(Object vm,String detail) {
         if (!owns(vm) || confirmedStopped || failureReported) return false;
         failureReported=true; state=State.ERROR; error=detail; return true;

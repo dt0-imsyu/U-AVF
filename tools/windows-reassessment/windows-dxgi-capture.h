@@ -92,6 +92,7 @@ static void dxgi_close(DxgiCapture *c) {
     if(c->device)ID3D11Device_Release(c->device);
     c->dup=NULL;c->device=NULL; /* Preserve monotonic timing totals across fallback. */
 }
+#ifndef UAVF_GDI_ONLY_CAPTURE
 static HRESULT dxgi_open(DxgiCapture *c,int w,int h) {
     IDXGIFactory1 *factory=NULL;HRESULT status=CreateDXGIFactory1(&IID_IDXGIFactory1,(void**)&factory);
     if(FAILED(status))return status;
@@ -127,6 +128,7 @@ static HRESULT dxgi_open(DxgiCapture *c,int w,int h) {
     IDXGIFactory1_Release(factory);
     return c->dup?S_OK:(FAILED(status)?status:DXGI_ERROR_UNSUPPORTED);
 }
+#endif
 #ifdef UAVF_DXGI_ASYNC_STAGING
 #include "windows-dxgi-async-staging.h"
 #endif

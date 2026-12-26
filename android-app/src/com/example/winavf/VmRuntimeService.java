@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.pm.ServiceInfo;
 import android.os.Handler;
 import android.os.IBinder;
@@ -27,6 +29,11 @@ public final class VmRuntimeService extends Service {
     private static Consumer<String> stoppedListener, errorListener;
     private static Object observedVm;
     private final Handler handler=new Handler(Looper.getMainLooper());
+    private boolean mavkPinned;
+    private final ServiceConnection mavkKeepAliveConn = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder service) {}
+        @Override public void onServiceDisconnected(ComponentName name) {}
+    };
 
     static WindowsSetupRuntime windowsSetup() { return windowsSetup; }
     static VmConsole ubuntuConsole() { return ubuntuConsole; }
@@ -127,6 +134,29 @@ public final class VmRuntimeService extends Service {
         if (listener!=null) listener.accept(reason);
     }
 
+    /** Forced release when AVF stop/close timed out on a frozen VM. */
+    static void forceRelease(Context context, Object vm, String reason) {
+        Consumer<String> listener;
+        Object target;
+        synchronized (VmRuntimeService.class) {
+            target = (vm != null && activeVm == vm) ? vm : activeVm;
+            if (target == null) return;
+            stopConfirmation.stopped(target);
+            listener = stoppedListener;
+            ended(context.getApplicationContext(), target);
+        }
+        if (listener != null) listener.accept(reason);
+    }
+
+    static synchronized void forceReleaseWindows(Context context, WindowsSetupRuntime setup) {
+        if (windowsSetup == setup || setup == null) {
+            windowsSetup = null;
+            if (activeVm == null) {
+                context.getApplicationContext().stopService(new Intent(context.getApplicationContext(), VmRuntimeService.class));
+            }
+        }
+    }
+
     private static synchronized void ended(Context context,Object vm) {
         if(activeVm==vm) {
             activeVm=null;
@@ -146,18 +176,27 @@ public final class VmRuntimeService extends Service {
             new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification notification=new Notification.Builder(this,"vm_runtime")
-            .setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("U-AVF workspace active")
+            .setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("OpenAVF workspace active")
             .setContentText("Your workspace keeps running in the background. Tap to return.")
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build();
         startForeground(4055,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        try {
+            mavkPinned = bindService(new Intent(this, MavkDisplayService.class), mavkKeepAliveConn,
+                    Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT | Context.BIND_ABOVE_CLIENT);
+        } catch (RuntimeException ignored) {
+            mavkPinned = false;
+        }
         handler.postDelayed(check,1000);
     }
 
     private final Runnable check=new Runnable() {
         public void run() {
             if (windowsSetupBusy()) {
-                handler.postDelayed(this,5000);
+                handler.postDelayed(this,2000);
                 return;
+            }
+            if (windowsSetup != null && !windowsSetupBusy()) {
+                windowsSetup = null;
             }
             Object vm=activeVm;
             if(vm==null) {stopSelf();return;}
@@ -180,6 +219,10 @@ public final class VmRuntimeService extends Service {
         return START_NOT_STICKY;
     }
     @Override public void onDestroy() {
+        if (mavkPinned) {
+            mavkPinned = false;
+            try { unbindService(mavkKeepAliveConn); } catch (RuntimeException ignored) {}
+        }
         WindowsSetupRuntime setup = windowsSetup;
         if (setup != null) setup.stop();
         handler.removeCallbacksAndMessages(null);

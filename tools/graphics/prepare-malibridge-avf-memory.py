@@ -898,6 +898,8 @@ static void rq_image_created(vkb_device *dev, const VkImageCreateInfo *ci, VkFor
         c->icount++;
     }""")
     replace("server/vkb_server.h", "typedef struct vkb_srv_mem {", """typedef struct vkb_srv_mem {
+    uint32_t avf_kmt_handle;
+    uint8_t avf_kmt_exported;
     int avf_copy;""")
     replace("server/vkb_server.h", "typedef struct vkb_srv_table {", """typedef struct vkb_srv_table {
     VkDeviceSize avf_non_coherent_atom;
@@ -1190,6 +1192,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkBindImageMemory2(VkDevice device, uint32
     for (uint32_t i = 0; i < n; i++) vkb_enc_VkMappedMemoryRange""")
 
     mem = "server/server_memory.c"
+    replace(mem, "static void mem_release_backing(vkb_srv_mem *m)\n{",
+            """static void uavf_kmt_release(uint32_t handle);
+
+static void mem_release_backing(vkb_srv_mem *m)
+{
+    if (m->avf_kmt_handle) uavf_kmt_release(m->avf_kmt_handle);""")
     replace(mem, "    VkResult r;\n    vkb_srv_mem *m = NULL;\n    int out_fd = -1;", """    if (mode == VKB_ALLOC_AVF_COPY) {
         VkPhysicalDeviceMemoryProperties properties;
         if (!t->parent) {

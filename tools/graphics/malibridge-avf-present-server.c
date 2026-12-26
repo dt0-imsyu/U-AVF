@@ -144,11 +144,22 @@ JNIEXPORT jint JNICALL Java_com_droiddeck_launcher_gpu_VkBridgeNative_nativeStar
 int vkb_srv_serve_fd(int s);
 
 enum { TARGET_COUNT = UAVF_WSI_IMAGE_COUNT, MAX_SWAPCHAINS = 8 };
+struct present_metric_item {
+    uint64_t frame;
+    uint64_t epoch;
+    uint64_t extent;
+    uint64_t submit_ns;
+    int64_t latch;
+    int fence_fd;
+};
 struct release_ticket {
     atomic_uint refs;
     atomic_int delivered;
     int fd, gpu_fd;
+    uint64_t surface_generation;
+    struct present_metric_item submitted;
 };
+static void release_ticket_drop(struct release_ticket *ticket);
 struct target_slot {
     MavkAhbImage import;
     VkImage render;
@@ -164,6 +175,7 @@ struct vkb_avf_target {
     MavkAhbImageApi api;
     uint32_t width, height;
     uint64_t surface_generation;
+    uint64_t creation_order;
     int retired;
     struct vkb_avf_target *next;
     PFN_vkGetSemaphoreFdKHR semaphore_fd;
@@ -192,8 +204,6 @@ static struct {
     struct vkb_avf_target *last_queued;
     uint64_t generation, frame_id;
 } surface;
-static atomic_uint_fast64_t surface_submitted_id;
-static atomic_uint_fast64_t surface_latched_id;
 static atomic_int surface_target_refresh_hz = 60;
 static int max_in_flight_frames(void)
 {
@@ -207,13 +217,14 @@ static int max_in_flight_frames(void)
     }
     return cached;
 }
-// The Android output has one owner, even if several AVF clients render.
-static vkb_srv_table *output_owner;
+// Serialized by target_lock. Allocation alone never transfers the display.
+static uint64_t creation_counter;
 
-static atomic_int metrics_presented;
-static atomic_uint_fast64_t metrics_submitted_extent, metrics_presented_extent;
+static atomic_uint_fast64_t metrics_presented_extent;
 static atomic_int metrics_fps;
 static pthread_mutex_t fps_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint_fast64_t metrics_epoch;
+static uint64_t metrics_last_confirmed_frame;
 enum { FPS_RING_SIZE = 16 };
 static uint64_t fps_dt_ring[FPS_RING_SIZE];
 static unsigned fps_dt_count;
@@ -226,6 +237,10 @@ static char relay_socket_path[256];
 static int relay_state;
 
 static pthread_mutex_t release_lock = PTHREAD_MUTEX_INITIALIZER;
+// Transaction completion controls the acquire window. Buffer release fences
+// independently determine when it is safe to reuse the backing allocation.
+static uint64_t transaction_generation;
+static unsigned pending_transactions;
 static pthread_cond_t release_cond;
 static pthread_once_t release_cond_once = PTHREAD_ONCE_INIT;
 
@@ -239,18 +254,49 @@ static void init_release_cond(void)
 }
 
 enum { METRICS_RING_CAP = 64 };
-struct present_metric_item {
-    uint64_t frame;
-    uint64_t submit_ns;
-    int64_t latch;
-    int fence_fd;
-};
-static uint64_t frame_submit_ns[METRICS_RING_CAP];
 static pthread_mutex_t metrics_q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t metrics_q_cond = PTHREAD_COND_INITIALIZER;
 static struct present_metric_item metrics_ring[METRICS_RING_CAP];
 static unsigned metrics_q_head, metrics_q_tail;
 static pthread_once_t metrics_thread_once = PTHREAD_ONCE_INIT;
+
+static void record_confirmed_present(const struct present_metric_item *item, uint64_t timestamp)
+{
+    pthread_mutex_lock(&fps_lock);
+    if (item->epoch == atomic_load(&metrics_epoch) && item->frame > metrics_last_confirmed_frame) {
+        metrics_last_confirmed_frame = item->frame;
+        atomic_store(&metrics_presented_extent, item->extent);
+        if (fps_last_frame_ns && timestamp > fps_last_frame_ns) {
+            uint64_t dt = timestamp - fps_last_frame_ns;
+            if (dt > 250000000ULL) {
+                fps_dt_count = 0;
+                fps_dt_pos = 0;
+                atomic_store(&metrics_fps, 0);
+            } else if (dt >= 2000000ULL) {
+                fps_dt_ring[fps_dt_pos++ % FPS_RING_SIZE] = dt;
+                if (fps_dt_count < FPS_RING_SIZE) fps_dt_count++;
+                uint64_t sum = 0;
+                for (unsigned i = 0; i < fps_dt_count; ++i) sum += fps_dt_ring[i];
+                atomic_store(&metrics_fps, (int)((fps_dt_count * 1000000000ULL + sum / 2) / sum));
+            }
+        }
+        if (timestamp > fps_last_frame_ns) fps_last_frame_ns = timestamp;
+    }
+    pthread_mutex_unlock(&fps_lock);
+}
+
+static void reset_present_metrics(void)
+{
+    pthread_mutex_lock(&fps_lock);
+    atomic_fetch_add(&metrics_epoch, 1);
+    atomic_store(&metrics_presented_extent, 0);
+    atomic_store(&metrics_fps, 0);
+    metrics_last_confirmed_frame = 0;
+    fps_dt_count = 0;
+    fps_dt_pos = 0;
+    fps_last_frame_ns = 0;
+    pthread_mutex_unlock(&fps_lock);
+}
 
 static void *present_metrics_worker(void *arg)
 {
@@ -279,6 +325,7 @@ static void *present_metrics_worker(void *arg)
             }
         }
         if (fd >= 0) close(fd);
+        if (timestamp) record_confirmed_present(&item, timestamp);
         __android_log_print(ANDROID_LOG_INFO, "UavfAvfPresent",
                             "SurfaceControl frame=%llu submit_ns=%llu latch=%lld fence_signaled=%d present_ns=%llu",
                             (unsigned long long)item.frame, (unsigned long long)item.submit_ns,
@@ -326,6 +373,7 @@ static void detach_layer(void)
     }
     surface.layer = NULL;
     surface.last_queued = NULL;
+    reset_present_metrics();
 }
 
 JNIEXPORT jboolean JNICALL
@@ -344,12 +392,13 @@ Java_com_droiddeck_launcher_gpu_VkBridgeNative_nativeSetAvfSurface(JNIEnv *env, 
     surface.window = window;
     surface.layer = layer;
     ++surface.generation;
-    atomic_store(&surface_latched_id, atomic_load(&surface_submitted_id));
-    pthread_mutex_unlock(&surface_lock);
     pthread_once(&release_cond_once, init_release_cond);
     pthread_mutex_lock(&release_lock);
+    transaction_generation = surface.generation;
+    pending_transactions = 0;
     pthread_cond_broadcast(&release_cond);
     pthread_mutex_unlock(&release_lock);
+    pthread_mutex_unlock(&surface_lock);
     return JNI_TRUE;
 }
 
@@ -444,56 +493,26 @@ int vkb_avf_present_surface_ready(void)
 
 static void present_complete(void *context, ASurfaceTransactionStats *stats)
 {
-    uint64_t frame = (uintptr_t)context;
+    struct release_ticket *ticket = context;
+    struct present_metric_item item = ticket->submitted;
+    uint64_t generation = ticket->surface_generation;
+    release_ticket_drop(ticket);
     int fd = ASurfaceTransactionStats_getPresentFenceFd(stats);
     int64_t latch = ASurfaceTransactionStats_getLatchTime(stats);
-    uint64_t sub_ns = frame_submit_ns[frame % METRICS_RING_CAP];
-    if (latch > 0 || fd >= 0) {
-        uint64_t prev = atomic_load_explicit(&surface_latched_id, memory_order_relaxed);
-        while (frame > prev &&
-               !atomic_compare_exchange_weak_explicit(&surface_latched_id, &prev, frame,
-                                                      memory_order_release, memory_order_relaxed)) {
-        }
-        pthread_once(&release_cond_once, init_release_cond);
-        pthread_mutex_lock(&release_lock);
+    pthread_once(&release_cond_once, init_release_cond);
+    pthread_mutex_lock(&release_lock);
+    // A completed transaction without a present fence still frees its credit.
+    if (generation == transaction_generation && pending_transactions) {
+        --pending_transactions;
         pthread_cond_broadcast(&release_cond);
-        pthread_mutex_unlock(&release_lock);
-        struct timespec ts;
-        uint64_t now_ns = 0;
-        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-            now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-        atomic_store(&metrics_presented, 1);
-        atomic_store(&metrics_presented_extent, atomic_load(&metrics_submitted_extent));
-        if (now_ns) {
-            pthread_mutex_lock(&fps_lock);
-            if (fps_last_frame_ns && now_ns > fps_last_frame_ns) {
-                uint64_t dt = now_ns - fps_last_frame_ns;
-                if (dt > 250000000ULL) {
-                    // Idle gap: start a fresh active animation window without mixing idle time into FPS.
-                    fps_dt_count = 0;
-                    fps_dt_pos = 0;
-                } else if (dt >= 2000000ULL) {
-                    fps_dt_ring[fps_dt_pos % FPS_RING_SIZE] = dt;
-                    fps_dt_pos++;
-                    if (fps_dt_count < FPS_RING_SIZE) fps_dt_count++;
-                    uint64_t sum = 0;
-                    for (unsigned i = 0; i < fps_dt_count; ++i) sum += fps_dt_ring[i];
-                    if (sum > 0) {
-                        int fps = (int)(((uint64_t)fps_dt_count * 1000000000ULL + sum / 2ULL) / sum);
-                        atomic_store(&metrics_fps, fps);
-                    }
-                }
-            }
-            fps_last_frame_ns = now_ns;
-            pthread_mutex_unlock(&fps_lock);
-        }
     }
+    pthread_mutex_unlock(&release_lock);
     pthread_once(&metrics_thread_once, start_metrics_worker);
     pthread_mutex_lock(&metrics_q_lock);
     if (metrics_q_tail - metrics_q_head < METRICS_RING_CAP) {
-        metrics_ring[metrics_q_tail % METRICS_RING_CAP] = (struct present_metric_item){
-            .frame = frame, .submit_ns = sub_ns, .latch = latch, .fence_fd = fd,
-        };
+        item.latch = latch;
+        item.fence_fd = fd;
+        metrics_ring[metrics_q_tail % METRICS_RING_CAP] = item;
         metrics_q_tail++;
         pthread_cond_signal(&metrics_q_cond);
     } else if (fd >= 0) {
@@ -506,22 +525,14 @@ JNIEXPORT void JNICALL Java_com_example_winavf_MavkDisplayService_resetPresented
 {
     (void)env;
     (void)cls;
-    atomic_store(&metrics_presented, 0);
-    atomic_store(&metrics_submitted_extent, 0);
-    atomic_store(&metrics_presented_extent, 0);
-    atomic_store(&metrics_fps, 0);
-    pthread_mutex_lock(&fps_lock);
-    fps_dt_count = 0;
-    fps_dt_pos = 0;
-    fps_last_frame_ns = 0;
-    pthread_mutex_unlock(&fps_lock);
+    reset_present_metrics();
 }
 
 JNIEXPORT jboolean JNICALL Java_com_example_winavf_MavkDisplayService_hasPresented(JNIEnv *env, jclass cls)
 {
     (void)env;
     (void)cls;
-    return atomic_load(&metrics_presented) ? JNI_TRUE : JNI_FALSE;
+    return atomic_load(&metrics_presented_extent) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jlong JNICALL Java_com_example_winavf_MavkDisplayService_getPresentedExtent(JNIEnv *env, jclass cls)
@@ -529,6 +540,16 @@ JNIEXPORT jlong JNICALL Java_com_example_winavf_MavkDisplayService_getPresentedE
     (void)env;
     (void)cls;
     return (jlong)atomic_load(&metrics_presented_extent);
+}
+
+JNIEXPORT jlong JNICALL Java_com_example_winavf_MavkDisplayService_lastPresentNs(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&fps_lock);
+    uint64_t timestamp = fps_last_frame_ns;
+    pthread_mutex_unlock(&fps_lock);
+    return (jlong)timestamp;
 }
 
 JNIEXPORT jint JNICALL Java_com_example_winavf_MavkDisplayService_getPresentedFps(JNIEnv *env, jclass cls)
@@ -731,6 +752,16 @@ static int slot_available(struct target_slot *slot)
     return 1;
 }
 
+static void release_unpresented_slot(struct target_slot *slot, struct release_ticket *ticket, int gpu_fd)
+{
+    // A skipped transaction still has a producer write in flight.
+    ticket->gpu_fd = gpu_fd;
+    slot->acquired = 0;
+    slot->ticket = ticket;
+    atomic_store_explicit(&ticket->delivered, 1, memory_order_release);
+    release_ticket_drop(ticket);
+}
+
 static void destroy_target(vkb_srv_table *table, struct vkb_avf_target *target)
 {
     struct vkb_avf_target **link = &table->avf_target;
@@ -748,7 +779,6 @@ static void destroy_target(vkb_srv_table *table, struct vkb_avf_target *target)
         release_ticket_drop(slot->ticket);
     }
     free(target);
-    if (!table->avf_target && output_owner == table) output_owner = NULL;
     if (!table->avf_target) __atomic_store_n(&table->avf_wsi_layouts, 0, __ATOMIC_RELEASE);
 }
 
@@ -810,14 +840,6 @@ static VkResult create_target(vkb_srv_table *table, uint32_t width, uint32_t hei
         return VK_ERROR_INITIALIZATION_FAILED;
     if (flags && flags != VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    // Allow a new desktop compositor (e.g. user gnome-shell after GDM greeter
-    // login, where GDM keeps the greeter process paused on VT1) to take over
-    // output ownership cleanly instead of failing with NATIVE_WINDOW_IN_USE.
-    if (output_owner && output_owner != table) {
-        __android_log_print(ANDROID_LOG_INFO, "UavfAvfPresent",
-                            "Transferring output ownership from %p to %p (%ux%u)",
-                            (void *)output_owner, (void *)table, width, height);
-    }
     unsigned count = 0;
     for (struct vkb_avf_target *target = table->avf_target; target; target = target->next) {
         ++count;
@@ -871,10 +893,10 @@ static VkResult create_target(vkb_srv_table *table, uint32_t width, uint32_t hei
     target->width = width;
     target->height = height;
     target->surface_generation = generation;
+    target->creation_order = ++creation_counter;
     target->semaphore_fd = get_fd;
     target->next = table->avf_target;
     table->avf_target = target;
-    output_owner = table;
     d->vkGetDeviceQueue(table->device, table->avf_queue_family, 0, &target->queue);
     if (!target->queue) {
         destroy_target(table, target);
@@ -1073,15 +1095,15 @@ static VkResult acquire_target(vkb_srv_table *table, struct vkb_avf_target *targ
         pthread_mutex_lock(&surface_lock);
         int has_layer = surface.layer != NULL;
         int current = has_layer && target->surface_generation == surface.generation;
+        pthread_mutex_lock(&release_lock);
+        int can_acquire = current && pending_transactions < (unsigned)max_in_flight;
+        pthread_mutex_unlock(&release_lock);
         pthread_mutex_unlock(&surface_lock);
         if (target->retired || target->width != width || target->height != height)
             return VK_ERROR_OUT_OF_DATE_KHR;
         if (has_layer && !current)
             return VK_ERROR_OUT_OF_DATE_KHR;
-        uint64_t submitted = atomic_load_explicit(&surface_submitted_id, memory_order_acquire);
-        uint64_t latched = atomic_load_explicit(&surface_latched_id, memory_order_acquire);
-        uint64_t in_flight = submitted > latched ? submitted - latched : 0;
-        if (has_layer && in_flight < (uint64_t)max_in_flight) {
+        if (can_acquire) {
             for (unsigned i = 0; i < TARGET_COUNT; ++i) {
                 struct target_slot *slot = &target->slots[i];
                 if (!slot_available(slot)) continue;
@@ -1108,7 +1130,7 @@ static VkResult acquire_target(vkb_srv_table *table, struct vkb_avf_target *targ
         // Collect any delivered but unsignaled fence fds (dup'd) to poll without holding target_lock.
         struct pollfd pfds[TARGET_COUNT * 2];
         nfds_t nfds = 0;
-        if (has_layer && in_flight < (uint64_t)max_in_flight) {
+        if (can_acquire) {
             for (unsigned i = 0; i < TARGET_COUNT; ++i) {
                 struct target_slot *slot = &target->slots[i];
                 if (slot->acquired || !slot->ticket) continue;
@@ -1200,61 +1222,59 @@ static VkResult present_target(vkb_srv_table *table, uint64_t image, uint64_t qu
     // Skip tiny dummy probe drawables (e.g., Cogl's 1x1 GLX context window)
     // so they never overwrite the real desktop compositor layer.
     if (target->width < 64 || target->height < 64) {
-        slot->acquired = 0;
-        free(ticket);
-        if (fd >= 0) close(fd);
+        release_unpresented_slot(slot, ticket, fd);
         return VK_SUCCESS;
-    }
-    if (!output_owner) {
-        output_owner = table;
-    } else if (output_owner != table) {
-        // Ignore background/paused compositor frames (e.g. GDM greeter on VT1)
-        // while the active user session compositor owns SurfaceControl.
-        slot->acquired = 0;
-        free(ticket);
-        if (fd >= 0) close(fd);
-        return VK_SUCCESS;
-    }
-    // Keep the producer fence even when the compositor drops an unlatched buffer.
-    if (fd >= 0 && (ticket->gpu_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
-        close(fd);
-        free(ticket);
-        return VK_ERROR_TOO_MANY_OBJECTS;
     }
     pthread_mutex_lock(&surface_lock);
     if (!surface.layer || target->surface_generation != surface.generation) {
         int paused = !surface.layer;
         pthread_mutex_unlock(&surface_lock);
-        if (paused) {
-            // App is backgrounded: keep slot safe until GPU finishes, without killing the guest compositor.
-            slot->acquired = 0;
-            slot->ticket = ticket;
-            atomic_store_explicit(&ticket->delivered, 1, memory_order_release);
-            if (fd >= 0) close(fd);
-            release_ticket_drop(ticket);
-            return VK_SUCCESS;
-        }
-        if (ticket->gpu_fd >= 0) close(ticket->gpu_fd);
-        free(ticket);
-        if (fd >= 0) close(fd);
-        return VK_ERROR_OUT_OF_DATE_KHR;
+        release_unpresented_slot(slot, ticket, fd);
+        return paused ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    // The last submitted target owns this layer until a newer one submits.
+    // Late frames can also come from the same device after a mode change.
+    if (surface.last_queued && target->creation_order < surface.last_queued->creation_order) {
+        pthread_mutex_unlock(&surface_lock);
+        release_unpresented_slot(slot, ticket, fd);
+        return VK_SUCCESS;
+    }
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    if (!tx) {
+        pthread_mutex_unlock(&surface_lock);
+        release_unpresented_slot(slot, ticket, fd);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    // Keep the producer fence even when the compositor drops an unlatched buffer.
+    if (fd >= 0 && (ticket->gpu_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+        ASurfaceTransaction_delete(tx);
+        pthread_mutex_unlock(&surface_lock);
+        release_unpresented_slot(slot, ticket, fd);
+        return VK_ERROR_TOO_MANY_OBJECTS;
     }
     slot->acquired = 0;
     slot->ticket = ticket;
-    ASurfaceTransaction *tx = ASurfaceTransaction_create();
     ARect src = {0, 0, (int32_t)target->width, (int32_t)target->height};
     ARect dst = {0, 0, ANativeWindow_getWidth(surface.window), ANativeWindow_getHeight(surface.window)};
     ASurfaceTransaction_setGeometry(tx, surface.layer, &src, &dst, 0);
     ASurfaceTransaction_setZOrder(tx, surface.layer, 1);
     ASurfaceTransaction_setVisibility(tx, surface.layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
     ASurfaceTransaction_setBufferTransparency(tx, surface.layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    uint64_t fid = ++surface.frame_id;
+    ticket->surface_generation = surface.generation;
+    ticket->submitted = (struct present_metric_item){
+        .frame = fid,
+        .epoch = atomic_load(&metrics_epoch),
+        .extent = ((uint64_t)target->width << 32) | (uint64_t)target->height,
+        .submit_ns = server_mono_ns(),
+    };
+    atomic_fetch_add(&ticket->refs, 1); // Transaction completion and buffer release can arrive in either order.
     set_buffer(tx, surface.layer, slot->buffer, fd, ticket, buffer_released);
     surface.last_queued = target;
-    atomic_store(&metrics_submitted_extent, ((uint64_t)target->width << 32) | (uint64_t)target->height);
-    uint64_t fid = ++surface.frame_id;
-    frame_submit_ns[fid % METRICS_RING_CAP] = server_mono_ns();
-    atomic_store_explicit(&surface_submitted_id, fid, memory_order_release);
-    ASurfaceTransaction_setOnComplete(tx, (void *)(uintptr_t)fid, present_complete);
+    pthread_mutex_lock(&release_lock);
+    ++pending_transactions;
+    pthread_mutex_unlock(&release_lock);
+    ASurfaceTransaction_setOnComplete(tx, ticket, present_complete);
     ASurfaceTransaction_apply(tx);
     ASurfaceTransaction_delete(tx);
     pthread_mutex_unlock(&surface_lock);
@@ -1264,11 +1284,8 @@ static VkResult present_target(vkb_srv_table *table, uint64_t image, uint64_t qu
 static VkResult retire_target(vkb_srv_table *table, struct vkb_avf_target *target)
 {
     if (!target) return VK_SUCCESS;
-    if (target->commands) {
-        VkResult result = table->real.vkDeviceWaitIdle(table->device);
-        if (result != VK_SUCCESS) return result;
-        for (unsigned i = 0; i < TARGET_COUNT; ++i) target->slots[i].acquired = 0;
-    }
+    VkResult idle = target->commands ? table->real.vkDeviceWaitIdle(table->device) : VK_SUCCESS;
+    // Detach before any device-loss return. Teardown can free target immediately.
     pthread_mutex_lock(&surface_lock);
     if (surface.last_queued == target) {
         detach_layer();
@@ -1276,6 +1293,10 @@ static VkResult retire_target(vkb_srv_table *table, struct vkb_avf_target *targe
     }
     pthread_mutex_unlock(&surface_lock);
 
+    if (idle != VK_SUCCESS) return idle;
+    if (target->commands) {
+        for (unsigned i = 0; i < TARGET_COUNT; ++i) target->slots[i].acquired = 0;
+    }
     for (unsigned attempt = 0; attempt < 3000; ++attempt) {
         unsigned released = 0;
         for (unsigned i = 0; i < TARGET_COUNT; ++i)

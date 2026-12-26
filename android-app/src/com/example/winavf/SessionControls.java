@@ -52,6 +52,12 @@ final class SessionControls {
         this.surfaces = surfaces;
         this.input = input;
         this.host = host;
+        try {
+            Class<?> wwi = Class.forName("com.example.winavf.WindowsWorkspaceInterfaces");
+            java.lang.reflect.Method attach = wwi.getDeclaredMethod("attach", Activity.class, SessionControls.class);
+            attach.setAccessible(true);
+            attach.invoke(null, activity, this);
+        } catch (Throwable ignored) {}
         button = createButton();
         var buttonLayout = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP | Gravity.END);
         buttonLayout.setMargins(0, dp(12), dp(12), 0);
@@ -210,6 +216,41 @@ final class SessionControls {
     private int buttonVisibility() {
         return activity.getPreferences(0).getBoolean("hide_runtime_panel_button", false) ? View.GONE : View.VISIBLE;
     }
+
+    public boolean androidCursorVisible() {
+        return activity.getPreferences(0).getBoolean("windows_android_cursor", !restoreCapture && !frame.isPointerCaptured());
+    }
+
+    public void toggleAndroidCursor() {
+        boolean visible = !androidCursorVisible();
+        activity.getPreferences(0).edit().putBoolean("windows_android_cursor", visible).apply();
+        restoreCapture = !visible;
+        if (visible) {
+            frame.releaseCapturedPointer();
+        } else {
+            OpenAvfHost compose = OpenAvfHost.active();
+            if (compose != null) compose.setDrawerOpen(false);
+            if (host.frameVisible() && !host.homeVisible()) {
+                frame.requestFocus();
+                frame.capturePointer();
+            }
+        }
+        if (isOpen()) close();
+    }
+
+    public void restoreWindowsAndroidCursor() {
+        if (!host.windows() || !activity.getPreferences(0).contains("windows_android_cursor")) return;
+        OpenAvfHost compose = OpenAvfHost.active();
+        boolean drawerOpen = isOpen() || (compose != null && compose.drawerVisible());
+        if (androidCursorVisible()) frame.releaseCapturedPointer();
+        else if (host.frameVisible() && !host.homeVisible() && !drawerOpen && !frame.isPointerCaptured()) {
+            frame.requestFocus();
+            frame.capturePointer();
+        }
+    }
+
+    public boolean systemKeysOn() { return false; }
+    public void toggleSystemKeys() {}
 
     private int dp(int size) { return Math.round(size * activity.getResources().getDisplayMetrics().density); }
     private static FrameLayout.LayoutParams fill() { return new FrameLayout.LayoutParams(-1, -1); }

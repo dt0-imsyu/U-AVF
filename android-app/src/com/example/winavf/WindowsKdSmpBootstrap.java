@@ -10,46 +10,70 @@ import java.util.Map;
 
 import static com.example.winavf.WindowsKdWire.littleEndian;
 
-/** Runtime steps from the retained 26100 ARM64 eight-CPU boot. */
+/** Runtime steps for ARM64 eight-CPU boot (pinned and dynamically resolved kernels). */
 final class WindowsKdSmpBootstrap {
-    private record Instruction(int rva, String bytes) {}
+    record Instruction(int rva, String bytes) {}
 
     private enum Stop {
-        PMU(new Instruction(0x49fd3c, "133d0b53"), new Instruction(0x49ba5c, "133d0b53")),
-        ALLOCATE_PMU(new Instruction(0x49fd70, "dc961794"), new Instruction(0x49ba90, "90131894")),
-        CPU_ON(new Instruction(0x4aaf1c, "e0013fd6"), new Instruction(0x4a6df4, "e0013fd6")),
-        NEXT_CPU(new Instruction(0x49a7c0, "7f2303d5"), new Instruction(0x4968e0, "7f2303d5")),
-        STARTUP_WAIT(new Instruction(0x481ebc, "e003132a"), new Instruction(0x47db0c, "e003132a")),
-        START_HANDSHAKE(new Instruction(0xb36084, "1f0c0071"), new Instruction(0xb54140, "1f0c0071")),
-        HANDSHAKE_DONE(new Instruction(0xb360b0, "e00313aa"), new Instruction(0xb5416c, "e00313aa")),
-        TIME_IPI(new Instruction(0x4f895c, "59f5f597"), new Instruction(0x4f3ea4, "f300f697")),
-        TIME_IPI_RETURN(new Instruction(0x4f8960, "20008052"), new Instruction(0x4f3ea8, "20008052")),
-        START_RETURN(new Instruction(0xb363bc, "c0035fd6"), new Instruction(0xb54484, "c0035fd6"));
+        PMU, ALLOCATE_PMU, CPU_ON, NEXT_CPU, STARTUP_WAIT,
+        START_HANDSHAKE, HANDSHAKE_DONE, TIME_IPI, TIME_IPI_RETURN, START_RETURN
+    }
 
-        final Instruction winpe6584;
-        final Instruction winpe9457;
-
-        Stop(Instruction winpe6584, Instruction winpe9457) {
-            this.winpe6584 = winpe6584;
-            this.winpe9457 = winpe9457;
+    record Plan(
+            Instruction pmu, Instruction allocatePmu, Instruction cpuOn, Instruction nextCpu,
+            Instruction startupWait, Instruction startHandshake, Instruction handshakeDone,
+            Instruction timeIpi, Instruction timeIpiReturn, Instruction startReturn,
+            int numberProcessors, int barrierWait, int psciHvcHandler, int calibrateTime,
+            int ipiCheck, Instruction ipiSetup, Instruction gicRegistration,
+            int interruptController, int gic, int breakpointTable,
+            int pmuCpuReg, int pmuMidrReg, int pmuPmcrReg, int pmuCntReg) {
+        Instruction instructionFor(Stop stop) {
+            return switch (stop) {
+                case PMU -> pmu;
+                case ALLOCATE_PMU -> allocatePmu;
+                case CPU_ON -> cpuOn;
+                case NEXT_CPU -> nextCpu;
+                case STARTUP_WAIT -> startupWait;
+                case START_HANDSHAKE -> startHandshake;
+                case HANDSHAKE_DONE -> handshakeDone;
+                case TIME_IPI -> timeIpi;
+                case TIME_IPI_RETURN -> timeIpiReturn;
+                case START_RETURN -> startReturn;
+            };
         }
     }
 
-    private record KernelSymbols(int numberProcessors, int barrierWait, int psciHvcHandler,
-                                 int calibrateTime, int ipiCheck, Instruction ipiSetup,
-                                 Instruction gicRegistration, int interruptController, int gic,
-                                 int breakpointTable) {}
-
-    private static final KernelSymbols WINPE_6584 = new KernelSymbols(
+    private static final Plan WINPE_6584_PLAN = new Plan(
+            new Instruction(0x49fd3c, "133d0b53"), new Instruction(0x49fd70, "dc961794"),
+            new Instruction(0x4aaf1c, "e0013fd6"), new Instruction(0x49a7c0, "7f2303d5"),
+            new Instruction(0x481ebc, "e003132a"), new Instruction(0xb36084, "1f0c0071"),
+            new Instruction(0xb360b0, "e00313aa"), new Instruction(0x4f895c, "59f5f597"),
+            new Instruction(0x4f8960, "20008052"), new Instruction(0xb363bc, "c0035fd6"),
             0xe08a80, 0xe08c38, 0x49a870, 0xa982e0, 0x484d98,
             new Instruction(0x484dd0, "e1674179284c00b002810291e0c30291"),
             new Instruction(0x4aefbc, "28490090133505f9"),
-            0xc100e0, 0xdd2a68, 0xdbc420);
-    private static final KernelSymbols WINPE_9457 = new KernelSymbols(
+            0xc100e0, 0xdd2a68, 0xdbc420,
+            20, 10, 8, 19);
+
+    private static final Plan WINPE_9457_PLAN = new Plan(
+            new Instruction(0x49ba5c, "133d0b53"), new Instruction(0x49ba90, "90131894"),
+            new Instruction(0x4a6df4, "e0013fd6"), new Instruction(0x4968e0, "7f2303d5"),
+            new Instruction(0x47db0c, "e003132a"), new Instruction(0xb54140, "1f0c0071"),
+            new Instruction(0xb5416c, "e00313aa"), new Instruction(0x4f3ea4, "f300f697"),
+            new Instruction(0x4f3ea8, "20008052"), new Instruction(0xb54484, "c0035fd6"),
             0xe09a80, 0xe09c48, 0x496990, 0xab3b60, 0x4809e8,
             new Instruction(0x480a20, "e1674179484c00d002810291e0c30291"),
             new Instruction(0x4aaebc, "484900b013dd02f9"),
-            0xc10510, 0xdd35b8, 0xdbe040);
+            0xc10510, 0xdd35b8, 0xdbe040,
+            20, 10, 8, 19);
+
+    static Plan planFor(WindowsKdBootProfile.Build build) {
+        return switch (build) {
+            case WINPE_6584 -> WINPE_6584_PLAN;
+            case WINPE_9457 -> WINPE_9457_PLAN;
+            case DYNAMIC -> throw new IllegalStateException("Dynamic build requires resolved SMP plan");
+        };
+    }
 
     private static final int PC = 264, SP = 256, PAGE = 4096;
     private static final int BRK = 0xd43e0000;
@@ -57,7 +81,7 @@ final class WindowsKdSmpBootstrap {
             "307a0bd510820091307a0bd510820091307a0bd510820091307a0bd59f3f03d5df3f03d500003ed4");
     private final WindowsKdSession kd;
     private final Map<Long, Probe> probes = new HashMap<>();
-    private KernelSymbols symbols;
+    private Plan plan;
     private long base, physical, runtime;
     private int lastCpu;
     private int pendingEntryMarkers;
@@ -71,12 +95,10 @@ final class WindowsKdSmpBootstrap {
 
     boolean online() { return online; }
 
-    void arm(long kernelBase, WindowsKdBootProfile.Build build) throws IOException {
-        base = kernelBase;
-        symbols = switch (build) {
-            case WINPE_6584 -> WINPE_6584;
-            case WINPE_9457 -> WINPE_9457;
-        };
+    void arm(long kernelBase, Plan plan) throws IOException {
+        if (plan == null) throw new IOException("Missing Windows SMP bootstrap plan");
+        this.base = kernelBase;
+        this.plan = plan;
         probe(Stop.CPU_ON);
         probe(Stop.PMU);
     }
@@ -97,16 +119,36 @@ final class WindowsKdSmpBootstrap {
         remove(pc, probe);
         switch (probe.stop()) {
             case PMU -> {
-                long midr = x(registers, 10);
-                int counters = (int) ((x(registers, 8) >>> 11) & 31);
-                require(x(registers, 20) == 0 && ((midr == 0x410fd821L && counters == 31)
-                        || (midr == 0x410fd811L && counters == 20)), "BSP PMU");
-                if (counters == 31) probe(Stop.ALLOCATE_PMU);
+                long midr = x(registers, plan.pmuMidrReg());
+                long pmcr = x(registers, plan.pmuPmcrReg());
+                int cpu = (int) x(registers, plan.pmuCpuReg());
+                int counters = (int) ((pmcr >>> 11) & 31);
+                if (cpu != 0 || counters <= 0 || counters > 31) {
+                    // MT6899 / hypervisors hiding PMU counters report PMCR_EL0.N == 0
+                    // (or non-zero upper bits on w<cpu>). Skip the >20 counter cap safely
+                    // instead of aborting Windows SMP bootstrap.
+                    android.util.Log.w("UAVF-Windows-Setup",
+                            "BSP PMU fallback (skipping counter cap): cpu=" + cpu
+                            + " midr=0x" + Long.toHexString(midr)
+                            + " pmcr=0x" + Long.toHexString(pmcr)
+                            + " counters=" + counters);
+                } else {
+                    android.util.Log.i("UAVF-Windows-Setup", "BSP PMU midr=0x"
+                            + Long.toHexString(midr) + " counters=" + counters);
+                    if (counters > 20) probe(Stop.ALLOCATE_PMU);
+                }
             }
             case ALLOCATE_PMU -> {
-                require(x(registers, 20) == 0 && x(registers, 0) == 31
-                        && x(registers, 19) == 31, "BSP counter allocation");
-                kd.restoreContext(registers.putLong(8, 20));
+                long requested = x(registers, 0) & 0xffffffffL;
+                int cpu = (int) x(registers, plan.pmuCpuReg());
+                long cnt = x(registers, plan.pmuCntReg()) & 0xffffffffL;
+                if (cpu == 0 && requested > 20 && requested <= 31 && cnt == requested) {
+                    kd.restoreContext(registers.putLong(8, 20));
+                } else {
+                    android.util.Log.w("UAVF-Windows-Setup",
+                            "Skipping BSP PMU counter cap: cpu=" + cpu
+                            + " requested=" + requested + " cnt=" + cnt);
+                }
             }
             case CPU_ON -> redirectCpuOn(registers);
             case NEXT_CPU -> {
@@ -133,8 +175,8 @@ final class WindowsKdSmpBootstrap {
             case TIME_IPI -> configureIpi(registers);
             case TIME_IPI_RETURN -> ipiReturned = true;
             case START_RETURN -> {
-                require(ipiReturned && readInt(base + symbols.numberProcessors()) == 8
-                        && readInt(base + symbols.barrierWait()) == 0, "eight Windows processors online");
+                require(ipiReturned && readInt(base + plan.numberProcessors()) == 8
+                        && readInt(base + plan.barrierWait()) == 0, "eight Windows processors online");
                 for (int pending = pendingEntryMarkers; pending != 0; pending &= pending - 1) {
                     int cpu = Integer.numberOfTrailingZeros(pending);
                     require(readLong(runtime + cpu * PAGE + 48) == 1, "entry marker for CPU " + cpu);
@@ -153,7 +195,7 @@ final class WindowsKdSmpBootstrap {
                     + Long.toUnsignedString(candidate, 16)
                     + " pc=0x" + Long.toUnsignedString(pc, 16)
                     + " virtual=0x" + Long.toUnsignedString(mapped, 16)
-                    + " kernelArmed=" + (symbols != null));
+                    + " kernelArmed=" + (plan != null));
             require(false, "EFI runtime callback physical allocation");
         }
         require(pc == candidate + 308, "EFI runtime callback instruction");
@@ -173,9 +215,9 @@ final class WindowsKdSmpBootstrap {
         long entry = x(registers, 2), context = x(registers, 3);
         int cpu = lastCpu + 1;
         require(runtime != 0 && cpu <= 7 && cpuOnContext == null && x(registers, 0) == 0xc4000003L
-                && x(registers, 1) == cpu && x(registers, 15) == base + symbols.psciHvcHandler()
+                && x(registers, 1) == cpu && x(registers, 15) == base + plan.psciHvcHandler()
                 && entry >= 0x80000000L && entry < 0x180000000L && (entry & 3) == 0
-                && (cpu == 1 ? context == 0x8000c000L : context >= 0x80000000L && context < 0x180000000L),
+                && context >= 0x80000000L && context < 0x180000000L && (context & 0xfffL) == 0,
                 "CPU_ON operands");
         long offset = cpu * PAGE;
         var template = littleEndian(new byte[64]);
@@ -205,12 +247,12 @@ final class WindowsKdSmpBootstrap {
     }
 
     private void configureIpi(ByteBuffer registers) throws IOException {
-        require(lastCpu == 7 && x(registers, 0) == base + symbols.calibrateTime()
+        require(lastCpu == 7 && x(registers, 0) == base + plan.calibrateTime()
                 && x(registers, 1) == registers.getLong(SP), "native time IPI");
-        expect(base + symbols.ipiCheck(), "09f540b9c9002836");
-        expect(base + symbols.ipiSetup().rva(), symbols.ipiSetup().bytes());
-        expect(base + symbols.gicRegistration().rva(), symbols.gicRegistration().bytes());
-        long controller = readLong(base + symbols.interruptController()), gic = readLong(base + symbols.gic());
+        expect(base + plan.ipiCheck(), "09f540b9c9002836");
+        expect(base + plan.ipiSetup().rva(), plan.ipiSetup().bytes());
+        expect(base + plan.gicRegistration().rva(), plan.gicRegistration().bytes());
+        long controller = readLong(base + plan.interruptController()), gic = readLong(base + plan.gic());
         require(kernelAddress(controller, 8) && kernelAddress(gic, 8)
                 && readInt(controller + 0xf4) == 0x82b, "GIC capability");
         var metadata = littleEndian(kd.read(gic, 0x90 + 8 * 0x48));
@@ -230,7 +272,7 @@ final class WindowsKdSmpBootstrap {
     }
 
     private void probe(Stop stop) throws IOException {
-        Instruction instruction = symbols == WINPE_9457 ? stop.winpe9457 : stop.winpe6584;
+        Instruction instruction = plan.instructionFor(stop);
         long address = base + instruction.rva();
         byte[] original = HexFormat.of().parseHex(instruction.bytes());
         for (long other : probes.keySet()) require(Math.abs(other - address) >= 32, "breakpoint overlap");
@@ -241,7 +283,7 @@ final class WindowsKdSmpBootstrap {
     private void remove(long pc, Probe probe) throws IOException {
         int status = kd.removeBreakpoint(probe.handle());
         require(status == 0 || (status == 0xc0000001
-                && readInt(base + symbols.breakpointTable() + (probe.handle() - 1) * 40 + 32) == 0), "breakpoint removal");
+                && readInt(base + plan.breakpointTable() + (probe.handle() - 1) * 40 + 32) == 0), "breakpoint removal");
         require(Arrays.equals(kd.read(pc, 4), probe.original()), "restored instruction");
     }
 

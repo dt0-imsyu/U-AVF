@@ -79,6 +79,14 @@ final class AvfGuest {
         vm.getClass().getMethod("stop").invoke(vm);
     }
 
+    static void close(Object vm) {
+        if (vm == null) return;
+        try {
+            if (vm instanceof AutoCloseable c) c.close();
+            else vm.getClass().getMethod("close").invoke(vm);
+        } catch (Throwable ignored) {}
+    }
+
     static void observe(Object vm, Executor executor, Consumer<String> stopped, Consumer<String> error) throws Exception {
         Class<?> callback = Class.forName(FRAMEWORK + "VirtualMachineCallback");
         Object listener = Proxy.newProxyInstance(callback.getClassLoader(), new Class<?>[]{callback},

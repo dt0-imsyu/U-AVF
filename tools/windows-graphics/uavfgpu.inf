@@ -1,0 +1,102 @@
+;
+; uavfgpu.inf - U-AVF 1.3 WDDM 2.2 Hardware Graphics Adapter for Windows ARM64
+; Binds to ACPI\UAV0001 (enumerated by U-AVF ACPI SSDT without modifying crosvm).
+; Kernel driver: uavfgpu.sys (ARM64 WDDM 2.2, BSD-3).
+; User-mode D3D10/11: uavfgpu_umd.dll (Triton DDI, MIT) + dxvk_d3d11.dll/dxvk_dxgi.dll (zlib).
+; User-mode Vulkan 1.4: vulkan_malibridge.dll + uavf_malibridge_icd.json (MaliBridge, GPL-3.0-or-later).
+; Session-0 Relay: uavf-vkb-relay.exe (vsock 4057 <-> 127.0.0.1:4058).
+;
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%UAVF%
+DriverVer=12/07/2026,1.3.0.11
+CatalogFile=uavfgpu.cat
+PnpLockdown=1
+
+[DestinationDirs]
+UavfGpu_Files.Driver = 13
+UavfGpu_Files.Usermode = 13
+
+[SourceDisksNames]
+1 = %DiskId1%,,,""
+
+[SourceDisksFiles]
+uavfgpu.sys = 1,,
+uavfgpu_umd.dll = 1,,
+dxvk_d3d11.dll = 1,,
+dxvk_dxgi.dll = 1,,
+vulkan-1.dll = 1,,
+vulkan_malibridge.dll = 1,,
+uavf_malibridge_icd.json = 1,,
+uavf-vkb-relay.exe = 1,,
+
+[Manufacturer]
+%UAVF%=UAVF,NTARM64.10.0...16299
+
+[UAVF.NTARM64.10.0...16299]
+%UavfGpu.DeviceDesc% = UavfGpu_Inst, ACPI\UAV0001
+
+[UavfGpu_Files.Driver]
+uavfgpu.sys,,,2
+
+[UavfGpu_Files.Usermode]
+uavfgpu_umd.dll,,,0
+dxvk_d3d11.dll,,,0
+dxvk_dxgi.dll,,,0
+vulkan-1.dll,,,0
+vulkan_malibridge.dll,,,0
+uavf_malibridge_icd.json,,,0
+uavf-vkb-relay.exe,,,0
+
+[UavfGpu_Inst]
+Include=msdv.inf
+FeatureScore=F9
+CopyFiles=UavfGpu_Files.Driver, UavfGpu_Files.Usermode
+AddReg=UavfGpu_DeviceSettings
+
+[UavfGpu_Inst.Services]
+AddService = uavfgpu,0x00000002,UavfGpu_Service_Inst
+AddService = UAVFMaliBridgeRelay,0x00000800,UavfGpu_Relay_Inst
+
+[UavfGpu_Service_Inst]
+DisplayName = %UavfGpu.ServiceDesc%
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_DEMAND_START%
+ErrorControl = %SERVICE_ERROR_IGNORE%
+ServiceBinary = %13%\uavfgpu.sys
+AddReg = UavfGpu_Service_AddReg
+
+[UavfGpu_Service_AddReg]
+HKR,"Parameters","DebugLevel",%REG_DWORD%,4
+
+[UavfGpu_Relay_Inst]
+DisplayName = %UavfGpu.RelayDesc%
+ServiceType = %SERVICE_WIN32_OWN_PROCESS%
+StartType = %SERVICE_AUTO_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %13%\uavf-vkb-relay.exe --service
+
+[UavfGpu_DeviceSettings]
+HKR,, HWCursor,          %REG_DWORD%, 1
+HKR,, FlexResolution,    %REG_DWORD%, 1
+HKR,, UsePhysicalMemory, %REG_DWORD%, 0
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, "<>",%13%\uavfgpu_umd.dll,%13%\uavfgpu_umd.dll,%13%\uavfgpu_umd.dll
+HKR,, VulkanDriverName,   %REG_SZ%,       %13%\uavf_malibridge_icd.json
+
+[Strings]
+UAVF = "U-AVF Project"
+DiskId1 = "U-AVF MaliBridge ARM64 Graphics Driver Disk"
+UavfGpu.DeviceDesc = "U-AVF MaliBridge WDDM 2.2 Graphics Adapter"
+UavfGpu.ServiceDesc = "U-AVF MaliBridge WDDM 2.2 Kernel Driver"
+UavfGpu.RelayDesc = "U-AVF MaliBridge AVF Vsock Relay"
+REG_DWORD = 0x00010001
+REG_SZ = 0x00000000
+REG_MULTI_SZ = 0x00010000
+SERVICE_KERNEL_DRIVER = 1
+SERVICE_WIN32_OWN_PROCESS = 0x10
+SERVICE_AUTO_START = 2
+SERVICE_DEMAND_START = 3
+SERVICE_ERROR_IGNORE = 0
+SERVICE_ERROR_NORMAL = 1

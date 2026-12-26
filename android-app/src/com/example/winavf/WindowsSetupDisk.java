@@ -46,6 +46,9 @@ final class WindowsSetupDisk {
     private static final String BOOT_EFI_SHA = "893B7859B6E27598B8392F5EC9A9FB33C948FCAF4EF1918F28072ED5AB402E8B";
     private static final String NATIVE_DISPLAY_EFI_SHA = "688299BB5CA7DD8DE60D69EA03D3049D946CB57BE6CAA6F0BE3CFEA11E6B4957";
     private static final String SMP_DISPLAY_EFI_SHA = "359DED6E811F23B011566938B6F3CC8A01DF480D5E8225A320FEFE357CD98E3A";
+    private static final String SMP_FDT_PCI_EFI_SHA = WindowsIsoBootRuntime.EFI_SHA;
+    static final String SMP_FDT_WDDM_EFI_SHA = "9CF35CD89267CE3A6D318F8E491CB96E8B1D641554E249F6EBC8914F6F68F054";
+    static final String SMP_FDT_WDDM_PPTT_EFI_SHA = "4238224C9604CB40C24CDCEF6C8ABFDA4814E1D5ECE800B6452249C2A42DD9FB";
     private static final String BOOT_WIM_SHA = "A90BA45CC1404CF18FE2F10CE195E565B8F70E45416583F2F25F3EF4391BEF15";
     private static final String[] INSTALL_TOOLS = {
             "INSTALL.CMD", "BASE.CMD", "BOOTPREP.CMD", "FIRSTBOT.CMD", "DISPLAY.CMD"
@@ -110,6 +113,7 @@ final class WindowsSetupDisk {
     }
 
     static Path workspace(Context context) {
+        WindowsKdBootProfile.setCacheDir(context.getNoBackupFilesDir());
         return context.getFilesDir().toPath().resolve("windows-25h2-setup.raw");
     }
 
@@ -190,7 +194,7 @@ final class WindowsSetupDisk {
         if (staging.toFile().getUsableSpace() < RESERVE_BYTES + BOOT_STAGING_BYTES * 2) {
             throw new IOException("Not enough space for the temporary Windows recovery disk.");
         }
-        var boot = WindowsIsoBootRuntime.prepare(context, iso, Files.createDirectory(staging.resolve("boot")));
+        var boot = WindowsIsoBootRuntime.prepareRecovery(context, iso, Files.createDirectory(staging.resolve("boot")));
         Path repair = staging.resolve("RECOVER.CMD");
         try (var input = context.getAssets().open("windows-setup/RECOVER.CMD")) {
             Files.copy(input, repair);
@@ -285,7 +289,10 @@ final class WindowsSetupDisk {
         try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(disk.toFile(),
                 ParcelFileDescriptor.MODE_READ_ONLY)) {
             String[] hashes = auditBootFiles(descriptor, ESP_OFFSET, MEDIA_BYTES - ESP_OFFSET - 33 * SECTOR);
-            boolean smp = SMP_DISPLAY_EFI_SHA.equals(hashes[0]);
+            boolean fdt = SMP_FDT_PCI_EFI_SHA.equals(hashes[0])
+                    || SMP_FDT_WDDM_EFI_SHA.equals(hashes[0])
+                    || SMP_FDT_WDDM_PPTT_EFI_SHA.equals(hashes[0]);
+            boolean smp = SMP_DISPLAY_EFI_SHA.equals(hashes[0]) || fdt;
             boolean fromIso = smp && hashes[1].equals(context.getSharedPreferences(
                     "windows_setup_provenance", Context.MODE_PRIVATE).getString(GENERATED_BOOT_HASH, ""));
             boolean guidedBoot = fromIso || guided != null && guided.bootWimSha.equals(hashes[1]);

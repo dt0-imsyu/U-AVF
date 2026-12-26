@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Isolated UVF1/4055 proof. Never changes the normal WAVF receiver/VM disk. */
 final class EncodedDisplayProbe {
+    long renderedFrames() { return rendered.get(); }
     private final Activity activity;
     private final Object vm;
     private final Runnable restoreFallback;
@@ -54,7 +55,6 @@ final class EncodedDisplayProbe {
     private volatile ParcelFileDescriptor fd;
     private volatile MediaCodec codec;
     private Dialog dialog;
-    private TextView status;
     private Thread outputThread;
     private PrintWriter report;
     private long lastTime, lastReceived, lastDecoded, lastRendered, lastBytes;
@@ -62,9 +62,12 @@ final class EncodedDisplayProbe {
     private boolean fallbackRestored;
     private volatile boolean sessionStreamEnded;
     private volatile boolean streamConnected;
+    private volatile int captureGeneration;
+    int captureGeneration(){return hasActiveDesktopFrame()?captureGeneration:0;}
     boolean retryableSessionEnd() { return sessionStreamEnded; }
     boolean streamConnected() { return streamConnected; }
     boolean hasDesktopFrame() { return firstFrame; }
+    boolean hasActiveDesktopFrame() { return firstFrame && !stopping; }
     /*
      * How long the guest may hold an accepted display socket open without
      * sending a single frame. A restarted guest can accept the vsock connection
@@ -99,6 +102,12 @@ final class EncodedDisplayProbe {
     private Runnable desktopReady;
     private boolean frameValidationPending;
     private long lastValidationMs;
+    private void markFirstDesktopFrame() {
+        if (!embedded || firstFrame || disposed || stopping || embeddedSurface == null
+                || !embeddedSurface.getHolder().getSurface().isValid()) return;
+        firstFrame = true;
+        desktopReady.run();
+    }
     /** One small readback during startup only, never a per-frame production copy. */
     private void validateFirstDesktopFrame() {
         if (!embedded || firstFrame || frameValidationPending || disposed || stopping || embeddedSurface==null) return;
@@ -116,7 +125,7 @@ final class EncodedDisplayProbe {
                     nonBlack=lit>=8;
                 }
                 sample.recycle();
-                if(nonBlack && !firstFrame) {firstFrame=true;desktopReady.run();}
+                if(nonBlack) markFirstDesktopFrame();
             },main);
         } catch (RuntimeException failure) {sample.recycle();frameValidationPending=false;}
     }
@@ -148,7 +157,6 @@ final class EncodedDisplayProbe {
             Runnable surfaceRecreated) {
         this.embedded=true; this.inputReady=inputReady; this.desktopReady=desktopReady;
         this.embeddedSurface=surface; this.recreateSurface=surfaceRecreated;
-        status=new TextView(activity); // Metrics stay in diagnostics, not over the desktop.
         lastTime=SystemClock.elapsedRealtimeNanos();
         main.postDelayed(metrics,1000);
         embeddedCallback=new SurfaceHolder.Callback() {
@@ -223,17 +231,9 @@ final class EncodedDisplayProbe {
         layout.setBackgroundColor(Color.BLACK);
         SurfaceView surface = new SurfaceView(activity);
         layout.addView(surface, new FrameLayout.LayoutParams(-1, -1));
-        status = new TextView(activity);
-        status.setTextColor(Color.WHITE); status.setBackgroundColor(0x99000000);
-        status.setText("H.264 Surface proof — port 4055");
-        FrameLayout.LayoutParams textParams = new FrameLayout.LayoutParams(-2, -2);
-        textParams.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.LEFT;
-        layout.addView(status, textParams);
-        Button exit = new Button(activity); exit.setText("Return to normal display");
-        FrameLayout.LayoutParams exitParams = new FrameLayout.LayoutParams(-2, -2);
-        exitParams.gravity = android.view.Gravity.TOP | android.view.Gravity.RIGHT;
-        layout.addView(exit, exitParams);
-        exit.setOnClickListener(v -> dialog.dismiss());
+        androidx.compose.ui.platform.ComposeView overlay = new androidx.compose.ui.platform.ComposeView(activity);
+        com.example.winavf.compose.EncodedProbeOverlayKt.installEncodedProbeOverlay(overlay, () -> dialog.dismiss());
+        layout.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
         dialog.setContentView(layout);
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         android.view.Display display = activity.getDisplay();
@@ -277,7 +277,7 @@ final class EncodedDisplayProbe {
                 "H264 Surface %dx%d codec=%s receive=%.2f decode=%.2f rendered_callback=%.2f Mbps=%.2f pending=%d receive_to_render_ms=%.2f total=%d/%d/%d",
                 streamWidth,streamHeight,codecName, (r-lastReceived)/seconds, (d-lastDecoded)/seconds, count/seconds,
                 (b-lastBytes)*8/seconds/1e6, arrival.size(), count==0?0:receiveRenderNs.getAndSet(0)/1e6/count, r,d,p);
-            status.setText(line);
+            com.example.winavf.compose.EncodedProbeOverlayState.INSTANCE.setStatus(line);
             synchronized (EncodedDisplayProbe.this) { if (report != null) { report.println(line); report.flush(); } }
             android.util.Log.i("UAVF-H264", line);
             /*
@@ -297,6 +297,7 @@ final class EncodedDisplayProbe {
     };
 
     private void receive(SurfaceHolder holder) {
+        captureGeneration=0;
         try {
             synchronized (this) {
                 report = new PrintWriter(new FileOutputStream(new File(activity.getExternalFilesDir(null), "encoded-display-report.txt")));
@@ -361,6 +362,8 @@ final class EncodedDisplayProbe {
                             if(negotiatedSize)response.putInt(SIZE_EXTENSION)
                                     .putShort((short)requestedWidth).putShort((short)requestedHeight);
                             output.write(response.array());
+                            captureGeneration=embedded && acceptNativeWindowsMode
+                                    && h.getInt(36)==0x31424841 ? gen : 0;
                             if(embedded) inputReady.accept(output);
                         }
                         catch(java.io.IOException e) { throw e; }
@@ -373,8 +376,8 @@ final class EncodedDisplayProbe {
                         synchronized(this) { report.println("FIXED_WINDOW start_ns="+windowStart+" end_ns="+windowEnd); report.flush(); }
                         continue;
                     }
-                    boolean nativeUbuntuSize = negotiatedSize && w == 1024 && height == 768;
-                    if(generation==-1 && type==2 && (WorkspaceConfig.supportsDisplay(w,height) || nativeUbuntuSize)
+                    boolean nativeDesktopSize = (negotiatedSize || acceptNativeWindowsMode) && w == 1024 && height == 768;
+                    if(generation==-1 && type==2 && (WorkspaceConfig.supportsDisplay(w,height) || nativeDesktopSize)
                             && (negotiatedSize || acceptNativeWindowsMode)) {
                         streamWidth=w;
                         streamHeight=height;
@@ -401,7 +404,13 @@ final class EncodedDisplayProbe {
                             Long at=arrival.remove(presentationTimeUs);
                             if(at!=null) receiveRenderNs.addAndGet(Math.max(0,nanoTime-at));
                             rendered.incrementAndGet();
-                            validateFirstDesktopFrame();
+                            if (acceptNativeWindowsMode) {
+                                // Winlogon can legitimately render a black frame before responding to input.
+                                // Require a callback for an actual access unit from this surface and decoder.
+                                if (c == codec && at != null) markFirstDesktopFrame();
+                            } else {
+                                validateFirstDesktopFrame();
+                            }
                             // Vendor callback timestamp may not use Android's
                             // monotonic domain. Count callback delivery separately.
                             if(inWindow(System.nanoTime())) windowRendered.incrementAndGet();
@@ -445,7 +454,7 @@ final class EncodedDisplayProbe {
             synchronized(this) { if(report!=null) { report.println("ERROR="+e); report.flush(); } }
             if (!stopping) {
                 android.util.Log.e("UAVF-H264","encoded probe",e);
-                main.post(()->status.setText("Encoded probe ended: "+e));
+                main.post(() -> com.example.winavf.compose.EncodedProbeOverlayState.INSTANCE.setStatus("Encoded probe ended: " + e));
             }
         } finally {
             stop();

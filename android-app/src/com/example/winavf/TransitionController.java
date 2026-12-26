@@ -102,7 +102,9 @@ final class TransitionController {
         }
         activity.runOnUiThread(() -> {
             if (destroyed) return;
-            if (view == null) {
+            // The Compose UI renders the boot, shutdown and error transitions
+            // itself; the legacy Java overlay would otherwise sit on top of it.
+            if (view == null && OpenAvfHost.active() == null) {
                 view = createView();
                 activity.addContentView(view, new FrameLayout.LayoutParams(-1, -1));
             }

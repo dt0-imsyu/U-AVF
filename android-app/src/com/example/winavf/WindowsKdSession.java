@@ -25,7 +25,7 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
     private static final int FILE_OPEN = 0x3430;
     private static final int FILE_NOT_FOUND = 0xc000000f;
     private static final int DBG_CONTINUE = 0x10002;
-    private static final int PINNED_BUILD = 26100;
+    private static final int MIN_BUILD = 26100;
     // The retained loader capture needed up to six explicit retransmissions.
     private static final int RETRY_LIMIT = 8;
 
@@ -96,6 +96,11 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
                 resume();
                 continue;
             }
+            if (patched && state.getInt(0) == EXCEPTION
+                    && state.getInt(32) == 0x80000003 && resumeKernelDbgBreak(pc)) {
+                resume();
+                continue;
+            }
             if (state.getInt(0) != LOAD_SYMBOLS)
                 throw new IOException("Unexpected Windows KD stop 0x" + Integer.toHexString(state.getInt(0))
                         + " cpu=" + processor + " pc=0x" + Long.toUnsignedString(pc, 16)
@@ -114,19 +119,26 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
                 lastBootModuleName = bootModuleName(packet.body(), state.getInt(32));
             }
             if (smp != null && !patched && !kernelStop && state.get(64) == 0
-                    && state.getInt(32) == 12 && state.getInt(60) == 0x333000
+                    && state.getInt(32) == 12 && state.getInt(60) >= 0x200000 && state.getInt(60) <= 0x600000
                     && Arrays.equals(Arrays.copyOfRange(packet.body(), packet.body().length - 12,
                             packet.body().length), "winload.efi\0".getBytes(StandardCharsets.US_ASCII))) {
                 loaderBase = state.getLong(40);
             }
             if (!patched && kernelStop) {
                 long base = verifyKernelStop(state, packet.body());
-                WindowsKdBootProfile.Build build = WindowsKdBootProfile.apply(this, base, pc);
-                if (smp != null) smp.arm(base, build);
+                WindowsKdBootProfile.Resolved resolved = WindowsKdBootProfile.apply(this, base, pc, smp != null);
+                android.util.Log.i("UAVF-KD", resolved.summary());
+                if (smp != null) smp.arm(base, resolved.smpPlan());
                 resume();
                 patched = true;
                 kernelResumed.run();
             } else {
+                if (patched && state.get(64) == 0) {
+                    String raw = new String(packet.body(), StandardCharsets.US_ASCII).toLowerCase(Locale.ROOT);
+                    if (raw.contains("uavfgpu.sys")) {
+                        maybeSkipLegacyUavfGpu(state.getLong(40));
+                    }
+                }
                 resume();
             }
         }
@@ -143,14 +155,47 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
 
     private boolean resumeLoaderBreak(long pc) throws IOException {
         if (loaderBreakHandled || loaderBase < 0x80000000L || loaderBase >= 0x100000000L
-                || (loaderBase & 4095) != 0 || pc != loaderBase + 0x1a6198) return false;
-        byte[] expected = HexFormat.of().parseHex("00003ed4fd7bc1a8f76342a9f55b41a9");
-        if (!Arrays.equals(read(pc, expected.length), expected)) return false;
+                || (loaderBase & 4095) != 0) return false;
+        long size = lastBootModuleSize > 0 ? lastBootModuleSize : 0x400000L;
+        if (pc < loaderBase || pc >= loaderBase + size || (pc & 3) != 0) return false;
+        byte[] brk = HexFormat.of().parseHex("00003ed4");
+        if (!Arrays.equals(read(pc, brk.length), brk)) return false;
         ByteBuffer context = context();
         if (context.getLong(264) != pc || (context.getInt(4) & 15) != 5) return false;
         restoreContext(context.putLong(264, pc + 4));
         loaderBreakHandled = true;
         return true;
+    }
+
+    private boolean resumeKernelDbgBreak(long pc) throws IOException {
+        if ((pc >>> 48) != 0xffffL || (pc & 3) != 0) return false;
+        byte[] insn = read(pc, 4);
+        byte[] brk0 = HexFormat.of().parseHex("00003ed4");
+        byte[] brk1 = HexFormat.of().parseHex("20003ed4");
+        if (!Arrays.equals(insn, brk0) && !Arrays.equals(insn, brk1)) return false;
+        ByteBuffer context = context();
+        if (context.getLong(264) != pc) return false;
+        restoreContext(context.putLong(264, pc + 4));
+        android.util.Log.i("UAVF-KD", "Resumed kernel DbgBreak pc=0x" + Long.toUnsignedString(pc, 16));
+        return true;
+    }
+
+    private void maybeSkipLegacyUavfGpu(long base) {
+        try {
+            if ((base >>> 48) != 0xffffL) return;
+            int pe = littleEndian(read(base + 0x3cL, 4)).getInt(0);
+            if (pe < 0x40 || pe > 0x1000) return;
+            int ts = littleEndian(read(base + pe + 8L, 4)).getInt(0);
+            int ep = littleEndian(read(base + pe + 40L, 4)).getInt(0);
+            android.util.Log.i("UAVF-KD", String.format(Locale.ROOT,
+                    "uavfgpu.sys loaded base=0x%x ts=0x%08x ep=0x%x", base, ts, ep));
+            if (Integer.compareUnsigned(ts, 0x6b15c7b7) < 0 && ep > 0 && ep < 0x100000) {
+                write(base + Integer.toUnsignedLong(ep), HexFormat.of().parseHex("0000985200040011c0035fd6"));
+                android.util.Log.i("UAVF-KD", "Skipped legacy uavfgpu.sys (< 0x6b15c7b7) for clean boot recovery");
+            }
+        } catch (IOException error) {
+            android.util.Log.w("UAVF-KD", "Could not inspect uavfgpu.sys", error);
+        }
     }
 
     private long verifyKernelStop(ByteBuffer state, byte[] bytes) throws IOException {
@@ -165,7 +210,7 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
         }
         ByteBuffer version = rpc(GET_VERSION, 0, 0, null);
         long base = version.getLong(32);
-        if (base != state.getLong(40) || Short.toUnsignedInt(version.getShort(18)) != PINNED_BUILD
+        if (base != state.getLong(40) || Short.toUnsignedInt(version.getShort(18)) < MIN_BUILD
                 || Short.toUnsignedInt(version.getShort(24)) != 0xaa64) {
             throw new IOException("Unexpected Windows KD version or kernel base");
         }

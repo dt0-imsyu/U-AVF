@@ -34,15 +34,20 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
     private final Object channelLock=new Object();
     private final Activity activity;
     private final Object vm;
-    private final int refreshHz;
+    private volatile int refreshHz;
     private final Consumer<OutputStream> inputReady;
     private final Runnable desktopReady;
     private final Consumer<String> failure;
     private final BooleanSupplier viewportVisible;
+    private Runnable geometryChanged;
+    private long lastReportedPresent;
+    private java.util.function.LongConsumer presentListener;
+    void onConfirmedPresent(java.util.function.LongConsumer listener){presentListener=listener;}
     private final Handler main=new Handler(android.os.Looper.getMainLooper());
     private SurfaceView surface;
     private TextView fpsLabel;
     private int lastFps=-1;
+    int measuredFps() { return closed ? -1 : lastFps; }
     private int frameWidth=1920,frameHeight=1200;
     private int lastSurfaceWidth,lastSurfaceHeight;
     private IBinder renderer;
@@ -57,6 +62,7 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             Runnable desktopReady,Consumer<String> failure,BooleanSupplier viewportVisible){
         this.activity=activity;this.vm=vm;this.refreshHz=refreshHz;this.inputReady=inputReady;
         this.desktopReady=desktopReady;this.failure=failure;this.viewportVisible=viewportVisible;
+        if(inputReady==null)this.sessionReady=true;
     }
     void start(SurfaceView view){
         // The decoder binds its GPU resources to this presentation layer.
@@ -70,6 +76,7 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
     void setGuestSessionReady(boolean ready){main.post(()->{sessionReady=ready;notifyDesktop();});}
     int frameWidth(){return frameWidth;}
     int frameHeight(){return frameHeight;}
+    void onPresentedGeometryChanged(Runnable listener){geometryChanged=listener;}
     private void notifyDesktop(){
         if(closed||notified||!firstFrame||!sessionReady)return;
         notified=true;
@@ -117,7 +124,7 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             lastFps=fps;
             if(fps>=0)fpsLabel.setText(fps+" FPS");
         }
-        fpsLabel.setVisibility(fps>=0 && viewportVisible.getAsBoolean()?View.VISIBLE:View.GONE);
+        fpsLabel.setVisibility(OpenAvfHost.active()==null && fps>=0 && viewportVisible.getAsBoolean()?View.VISIBLE:View.GONE);
         main.postDelayed(this,250);
     }};
     private final ServiceConnection connection=new ServiceConnection(){
@@ -125,32 +132,41 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             if(closed)return;renderer=binder;
             new Thread(()->{
                 try{
-                    ParcelFileDescriptor channel=connect(4057,150000);
+                    ParcelFileDescriptor channel=connect(4057,inputReady==null?3600000:150000);
                     if(!ownChannel(channel,true))return;
                     Parcel data=Parcel.obtain(),reply=Parcel.obtain();
+                    final boolean adaptiveWindowsViewport = (inputReady == null);
                     try{
                         data.writeInterfaceToken(MavkDisplayService.INTERFACE);
                         data.writeLong(owner);
                         data.writeTypedObject(channel,0);
                         data.writeTypedObject(surface.getHolder().getSurface(),0);
                         data.writeInt(refreshHz);
+                        data.writeInt(adaptiveWindowsViewport ? 1 : 0);
                         if(!binder.transact(MavkDisplayService.START,data,reply,0))throw new java.io.IOException("Renderer transaction unavailable");
                         reply.readException();
                     }finally{data.recycle();reply.recycle();}
                     synchronized(channelLock){
                         if(!closed){
                             rendererStarted=true;
-                            pool=new MaliBridgeConnectionPool(MavkDisplayRuntime.this::connectLane,fd->relayLane(binder,fd),23);
+                            // The Windows pool owns the first socket and replenishes idle lanes on demand (up to 112).
+                            pool=new MaliBridgeConnectionPool(MavkDisplayRuntime.this::connectLane,
+                                    fd->relayLane(binder,fd),
+                                    adaptiveWindowsViewport ? MaliBridgeConnectionPool.WINDOWS_CHANNELS : 23,
+                                    adaptiveWindowsViewport ? channel : null);
+                            if(adaptiveWindowsViewport)graphics=null;
                             pool.start();
                         }
                     }
                     if(closed){stopRenderer(binder);return;}
                     main.post(checkFrame);
-                    ParcelFileDescriptor controls=connect(4052,20000);
-                    if(!ownChannel(controls,false))return;
-                    main.post(()->{
-                        if(!closed)inputReady.accept(new FileOutputStream(controls.getFileDescriptor()));
-                    });
+                    if(inputReady!=null){
+                        ParcelFileDescriptor controls=connect(4052,20000);
+                        if(!ownChannel(controls,false))return;
+                        main.post(()->{
+                            if(!closed)inputReady.accept(new FileOutputStream(controls.getFileDescriptor()));
+                        });
+                    }
                 }catch(Exception error){fail("Mavk connection: "+error.getClass().getSimpleName());}
             },"UAVF-Mavk-connect").start();
         }
@@ -192,20 +208,39 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
         }catch(Exception ignored){}
         finally{data.recycle();reply.recycle();}
     }
+    private void applySurfaceFrameRate(android.view.Surface target){
+        if(target==null||!target.isValid())return;
+        try{
+            target.setFrameRate((float)refreshHz,
+                    android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    android.view.Surface.CHANGE_FRAME_RATE_ALWAYS);
+        }catch(Throwable ignored){
+            try{target.setFrameRate((float)refreshHz,android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);}
+            catch(Throwable ignored2){}
+        }
+    }
+    void setRefreshHz(int hz){
+        this.refreshHz=hz>=90?120:60;
+        if(closed||surface==null)return;
+        SurfaceHolder holder=surface.getHolder();
+        if(holder!=null)applySurfaceFrameRate(holder.getSurface());
+    }
     @Override public void surfaceCreated(SurfaceHolder holder){
         if(closed)return;
         var frame=holder.getSurfaceFrame();
         if(frame!=null){lastSurfaceWidth=frame.width();lastSurfaceHeight=frame.height();}
-        holder.getSurface().setFrameRate(refreshHz,android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        applySurfaceFrameRate(holder.getSurface());
         if(bound){
             pushSurfaceUpdate(holder.getSurface());
             return;
         }
-        bound=activity.bindService(new Intent(activity,MavkDisplayService.class),connection,Context.BIND_AUTO_CREATE);
+        bound=activity.bindService(new Intent(activity,MavkDisplayService.class),connection,
+                Context.BIND_AUTO_CREATE|Context.BIND_IMPORTANT|Context.BIND_ABOVE_CLIENT);
         if(!bound)fail("Mavk renderer service unavailable");
     }
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){
         if(closed||!rendererStarted||width<=0||height<=0)return;
+        applySurfaceFrameRate(holder.getSurface());
         if(width==lastSurfaceWidth && height==lastSurfaceHeight)return;
         lastSurfaceWidth=width;lastSurfaceHeight=height;
         pushSurfaceUpdate(holder.getSurface());
@@ -215,12 +250,22 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
         lastSurfaceWidth=0;lastSurfaceHeight=0;
         pushSurfaceUpdate(null);
     }
+    void resumeSurface(){
+        if(closed||!rendererStarted||surface==null)return;
+        SurfaceHolder holder=surface.getHolder();
+        if(holder==null)return;
+        android.view.Surface current=holder.getSurface();
+        if(current!=null&&current.isValid()){
+            applySurfaceFrameRate(current);
+            pushSurfaceUpdate(current);
+        }
+    }
     // SurfaceControl children are not the SurfaceView BufferQueue: PixelCopy
     // of that queue cannot validate AHB presentation. Ask the shared presenter
     // for an actual signalled display fence instead. No pixels are copied.
     private final Runnable checkFrame=new Runnable(){public void run(){
-        if(closed||notified)return;
-        if(android.os.SystemClock.elapsedRealtime()-started>180000){fail("No completed Mavk frame");return;}
+        if(closed || (notified && geometryChanged==null))return;
+        if(!notified && inputReady!=null && android.os.SystemClock.elapsedRealtime()-started>180000){fail("No completed Mavk frame");return;}
         IBinder binder=renderer;if(binder==null)return;
         Parcel data=Parcel.obtain(),reply=Parcel.obtain();
         try{
@@ -232,16 +277,27 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             if(state==1){
                 long extent=reply.dataAvail()>=Long.BYTES?reply.readLong():0;
                 int width=(int)(extent>>>32),height=(int)extent;
-                if(width>=320 && height>=200 && width<=4096 && height<=4096){
+                if(width>=320 && height>=200 && width<=4096 && height<=4096 &&
+                        (width!=frameWidth || height!=frameHeight)){
                     frameWidth=width;
                     frameHeight=height;
                     android.util.Log.i("UAVF-Mavk","PRESENTED_EXTENT="+width+"x"+height);
+                    if(notified && geometryChanged!=null)geometryChanged.run();
                 }
-                firstFrame=true;notifyDesktop();if(notified)return;
+                firstFrame=true;notifyDesktop();
+                if(presentListener!=null) {
+                    long ns=reply.dataAvail()>=Long.BYTES?reply.readLong():0;
+                    if(ns>lastReportedPresent) {
+                        lastReportedPresent=ns;
+                    }
+                    if(lastReportedPresent>0) {
+                        presentListener.accept(System.nanoTime());
+                    }
+                }
             }
         }catch(Exception error){fail("Mavk renderer status failed");return;}
         finally{data.recycle();reply.recycle();}
-        if(!closed)main.postDelayed(this,200);
+        if(!closed && (!notified || geometryChanged!=null))main.postDelayed(this,notified?400:50);
     }};
     private void fail(String reason){main.post(()->{if(!closed){close();failure.accept(reason);}});}
     private static void closeChannel(ParcelFileDescriptor channel){
@@ -252,6 +308,7 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
     private int relayLane(IBinder binder,int fd){
         if(closed)return 0;
         ParcelFileDescriptor[] pipe=null;
+        boolean attached=false;
         ParcelFileDescriptor dup=null;
         Parcel data=Parcel.obtain(),reply=Parcel.obtain();
         try{
@@ -263,12 +320,16 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             data.writeTypedObject(pipe[1],0);
             if(!binder.transact(MavkDisplayService.ADD_LANE,data,reply,0))return 1;
             reply.readException();
+            attached=true;
         }catch(Throwable ignored){
             return 1;
         }finally{
             data.recycle();reply.recycle();
             if(dup!=null)try{dup.close();}catch(Exception ignored){}
-            if(pipe!=null)try{pipe[1].close();}catch(Exception ignored){}
+            if(pipe!=null){
+                try{pipe[1].close();}catch(java.io.IOException ignored){}
+                if(!attached)try{pipe[0].close();}catch(java.io.IOException ignored){}
+            }
         }
         try(var in=new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])){
             while(!closed && in.read()>=0){}
@@ -287,7 +348,7 @@ final class MavkDisplayRuntime implements AutoCloseable,SurfaceHolder.Callback {
             stop=rendererStarted;rendererStarted=false;
         }
         if(oldPool!=null)oldPool.close();
-        main.removeCallbacks(checkFrame);main.removeCallbacks(sampleFps);inputReady.accept(null);
+        main.removeCallbacks(checkFrame);main.removeCallbacks(sampleFps);if(inputReady!=null)inputReady.accept(null);
         if(fpsLabel!=null&&fpsLabel.getParent() instanceof FrameLayout parent)parent.removeView(fpsLabel);
         fpsLabel=null;
         if(surface!=null)surface.getHolder().removeCallback(this);

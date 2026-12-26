@@ -75,6 +75,7 @@ public final class RuntimeTransition {
                 event("systemd userspace","Serial systemd/service status",now);
             if(java.util.regex.Pattern.compile("(?m)^.*Reached target[^\\n]*network-online\\.target").matcher(value).find()) event("Network online target","Serial (not connectivity test)",now);
             if(java.util.regex.Pattern.compile("(?m)^.*Started[^\\n]*gdm\\.service").matcher(value).find()) event("GDM started","Serial",now);
+            if(value.contains("UAVF_SOFTWARE_XVNC=GNOME_SESSION_START") || value.contains("LV:MAVK_SESSION_OBSERVE=BEGIN")) event("Ubuntu session starting","Serial",now);
             if(value.contains("UAVF_GDM_SHARE=START")) event("GDM display sharing","Serial",now);
         } else {
             if(java.util.regex.Pattern.compile("(?m)^.*Stopping[^\\n]*(gdm\\.service|gnome)").matcher(value).find()) event("GNOME session ending","Serial",now);

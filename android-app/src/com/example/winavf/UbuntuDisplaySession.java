@@ -12,7 +12,7 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.SurfaceView;
-import android.widget.Toast;
+
 import com.example.winavf.runtime.RuntimeTransition;
 import com.example.winavf.runtime.VmLifecycle;
 import com.example.winavf.workspace.DisplaySettings;
@@ -205,8 +205,8 @@ final class UbuntuDisplaySession {
         String actual = width + "x" + height;
         if (firstFrame && !requested.equals(actual)) {
             Log.w("UAVF-H264", "Guest display size differs from requested size: " + requested + " -> " + actual);
-            Toast.makeText(activity, UiLanguage.format("Ubuntu передаёт %1$s. Запрошено %2$s.",
-                    actual.replace('x', '×'), requested.replace('x', '×')), Toast.LENGTH_LONG).show();
+            host.show(UiLanguage.format("Ubuntu передаёт %1$s. Запрошено %2$s.",
+                    actual.replace('x', '×'), requested.replace('x', '×')));
         }
     }
 
@@ -238,7 +238,7 @@ final class UbuntuDisplaySession {
             }, handoff ? Math.min(1000, encodedHandoffDeadline - now) : 1000);
         } else {
             Log.w("UAVF-H264", "Encoded display unavailable; switching to raw for this Ubuntu session");
-            Toast.makeText(activity, UiLanguage.text("Включён резервный вывод Ubuntu."), Toast.LENGTH_LONG).show();
+            host.show("Включён резервный вывод Ubuntu.");
             start(vm, true);
         }
     }

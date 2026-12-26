@@ -121,6 +121,13 @@ static int current_gic_layout(UINT64 mpidr,WG_GIC_LAYOUT *layout) {
 #endif
 static void fixsum(UINT8 *p,UINT32 n) { p[9]=0; UINT8 s=0; for(UINT32 i=0;i<n;i++)s+=p[i];p[9]=(UINT8)-s; }
 #if WINDOWS_CAM
+#ifdef WINDOWS_CPU_TOPOLOGY
+#include "windows-cpu-topology.h"
+#endif
+#ifdef WINDOWS_FDT_RANGES
+#include <Library/Compat125Fdt.h>
+#include "windows-cam-ranges.h"
+#endif
 static int install_cam_tables(void) {
   EFI_GUID guid=EFI_ACPI_TABLE_PROTOCOL_GUID; EFI_ACPI_TABLE_PROTOCOL *acpi=0;
   EFI_STATUS status=st->BootServices->LocateProtocol(&guid,0,(void**)&acpi);
@@ -139,11 +146,27 @@ static int install_cam_tables(void) {
   }
   UINTN aml_size=(UINTN)(cam_ssdt_end-cam_ssdt_begin),key=0;
   if(aml_size!=298||!same(cam_ssdt_begin,"SSDT",4)||!checksum((UINT8*)cam_ssdt_begin,(UINT32)aml_size))return 0;
+  const UINT8 *ssdt=cam_ssdt_begin;
+#ifdef WINDOWS_FDT_RANGES
+  EFI_GUID fdt_guid=FDT_CLIENT_PROTOCOL_GUID;
+  FDT_CLIENT_PROTOCOL *fdt=0;
+  C125_CONFIG config;
+  C125_MAP map;
+  UINT8 adjusted[298];
+  copy(adjusted,ssdt,aml_size);
+  status=st->BootServices->LocateProtocol(&fdt_guid,0,(void**)&fdt);
+  if(EFI_ERROR(status)||!fdt||EFI_ERROR(C125ReadHost(fdt,&config,&map))||
+     !cam_ranges(adjusted,aml_size,&config,&map)){
+    out("WG:PCI_FDT_RANGES=REJECTED\r\n");return 0;
+  }
+  ssdt=adjusted;
+  out("WG:PCI_FDT_RANGES=OK\r\n");
+#endif
   UINT8 mcfg[60]={0};copy(mcfg,"MCFG",4);mcfg[4]=60;mcfg[8]=1;
   copy(mcfg+10,"UAVF  ",6);copy(mcfg+16,"WCAM0001",8);mcfg[24]=1;
   copy(mcfg+28,"UAVF",4);mcfg[32]=1;mcfg[47]=0x2e;fixsum(mcfg,60);
   status=acpi->InstallAcpiTable(acpi,mcfg,60,&key);if(EFI_ERROR(status))return 0;
-  status=acpi->InstallAcpiTable(acpi,(void*)cam_ssdt_begin,aml_size,&key);if(EFI_ERROR(status))return 0;
+  status=acpi->InstallAcpiTable(acpi,(void*)ssdt,aml_size,&key);if(EFI_ERROR(status))return 0;
 #ifdef WINDOWS_WDDM_PNP
   UINTN wddm_size=(UINTN)(wddm_ssdt_end-wddm_ssdt_begin);
   if(wddm_size<36||wddm_size>4096||!same(wddm_ssdt_begin,"SSDT",4)||
@@ -338,6 +361,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image,EFI_SYSTEM_TABLE *system) {
   if(!tables()){out("WG:TABLE=FAIL\r\n");return EFI_ABORTED;}
 #if WINDOWS_CAM
   if(!install_cam_tables()){out("WG:CAM_TABLE=FAIL\r\n");return EFI_ABORTED;}
+#ifdef WINDOWS_CPU_TOPOLOGY
+  install_cpu_topology();
+#endif
 #endif
 #if NO_RAW_DIAG
   if(!disable_raw_diagnostic())return EFI_ABORTED;

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$ExperimentalEightCodec,[switch]$ExperimentalX264,[switch]$DxgiLateRelease,[switch]$NativeCaptureWorkload,[switch]$OverlappedCapture,[switch]$GdiOnlyCapture,[switch]$CaptureCpuAudit,[switch]$StagingReadback,[switch]$AsyncStaging,[switch]$HighResPoll,[switch]$FramePacingFix,[switch]$SharedPrimaryAudit,[switch]$WgcSourceProbe,[switch]$IddPipeCapture,[switch]$IddDesktopLifecycle,[ValidatePattern('^[0-9a-fA-F]{64}$')][string]$IddDriverSha)
+param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$ExperimentalEightCodec,[switch]$ExperimentalX264,[switch]$DxgiLateRelease,[switch]$NativeCaptureWorkload,[switch]$OverlappedCapture,[switch]$GdiOnlyCapture,[switch]$CaptureCpuAudit,[switch]$StagingReadback,[switch]$AsyncStaging,[switch]$HighResPoll,[switch]$FramePacingFix,[switch]$SharedPrimaryAudit,[switch]$WgcSourceProbe,[switch]$IddPipeCapture,[switch]$IddDesktopLifecycle,[ValidatePattern('^[0-9a-fA-F]{64}$')][string]$IddDriverSha,[switch]$FrameContentAudit,[switch]$QaCaptureLease)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 . "$PSScriptRoot/windows-build-output.ps1"
@@ -40,7 +40,14 @@ if($IddPipeCapture) {
 if($WgcSourceProbe){$extra+=@('-DUAVF_WGC_SOURCE_PROBE=1','-isystem','C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\winrt','-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-lruntimeobject','-luuid')}
 if($NativeCaptureWorkload){$extra+=@('-DUAVF_NATIVE_CAPTURE_WORKLOAD=1')}
 if($OverlappedCapture){$extra+=@('-DUAVF_OVERLAPPED_CAPTURE=1')}
+if($QaCaptureLease){
+    if(!$GdiOnlyCapture -or $ExperimentalX264 -or $ExperimentalEightCodec -or $IddPipeCapture -or $OverlappedCapture){
+        throw 'QA capture lease requires the standalone GDI / OpenH264 producer'
+    }
+    $extra+=@('-DUAVF_QA_CAPTURE_LEASE=1')
+}
 if($GdiOnlyCapture){$extra+=@('-DUAVF_GDI_ONLY_CAPTURE=1')}
+if($FrameContentAudit){$extra+=@('-DUAVF_FRAME_CONTENT_AUDIT=1')}
 if($CaptureCpuAudit){
     if(($OverlappedCapture -and !$FramePacingFix) -or $GdiOnlyCapture -or $DxgiLateRelease){throw 'Overlap audit requires frame pacing fix and isolated snapshot ownership'}
     $extra+=@('-DUAVF_CAPTURE_CPU_AUDIT=1','-ldwmapi')

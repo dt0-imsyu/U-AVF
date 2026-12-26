@@ -1,0 +1,231 @@
+package com.example.winavf.compose
+
+enum class OsKind { WINDOWS, UBUNTU }
+
+enum class AppView { HOME, SESSION, WS_SETTINGS, LIVE, COMPONENTS, DIAGNOSTICS, APP_SETTINGS, CREATE, INSTALLER }
+
+data class Stage(val nameRu: String, val nameEn: String, val titleRu: String, val titleEn: String, val detailRu: String, val detailEn: String, val end: Int)
+
+internal object Stages {
+    val WINDOWS = listOf(
+        Stage("AVF", "AVF", "Инициализация Android AVF", "Initializing Android AVF", "Подготовка памяти и процессоров…", "Preparing memory and virtual CPUs…", 15),
+        Stage("UEFI", "UEFI", "Загрузка UEFI", "Starting UEFI", "Чтение загрузочного раздела…", "Reading the boot partition…", 32),
+        Stage("Ядро", "Kernel", "Загрузка ядра Windows", "Loading the Windows kernel", "Запуск системных драйверов…", "Starting system drivers…", 52),
+        Stage("GPU", "GPU", "Запуск графики", "Starting graphics", "Подготовка видеовывода…", "Preparing the display…", 74),
+        Stage("Службы", "Services", "Подключение к Windows", "Connecting to Windows", "Ожидание гостевых служб…", "Waiting for guest services…", 92),
+        Stage("Экран", "Display", "Запуск рабочего стола", "Starting the desktop", "Ожидание первого кадра…", "Waiting for the first frame…", 100),
+    )
+    val UBUNTU = listOf(
+        Stage("AVF", "AVF", "Инициализация Android AVF", "Initializing Android AVF", "Выделение памяти, vCPU и virtio-blk…", "Allocating memory, vCPU and virtio-blk…", 18),
+        Stage("UEFI", "UEFI", "Запуск UEFI / GRUB", "Booting UEFI / GRUB", "Чтение образа ядра Linux ARM64…", "Reading Linux ARM64 kernel image…", 36),
+        Stage("Ядро", "Kernel", "Инициализация Linux", "Booting Linux", "Монтирование rootfs и драйверов virtio…", "Mounting rootfs and virtio drivers…", 62),
+        Stage("Экран", "Display", "Графическая подсистема", "Graphics Subsystem", "Инициализация графического сеанса…", "Starting the graphical session…", 84),
+        Stage("GNOME", "GNOME", "Запуск сессии Ubuntu", "Starting Ubuntu Session", "Ожидание первого кадра GNOME", "Waiting for the first GNOME frame", 100),
+    )
+    val INSTALL = listOf(
+        Stage("Образ ISO", "ISO Check", "Проверка установочного ISO", "Verifying ISO Image", "Валидация контрольных сумм и архитектуры ARM64…", "Validating checksums and ARM64 architecture…", 14),
+        Stage("Диск GPT", "GPT Disk", "Разметка виртуального диска", "Partitioning Virtual Disk", "Создание разделов EFI (ESP) и NTFS…", "Creating EFI (ESP) and NTFS volumes…", 32),
+        Stage("Система", "System", "Распаковка install.wim", "Applying install.wim", "Развёртывание системных файлов через wimlib…", "Deploying system files via wimlib…", 58),
+        Stage("Драйверы", "Drivers", "Интеграция драйверов", "Injecting Drivers", "uavfgpu, VHF HID, UavfQaClock, Z:\\…", "uavfgpu, VHF HID, UavfQaClock, Z:\\…", 76),
+        Stage("Профиль", "Profile", "Настройка autounattend.xml", "Applying autounattend.xml", "Локализация и облегчённый профиль служб…", "Localization and lightweight service profile…", 92),
+        Stage("Финал", "Finalize", "Завершение установки", "Finalizing Workspace", "Образ готов к первому запуску", "Image ready for first boot", 100),
+    )
+
+    fun forOs(os: OsKind) = if (os == OsKind.WINDOWS) WINDOWS else UBUNTU
+}
+
+/** A workspace that actually exists in the app's storage. */
+data class WorkspaceItem(
+    val os: OsKind,
+    val title: String,
+    val installed: Boolean,
+    val sub: String,
+)
+
+data class DiagSub(val label: String, val value: String, val passed: Boolean, val failed: Boolean)
+
+data class DiagItem(
+    val name: String,
+    val passed: Int,
+    val total: Int,
+    val observed: Int,
+    val status: String, // pass | partial | fail | wait | scan
+    val icon: String,
+    val items: List<DiagSub>,
+)
+
+/** Read-only platform payload bundled in the APK (from BundledPlatformAssets). */
+
+/** Dialog rendered by the Compose layer instead of the legacy Java ProductDialog. */
+sealed class DialogState {
+    abstract val title: String
+    data class Message(
+        override val title: String,
+        val body: String,
+        val confirmLabel: String? = null,
+        val cancelLabel: String? = null,
+        val destructive: Boolean = false,
+        val monoBlock: String? = null,
+    ) : DialogState()
+    data class Choice(
+        override val title: String,
+        val body: String,
+        val options: List<String>,
+        val selected: Int = -1,
+        val primary: Int = -1,
+        val icons: List<String>? = null,
+    ) : DialogState()
+    data class Input(
+        override val title: String,
+        val initial: String,
+        val maxLength: Int = 42,
+    ) : DialogState()
+}
+
+data class AppUiState(
+    val view: AppView = AppView.HOME,
+    val workspaces: List<WorkspaceItem> = emptyList(),
+    val selectedOs: OsKind? = null,
+    val running: Boolean = false,
+    val booting: Boolean = false,
+    val shuttingDown: Boolean = false,
+    val desktopVisible: Boolean = false,
+    val bootProgress: Int = 0,
+    // boot / power transition reported by RuntimeTransition (null when idle)
+    val transitionMode: String = "NONE",
+    val transitionWaiting: Boolean = false,
+    val canForceStop: Boolean = false,
+    val transitionError: String = "",
+    val transitionStorageError: Boolean = false,
+    val hasUbuntuIso: Boolean = false,
+    val hasWindowsIso: Boolean = false,
+    val wsTab: Int = 0,
+    val language: String = "en",
+    val theme: UiTheme = UiTheme.OLED,
+    val iconStyle: String = "dark",
+    val verifyIso: Boolean = true,
+    val telemetry: Boolean = false,
+    // Ubuntu workspace configuration (shared with the Java launch path)
+    val ramGiB: Int = 4,
+    val oneCpu: Boolean = false,
+    val graphicsIndex: Int = 0,
+    val graphicsLabels: List<String> = listOf("Default", "Software X11", "VirGL", "MaliBridge"),
+    val resolution: String = "1280×800",
+    val resolutions: List<String> = listOf("1280×800", "1920×1080", "1920×1200"),
+    val clipboard: Boolean = false,
+    val sound: Boolean = true,
+    val network: Boolean = true,
+    // Windows-only real preferences
+    val sharedFolder: Boolean = true,
+    // session overlay
+    val showFps: Boolean = true,
+    val mouseCaptured: Boolean = false,
+    val androidCursor: Boolean = true,
+    val vmCursor: Boolean = true,
+    val captureHotkeys: Boolean = true,
+    val drawerOpen: Boolean = false,
+    val fpsLabel: String = "",
+    // live draft
+    val liveIso: String = "",
+    val liveIsoPresent: Boolean = false,
+    val liveRamMiB: Int = 4096,
+    val liveOneCpu: Boolean = false,
+    val liveGfx: Int = 0,
+    val liveNetwork: Boolean = true,
+    val liveSound: Boolean = true,
+    // diagnostics
+    val diagRunning: Boolean = false,
+    val diagPassed: Int = 0,
+    val diagObserved: Int = 0,
+    val diagTotal: Int = 32,
+    val diagStatus: String = "wait",
+    val diagItems: List<DiagItem> = emptyList(),
+    val permissionsGranted: Boolean = true,
+    // create draft
+    val createOs: OsKind = OsKind.WINDOWS,
+    val createName: String = "",
+    val createRamGiB: Int = 6,
+    val createIso: String = "",
+    val createIsoPresent: Boolean = false,
+    // installer
+    val installActive: Boolean = false,
+    val installProgress: Int = 0,
+    // misc
+    val message: String? = null,
+    val dialog: DialogState? = null,
+    val recentLabel: String? = null,
+    val versionLabel: String = "",
+    val storageLabel: String = "",
+    val diskCapacity: String = "",
+    val availableSpace: String = "",
+    val windowsMemory: Int = 0,
+    val windowsRamOptions: List<Int> = emptyList(),
+    val windowsRefreshHz: Int = 120,
+    val platform: String = "",
+    val componentsChecked: Boolean = false,
+)
+
+/** All user intents the Compose layer can raise; implemented by the Java bridge. */
+interface OpenAvfActions {
+    fun navigate(view: AppView)
+    fun openWorkspace(os: OsKind)
+    fun launchSelected()
+    fun launchLive()
+    fun stopVm()
+    fun forceStopVm()
+    fun openSession()
+    fun back()
+    fun refresh()
+
+    fun setLanguage(code: String)
+    fun setTheme(theme: UiTheme)
+    fun setIconStyle(style: String)
+    fun setVerifyIso(value: Boolean)
+    fun setTelemetry(value: Boolean)
+
+    fun setWsTab(index: Int)
+    fun setRam(gib: Int)
+    fun setWindowsRefreshHz(hz: Int)
+    fun setOneCpu(one: Boolean)
+    fun setGraphics(index: Int)
+    fun setResolution(res: String)
+    fun setSessionToggle(key: String, value: Boolean)
+
+    fun setLiveIso(iso: String)
+    fun livePickIso()
+    fun setLiveRam(mib: Int)
+    fun setLiveOneCpu(one: Boolean)
+    fun setLiveGfx(index: Int)
+    fun setLiveToggle(key: String, value: Boolean)
+
+    fun rerunDiagnostics()
+    fun exportDiagnostics()
+    fun showAbout()
+    fun showPrivacy()
+    fun showContact()
+    fun openWorkspaceMenu()
+
+    fun setCreateOs(os: OsKind)
+    fun setCreateName(name: String)
+    fun setCreateRam(gib: Int)
+    fun pickCreateIso()
+    fun createWorkspace()
+    fun cancelInstall()
+    fun finishInstall()
+
+    fun dismissDialog()
+    fun dialogConfirm()
+    fun dialogChoice(index: Int)
+    fun dialogSaveInput(text: String)
+
+    fun setDrawerOpen(open: Boolean)
+    fun sendHotkey(hotkey: String)
+    fun minimizeSession()
+    fun restartSession()
+
+    // RuntimeTransition controls (boot / shutdown / error states)
+    fun transitionWait()
+    fun transitionStop()
+    fun transitionDismiss()
+    fun transitionReport()
+}

@@ -113,7 +113,12 @@ final class GuestVmSession {
       new Thread(() -> {
          try {
             Object guest = VmRuntimeService.runningVm();
-            if (guest == null) guest = AvfGuest.find(activity, AvfGuest.UBUNTU_VM);
+            if (guest == null) {
+               guest = AvfGuest.find(activity, AvfGuest.UBUNTU_VM);
+               // AVF keeps stopped configurations across app launches. Observing one
+               // as a new VM owner makes the selected workspace look active.
+               if (guest != null && !"RUNNING".equals(AvfGuest.state(guest))) return;
+            }
             if (host.destroyed()) return;
             if (guest == null) {
                this.lifecycle.reconcile(null, "STOPPED", host.persistentUbuntuDiskFile().isFile());
@@ -149,9 +154,20 @@ final class GuestVmSession {
       }, "U-AVF-reconnect").start();
    }
 
+   private static final long GRACEFUL_SHUTDOWN_TIMEOUT_MS = 4_000L;
+   private static final long NO_CONTROL_SHUTDOWN_TIMEOUT_MS = 1_000L;
+   private static final long AVF_STOP_CALL_TIMEOUT_MS = 3_000L;
+   private static final long AVF_STOP_CONFIRM_TIMEOUT_MS = 2_500L;
+   private final AtomicBoolean forceStopping = new AtomicBoolean();
+
    void requestGuestPower(PowerAction action) {
       if (!host.isManagedVmRunning()) {
          host.show("No running VM.");
+         return;
+      }
+      if (action == PowerAction.SHUTDOWN && lifecycle.state() == VmLifecycle.State.STOPPING) {
+         // Repeated Stop press during shutdown immediately cuts power.
+         forceStopNow();
          return;
       }
       userRequestedVmStop = true;
@@ -163,17 +179,39 @@ final class GuestVmSession {
       Object owner = lifecycle.owner();
       int generation = transition.generation();
       GuestControl control = host.control();
-      if (control != null && control.connected()) {
+      boolean hasControl = control != null && control.connected();
+      if (hasControl) {
          control.power(rebootRequested, result ->
                activity.runOnUiThread(() -> onPowerResult(owner, generation, result)));
       } else {
-         host.show("Guest control unavailable. No hard stop was performed; waiting before offering recovery.");
+         host.show("Guest control unavailable; escalating to forced stop…");
       }
+      long timeoutMs = hasControl ? GRACEFUL_SHUTDOWN_TIMEOUT_MS : NO_CONTROL_SHUTDOWN_TIMEOUT_MS;
       uiHandler.postDelayed(() -> {
          if (ownsTransition(owner, generation) && lifecycle.state() == VmLifecycle.State.STOPPING) {
-            host.refreshTransition();
+            Log.w("UAVF-lifecycle", "Graceful " + action + " timed out after " + timeoutMs + "ms; forcing AVF stop");
+            forceStopNow();
          }
-      }, 60_000);
+      }, timeoutMs);
+   }
+
+   void forceStopNow() {
+      if (!forceStopping.compareAndSet(false, true)) return;
+      userRequestedVmStop = true;
+      if (transition.operation() != RuntimeTransition.Mode.REBOOT) {
+         rebootRequested = false;
+      }
+      lifecycle.stopping();
+      if (!transition.visible() || transition.mode() == RuntimeTransition.Mode.ERROR) {
+         host.beginRuntimeTransition(RuntimeTransition.Mode.SHUTDOWN);
+      }
+      new Thread(() -> {
+         try {
+            forceStopSelectedProfile();
+         } finally {
+            forceStopping.set(false);
+         }
+      }, "U-AVF-force-stop").start();
    }
 
    private boolean ownsTransition(Object owner, int generation) {
@@ -186,10 +224,13 @@ final class GuestVmSession {
       long now = SystemClock.elapsedRealtime();
       if ("ACK".equals(result)) {
          transition.event("Power request accepted", "Guest UCTL ACK", now);
+         host.refreshTransition();
       } else {
-         transition.failure("Ubuntu did not accept the power request: " + result + ". No forced stop was performed.", now);
+         Log.w("UAVF-lifecycle", "Guest rejected power request (" + result + "); escalating to forced stop");
+         transition.event("Power request failed", result + " -> forcing AVF stop", now);
+         host.refreshTransition();
+         forceStopNow();
       }
-      host.refreshTransition();
    }
 
    void confirmForceStop(PowerAction action) {
@@ -220,11 +261,15 @@ final class GuestVmSession {
       String name = ubuntuFrameSession || profile == GuestOs.UBUNTU
             ? AvfGuest.UBUNTU_VM : DiagnosticVmConfig.WINDOWS_VM;
       String label = profile == GuestOs.UBUNTU ? "Linux" : "Windows";
+      Object vm = null;
       try {
-          Object vm = AvfGuest.UBUNTU_VM.equals(name) ? VmRuntimeService.runningVm() : null;
-          if (vm == null) vm = AvfGuest.find(activity, name);
+         host.disconnectGuestControls("Force stop requested");
+         detachUbuntuConsole();
+         vm = AvfGuest.UBUNTU_VM.equals(name) ? VmRuntimeService.runningVm() : null;
+         if (vm == null) vm = lifecycle.owner();
+         if (vm == null) vm = AvfGuest.find(activity, name);
          if (vm == null) {
-            host.show("No running " + label.toLowerCase(Locale.ROOT) + " VM.");
+            finishForcedReset("NO_RUNNING_VM");
             return;
          }
          this.userRequestedVmStop = true;
@@ -233,13 +278,66 @@ final class GuestVmSession {
             preferences.edit().putBoolean(UbuntuWorkspaceMedia.HANDOFF_PENDING, false).apply();
          }
          this.lifecycle.stopping();
-         AvfGuest.stop(vm);
-         // The AVF callback owns terminal state and reboot routing.
-         host.show(label + " VM stop requested.");
-       } catch (Exception error) {
-          Log.w("UAVF-lifecycle", "Stop request failed; VM ownership retained", error);
-          host.show("Could not stop VM: " + rootMessage(error));
+         final Object targetVm = vm;
+         Thread killer = new Thread(() -> {
+            try {
+               AvfGuest.stop(targetVm);
+            } catch (Throwable err) {
+               Log.w("UAVF-lifecycle", "AvfGuest.stop() threw", err);
+            } finally {
+               AvfGuest.close(targetVm);
+            }
+         }, "U-AVF-vm-kill");
+         killer.setDaemon(true);
+         killer.start();
+         try {
+            killer.join(AVF_STOP_CALL_TIMEOUT_MS);
+         } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+         }
+         // Wait briefly for AVF onStopped callback to complete clean teardown.
+         long deadline = SystemClock.elapsedRealtime() + AVF_STOP_CONFIRM_TIMEOUT_MS;
+         while (SystemClock.elapsedRealtime() < deadline) {
+            if (lifecycle.state() == VmLifecycle.State.STOPPED && VmRuntimeService.runningVm() == null) {
+               return;
+            }
+            try {
+               if ("STOPPED".equals(AvfGuest.state(targetVm)) || "DELETED".equals(AvfGuest.state(targetVm))) {
+                  break;
+               }
+            } catch (Throwable ignored) {
+               break;
+            }
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
+         }
+         if (lifecycle.state() != VmLifecycle.State.STOPPED || VmRuntimeService.runningVm() != null) {
+            Log.w("UAVF-lifecycle", "Force stop watchdog releasing " + label + " VM handle");
+            VmRuntimeService.forceRelease(activity, targetVm, "FORCE_STOP_TIMEOUT");
+            if (lifecycle.state() != VmLifecycle.State.STOPPED) {
+               finishForcedReset("FORCE_STOP_TIMEOUT");
+            }
+         }
+      } catch (Throwable error) {
+         Log.w("UAVF-lifecycle", "Force stop failed; resetting UI/runtime state", error);
+         if (vm != null) VmRuntimeService.forceRelease(activity, vm, "FORCE_STOP_ERROR");
+         finishForcedReset("FORCE_STOP_ERROR");
       }
+   }
+
+   private void finishForcedReset(String reason) {
+      boolean temporary = activity.getPreferences(0).getBoolean("linux_current_boot_temporary", false);
+      rebootRequested = false;
+      lifecycle.forceResetStopped(reason);
+      clearGuestRuntime();
+      host.disconnectGuestControls("Forced stop: " + reason);
+      if (host.destroyed()) return;
+      activity.runOnUiThread(() -> {
+         if (host.destroyed()) return;
+         host.hideStoppedGuestControls();
+         transition.dismiss();
+         host.refreshTransitionView();
+         host.showStoppedWorkspace(temporary);
+      });
    }
 
    Object launchUbuntuVm(Object config, String consoleLog) throws Exception {

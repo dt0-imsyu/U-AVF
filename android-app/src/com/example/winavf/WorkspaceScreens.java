@@ -351,7 +351,7 @@ final class WorkspaceScreens {
             int current = preferences.getInt("ubuntu_live_ram_gib", 4);
             ProductDialog.choose(activity, "Память", "Временная Live-сессия",
                   new String[]{"3 ГБ", "4 ГБ"}, current == 3 ? 0 : 1, index -> {
-                     preferences.edit().putInt("ubuntu_live_ram_gib", index + 3).apply();
+                     preferences.edit().remove("ubuntu_live_ram_mib").putInt("ubuntu_live_ram_gib", index + 3).apply();
                      showLiveSession();
                   });
          } else {

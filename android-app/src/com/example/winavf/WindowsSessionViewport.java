@@ -4,10 +4,13 @@ package com.example.winavf;
 import com.example.winavf.input.GuestInput;
 
 import android.app.Activity;
+import android.content.pm.ApplicationInfo;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.view.SurfaceView;
+import android.view.View;
 import com.example.winavf.runtime.RuntimeTransition;
+import java.io.File;
 
 /** Connects the Windows Setup lifecycle to the embedded H.264 viewport. */
 final class WindowsSessionViewport implements WindowsSetupSession.View {
@@ -32,6 +35,9 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     private final Host host;
     private final WindowsSetupSession session;
     private int displayLossGeneration;
+    private boolean directEnabled;
+    private boolean directPresented;
+    private boolean directFailed;
 
     WindowsSessionViewport(Activity activity, Handler ui, RuntimeTransition transition, GuestDisplaySurfaces surfaces,
                            FrameSurfaceView frame, DisplayConnection connection, GuestInput input, Host host) {
@@ -51,6 +57,12 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     void close() { session.close(); }
 
     @Override public void attached(WindowsSetupRuntime setup) {
+        // A signaled AHB fence does not prove that the producer submitted the final DWM desktop.
+        // Keep the complete H.264 output usable while testing the experimental producer.
+        directEnabled = (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && new File(activity.getFilesDir(), "enable-windows-ahb-qa").isFile();
+        directPresented = false;
+        directFailed = false;
         host.selectWindows();
         if (setup.rebootSuccessor()) showReboot();
         else host.begin(RuntimeTransition.Mode.BOOT);
@@ -112,11 +124,87 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
 
     @Override public void detachDisplay() {
         displayLossGeneration++;
+        directPresented = false;
         input.releaseKeys();
         connection.begin();
+        if (activity instanceof MainActivity ma) ma.applySessionRefreshRate(0);
+        surfaces.closeMavk();
         surfaces.closeEncoded();
         frame.setEncodedMode(false, 0, 0);
         host.frameLost();
+    }
+
+    private void ensureWindowsMaliBridge(WindowsSetupRuntime setup) {
+        if (!setup.installedBoot() || directFailed
+                || surfaces.renderer() != null || activity.isDestroyed()) return;
+        if (setup.vm() == null) return;
+        SurfaceView mavkView = surfaces.openMavk();
+        mavkView.setZOrderMediaOverlay(true);
+        // A display choice must not disconnect the Vulkan ICD already used by Windows.
+        // The runtime keeps this surface attached even while its layer is hidden.
+        if (!directEnabled) mavkView.setVisibility(View.INVISIBLE);
+        int hz = activity instanceof MainActivity ma ? ma.requestedWindowsRefreshHz() : 120;
+        if (activity instanceof MainActivity ma) ma.applySessionRefreshRate(hz);
+        var renderer = new MavkDisplayRuntime(activity, setup, hz, null, () -> {
+            if (!directEnabled || !surfaces.ownsMavk(mavkView)
+                    || !session.viewing(setup) || activity.isDestroyed()) return;
+            if (setup.phase() == WindowsSetupRuntime.Phase.DISPLAY_UNAVAILABLE) setup.retryDisplay();
+            if (!setup.displayReady()) return;
+            directPresented = true;
+            displayLossGeneration++;
+            surfaces.fitMavk();
+            // Keep encodedSurface VISIBLE underneath mavkView (which uses ZOrderMediaOverlay=true):
+            // setting encodedSurface to GONE destroys its SurfaceHolder and tears down vsock:4055 input.
+            OpenAvfHost compose = OpenAvfHost.active();
+            if (compose != null) compose.bringToFront();
+            host.geometry(surfaces.renderer().frameWidth(), surfaces.renderer().frameHeight());
+            host.present(surfaces.renderer().frameWidth(), surfaces.renderer().frameHeight());
+            android.util.Log.i("UAVF-WinMali", "Switched Windows viewport to direct 3-AHB MaliBridge SurfaceControl");
+        }, reason -> {
+            android.util.Log.w("UAVF-WinMali", "Windows MaliBridge inactive/fallback: " + reason);
+            if (!surfaces.ownsMavk(mavkView) || !session.viewing(setup) || activity.isDestroyed()) return;
+            directPresented = false;
+            directFailed = true;
+            surfaces.setEncodedVisible(true);
+            if (activity instanceof MainActivity ma) ma.applySessionRefreshRate(0);
+        surfaces.closeMavk();
+            EncodedDisplayProbe decoder = surfaces.decoder();
+            if (decoder != null && decoder.hasActiveDesktopFrame()) {
+                host.geometry(decoder.streamWidth(), decoder.streamHeight());
+                host.present(decoder.streamWidth(), decoder.streamHeight());
+            } else {
+                host.frameLost();
+                if (setup.phase() == WindowsSetupRuntime.Phase.DISPLAY_UNAVAILABLE) setup.retryDisplay();
+                if (!transition.visible()) host.begin(RuntimeTransition.Mode.DISPLAY_RECONNECT);
+                retryDisplay(setup);
+            }
+        }, () -> directEnabled && surfaces.ownsMavk(mavkView) && host.frameVisible());
+        if (directEnabled) renderer.onConfirmedPresent(presentedNs -> {
+            if (!directPresented || directFailed || !surfaces.ownsMavk(mavkView)
+                    || !session.viewing(setup) || !host.frameVisible() || !mavkView.isShown()
+                    || !activity.hasWindowFocus() || presentedNs <= 0) return;
+            EncodedDisplayProbe decoder = surfaces.decoder();
+            if (decoder != null && decoder.captureGeneration() != 0) {
+                int dw = decoder.streamWidth(), dh = decoder.streamHeight();
+                int rw = renderer.frameWidth(), rh = renderer.frameHeight();
+                boolean sameOrRotated = (dw == rw && dh == rh) || (dw == rh && dh == rw);
+                if (sameOrRotated && rw > 0 && rh > 0) {
+                    connection.renewCaptureLease(decoder.captureGeneration(), presentedNs);
+                }
+            }
+        });
+        renderer.onPresentedGeometryChanged(() -> {
+            if (!directPresented || !surfaces.ownsMavk(mavkView) || !session.viewing(setup)) return;
+            surfaces.fitMavk();
+            int width = renderer.frameWidth(), height = renderer.frameHeight();
+            host.geometry(width, height);
+            // Absolute touch and mouse use the frame view, not GuestFrameSession.
+            // Keep both in sync after the first AHB changes mode (e.g. 1024x768 -> 1920x1200).
+            frame.setEncodedMode(true, width, height);
+            android.util.Log.i("UAVF-WinMali", "Direct AHB input extent=" + width + "x" + height);
+        });
+        surfaces.useRenderer(renderer);
+        renderer.start(mavkView);
     }
 
     @Override public void retryDisplay(WindowsSetupRuntime setup) {
@@ -125,10 +213,12 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
         int epoch = connection.begin();
         SurfaceView surface = surfaces.openEncoded();
         surface.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> surfaces.fitEncoded());
-        var decoder = new EncodedDisplayProbe(activity, setup, 60f, () -> displayEnded(setup, surface, epoch), 640, 480);
-        decoder.acceptNativeWindowsMode(setup.hasDisplayedFrame());
+        float reqHz = activity instanceof MainActivity ma ? (float) ma.requestedWindowsRefreshHz() : 120f;
+        var decoder = new EncodedDisplayProbe(activity, setup, reqHz, () -> displayEnded(setup, surface, epoch), 640, 480);
+        decoder.acceptNativeWindowsMode(setup.installedBoot() || setup.hasDisplayedFrame());
         decoder.onStreamGeometry(() -> updateGeometry(surface, decoder));
         surfaces.useDecoder(decoder);
+        ensureWindowsMaliBridge(setup);
         decoder.startEmbedded(surface, stream -> {
             if (surfaces.ownsEncoded(surface)) connection.publishInput(epoch, stream);
         }, () -> firstFrame(setup, surface, decoder), () -> {
@@ -140,7 +230,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
 
     private void updateGeometry(SurfaceView surface, EncodedDisplayProbe decoder) {
         if (!owns(surface)) return;
-        host.geometry(decoder.streamWidth(), decoder.streamHeight());
+        if (!directPresented) host.geometry(decoder.streamWidth(), decoder.streamHeight());
         surfaces.fitEncoded();
     }
 
@@ -149,13 +239,22 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
         displayLossGeneration++;
         updateGeometry(surface, decoder);
         if (setup.setupEnvironment()) event("Windows setup frame", "Validated WinPE Surface frame");
-        host.present(decoder.streamWidth(), decoder.streamHeight());
+        if (!directPresented) host.present(decoder.streamWidth(), decoder.streamHeight());
+        ensureWindowsMaliBridge(setup);
     }
 
     private void displayEnded(WindowsSetupRuntime setup, SurfaceView surface, int epoch) {
         if (!owns(surface) || !setup.active() || !connection.publishInput(epoch, null)) return;
+        EncodedDisplayProbe decoder = surfaces.decoder();
+        boolean exhausted = decoder != null && decoder.windowsConnectExhausted();
+        if (directPresented) {
+            // Keep the validated AHB output while replacing the separate video/input stream.
+            if (!exhausted) ui.postDelayed(() -> {
+                if (owns(surface) && session.viewing(setup) && setup.active()) retryDisplay(setup);
+            }, 250);
+            return;
+        }
         host.frameLost();
-        boolean exhausted = surfaces.decoder() != null && surfaces.decoder().windowsConnectExhausted();
         setup.displayFailed(exhausted);
         if (exhausted) return;
         int loss = ++displayLossGeneration;

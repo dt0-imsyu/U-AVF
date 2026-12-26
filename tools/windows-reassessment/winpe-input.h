@@ -2,7 +2,26 @@
  * No input hook, driver, or desktop security override. */
 typedef struct {char magic[4];uint8_t kind,value;uint16_t reserved;int32_t x,y;} UinPacket;
 _Static_assert(sizeof(UinPacket)==16,"UIN1 ABI");
-typedef struct {SOCKET client;volatile LONG stopping;unsigned accepted,rejected;} UinState;
+typedef struct {
+    SOCKET client;
+    volatile LONG stopping,accepted,rejected;
+#ifdef UAVF_QA_CAPTURE_LEASE
+    volatile LONG64 *capture_until;
+    uint32_t generation;
+#endif
+} UinState;
+
+#ifdef UAVF_QA_CAPTURE_LEASE
+/* AHB1 in the UVF1 greeting opts in for this one 4055 connection. */
+#include "windows-capture-lease.h"
+static int capture_control(UinState *s,const UinPacket *p,ULONGLONG now) {
+    if(!s->capture_until || memcmp(p->magic,"UIN1",4) || p->kind!=127 ||
+       p->reserved || p->value>1 || (uint32_t)p->x!=UAVF_AHB1 ||
+       (uint32_t)p->y!=s->generation)return 0;
+    InterlockedExchange64(s->capture_until,p->value?(LONG64)(now+UAVF_LEASE_MS):0);
+    return 1;
+}
+#endif
 static WORD virtual_key(uint32_t sym) {
     if(sym>='a' && sym<='z')return (WORD)(sym-'a'+'A');
     if(sym>='A' && sym<='Z')return (WORD)sym;
@@ -10,6 +29,7 @@ static WORD virtual_key(uint32_t sym) {
     if(sym>=0xffbe && sym<=0xffc9)return (WORD)(VK_F1+sym-0xffbe);
     if(sym>=0xffb0 && sym<=0xffb9)return (WORD)(VK_NUMPAD0+sym-0xffb0);
     switch(sym) {
+        case ' ':return VK_SPACE;
         case 0xff08:return VK_BACK;case 0xff09:return VK_TAB;case 0xff0d:case 0xff8d:return VK_RETURN;
         case 0xff1b:return VK_ESCAPE;case 0xffff:return VK_DELETE;
         case 0xff50:return VK_HOME;case 0xff57:return VK_END;case 0xff63:return VK_INSERT;
@@ -55,6 +75,10 @@ static int inject_packet(const UinPacket *p) {
         if(p->x && p->y)return 0;
         input.type=INPUT_MOUSE;input.mi.dwFlags=p->y?MOUSEEVENTF_WHEEL:MOUSEEVENTF_HWHEEL;
         input.mi.mouseData=(DWORD)((p->y?p->y:p->x)*WHEEL_DELTA);
+    }else if(p->kind==6 && p->x>=-32768&&p->x<=32768&&p->y>=-32768&&p->y<=32768) {
+        if(!p->x && !p->y)return 1;
+        input.type=INPUT_MOUSE;input.mi.dx=(LONG)p->x;input.mi.dy=(LONG)p->y;
+        input.mi.dwFlags=MOUSEEVENTF_MOVE;
     }else return 0;
     return SendInput(1,&input,sizeof(input))==1;
 }
@@ -69,7 +93,10 @@ static DWORD WINAPI input_worker(void *arg) {
             else return 0;
         }
         if(got!=sizeof(p))break;
-        if(inject_packet(&p))s->accepted++;else s->rejected++;
+#ifdef UAVF_QA_CAPTURE_LEASE
+        if(capture_control(s,&p,GetTickCount64()))continue;
+#endif
+        InterlockedIncrement(inject_packet(&p)?&s->accepted:&s->rejected);
     }
     return 0;
 }

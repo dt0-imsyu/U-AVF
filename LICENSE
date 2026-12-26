@@ -6,7 +6,7 @@ Different parts of U-AVF are released under different licenses. This file explai
 
 2. **Earlier Apache-2.0 code:** Material previously released under Apache-2.0 remains under that license (`LICENSE-APACHE-2.0.txt`). The new U-AVF terms do not revoke or limit earlier grants. Existing license headers remain in effect.
 
-3. **Third-party components:** Each component retains its own license, whether included as source, linked into a library or bundled in the APK. The APK includes the U-AVF license texts in `assets/legal/` and a combined `assets/legal/THIRD_PARTY_NOTICES.txt`. Individual notice files are in `android-app/assets/legal-notices/`. For component details and unresolved release requirements, see `docs/release-preparation/THIRD_PARTY_COMPLIANCE.md`.
+3. **Third-party components:** Each component retains its own license, whether included as source, linked into a library or bundled in the APK. See `THIRD_PARTY_NOTICES.md` for the summary of third-party components and licenses. The APK includes the project license texts in `assets/legal/` and a combined `assets/legal/THIRD_PARTY_NOTICES.txt`. Individual notice files are in `android-app/assets/legal-notices/`. For component details and unresolved release requirements, see `docs/release-preparation/THIRD_PARTY_COMPLIANCE.md`.
 
 4. **Guest software and platform images:** Firmware, guest operating systems and userland, fonts, codecs and installation media are separate works or collections of works. Their own license, notice and source-distribution requirements still apply. This index does not satisfy those requirements.
 

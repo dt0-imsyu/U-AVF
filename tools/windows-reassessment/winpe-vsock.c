@@ -88,6 +88,8 @@ static BOOL read_encoder(HANDLE pipe,HANDLE input_thread,void *buffer,DWORD leng
 }
 
 int wmain(int argc,wchar_t **argv) {
+    SetProcessDPIAware();
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
 #ifdef UAVF_WINDOWS_CLIPBOARD
     if(argc==2&&!wcscmp(argv[1],L"--clipboard-worker")) {
         wchar_t *worker_args[]={argv[0],L"--stdio"};return windows_clipboard_stdio_entry(2,worker_args);
@@ -182,6 +184,16 @@ int wmain(int argc,wchar_t **argv) {
         int width=GetSystemMetrics(SM_CXSCREEN),height=GetSystemMetrics(SM_CYSCREEN);
         if(width<2||height<2||width>4096||height>4096){closesocket(client);goto done;}
         UvfHeader hello={{'U','V','F','1'},1,4,1,generation,0,(uint16_t)width,(uint16_t)height,0,0,0};
+        UinState input_state={0};input_state.client=client;
+#ifdef UAVF_QA_CAPTURE_LEASE
+        SECURITY_ATTRIBUTES inherit={sizeof(inherit),NULL,TRUE};
+        HANDLE lease=live?CreateFileMappingW(INVALID_HANDLE_VALUE,&inherit,PAGE_READWRITE,0,sizeof(LONG64),NULL):NULL;
+        if(lease) {
+            input_state.capture_until=MapViewOfFile(lease,FILE_MAP_WRITE,0,0,sizeof(LONG64));
+            input_state.generation=generation;
+            if(input_state.capture_until)hello.reserved=UAVF_AHB1;
+        }
+#endif
         uint64_t host_clock=0;int got=0;
         fprintf(report,"CLOCK_SEND_BEGIN\n");fflush(report);
         int hello_sent=send_all(client,&hello,40);
@@ -190,7 +202,6 @@ int wmain(int argc,wchar_t **argv) {
         fprintf(report,"CLOCK_ACK_BYTES=%d WSA=%d\n",got,WSAGetLastError());fflush(report);
         unsigned frames=0,last_sequence=0;ULONGLONG started=GetTickCount64();
         DWORD input_timeout=1000;setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,(char*)&input_timeout,sizeof(input_timeout));
-        UinState input_state={0};input_state.client=client;
         HANDLE input_thread=got==8?CreateThread(NULL,0,input_worker,&input_state,0,NULL):NULL;
         FILE *input=NULL;
         if(!live){swprintf(path,1200,L"%ls\\capture.uvf",argv[1]);input=_wfopen(path,L"rb");}
@@ -217,9 +228,16 @@ int wmain(int argc,wchar_t **argv) {
                     STARTUPINFOW si={0};PROCESS_INFORMATION pi={0};si.cb=sizeof(si);
                     si.dwFlags=STARTF_USESTDHANDLES;si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
                     si.hStdOutput=writer;si.hStdError=errors;
+#ifdef UAVF_QA_CAPTURE_LEASE
+                    /* The live encoder has no stdin data. Inherit only this generation's
+                     * anonymous deadline, without a global name or a second socket. */
+                    if(input_state.capture_until)si.hStdInput=lease;
+#endif
                     swprintf(command,2400,L"\"%ls\\Windows\\System32\\winpe-encode.exe\" \"%ls\" --stdout",system,folder);
                     if(CreateProcessW(NULL,command,NULL,NULL,TRUE,0,NULL,NULL,&si,&pi)) {
                         CloseHandle(pi.hThread);CloseHandle(writer);writer=NULL;
+                        ULONGLONG input_report_at=0;
+                        LONG input_accepted=0,input_rejected=0;
                         for(;;) {
                             UvfHeader h;
                             if(!read_encoder(reader,input_thread,&h,sizeof(h))||
@@ -229,6 +247,19 @@ int wmain(int argc,wchar_t **argv) {
                             h.generation=generation;if(h.kind==2)h.pts+=host_clock/1000;
                             if(!send_all(client,&h,40)||!send_all(client,payload,(int)h.length))break;
                             if(h.kind==2){frames++;last_sequence=h.sequence;}
+                            ULONGLONG now=GetTickCount64();
+                            if(now>=input_report_at) {
+                                input_report_at=now+1000;
+                                LONG accepted=InterlockedCompareExchange(&input_state.accepted,0,0);
+                                LONG rejected=InterlockedCompareExchange(&input_state.rejected,0,0);
+                                if(accepted!=input_accepted||rejected!=input_rejected) {
+                                    fprintf(report,"INPUT_DELIVERY GENERATION=%u OK=%ld REJECTED=%ld\n",
+                                            generation,accepted,rejected);
+                                    fflush(report);
+                                    input_accepted=accepted;
+                                    input_rejected=rejected;
+                                }
+                            }
                         }
                         CloseHandle(reader);reader=NULL; // Broken pipe stops only this encoder helper.
                         if(WaitForSingleObject(pi.hProcess,5000)==WAIT_TIMEOUT) {
@@ -247,7 +278,11 @@ int wmain(int argc,wchar_t **argv) {
         if(frames)send_all(client,&end,40);
         InterlockedExchange(&input_state.stopping,1);shutdown(client,SD_BOTH);closesocket(client);
         if(input_thread){WaitForSingleObject(input_thread,INFINITE);CloseHandle(input_thread);}
-        fprintf(report,"GENERATION=%u ACK_BYTES=%d SENT_FRAMES=%u ELAPSED_MS=%llu INPUT_OK=%u INPUT_REJECTED=%u\n",generation,got,frames,(unsigned long long)(GetTickCount64()-started),input_state.accepted,input_state.rejected);fflush(report);
+#ifdef UAVF_QA_CAPTURE_LEASE
+        if(input_state.capture_until)UnmapViewOfFile((const void*)input_state.capture_until);
+        if(lease)CloseHandle(lease);
+#endif
+        fprintf(report,"GENERATION=%u ACK_BYTES=%d SENT_FRAMES=%u ELAPSED_MS=%llu INPUT_OK=%ld INPUT_REJECTED=%ld\n",generation,got,frames,(unsigned long long)(GetTickCount64()-started),input_state.accepted,input_state.rejected);fflush(report);
     }
     result=0;
 done:

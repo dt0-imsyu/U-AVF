@@ -18,6 +18,10 @@ import java.util.concurrent.TimeUnit;
 final class DisplayConnection implements AutoCloseable {
     private static final byte[] MAGIC = {'U', 'I', 'N', '1'};
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
+    private final Object batchLock = new Object();
+    private final java.util.ArrayDeque<byte[]> pendingInput = new java.util.ArrayDeque<>(64);
+    private boolean batchScheduled;
+    private final byte[] batchWire = new byte[64 * 16];
     private final java.util.concurrent.atomic.AtomicInteger inputSeq = new java.util.concurrent.atomic.AtomicInteger();
     private volatile long lastMoveTraceNs;
     private int epoch;
@@ -28,6 +32,7 @@ final class DisplayConnection implements AutoCloseable {
     synchronized int begin() {
         ++epoch;
         input = null;
+        synchronized (batchLock) { pendingInput.clear(); }
         ParcelFileDescriptor previous = rawSocket;
         rawSocket = null;
         if (previous != null) {
@@ -62,6 +67,26 @@ final class DisplayConnection implements AutoCloseable {
     OutputStream input() { return input; }
     boolean hasInput() { return input != null; }
 
+    // Control travels through the same serialized writer as UIN1. A delayed
+    // renewal must not suppress fallback after the surface has gone away.
+    void renewCaptureLease(int generation, long presentedNs) {
+        OutputStream stream = input;
+        if (stream == null || generation == 0) return;
+        try {
+            writer.execute(() -> {
+                long age = System.nanoTime() - presentedNs;
+                if (age < 0 || age > 600_000_000L) return;
+                try {
+                    writeIfCurrent(stream, packet(127, 1, 0x31424841, generation), false);
+                } catch (IOException ignored) {
+                    // Loss of this hint leaves ordinary capture enabled.
+                }
+            });
+        } catch (RejectedExecutionException closedWhileDispatching) {
+            // Session already closed.
+        }
+    }
+
     void send(int kind, int state, int first, int second) {
         OutputStream stream = input;
         if (stream == null) return;
@@ -72,25 +97,72 @@ final class DisplayConnection implements AutoCloseable {
                 (kind == 1 && (touchNs - lastMoveTraceNs) >= 250_000_000L);
         if (trace && kind == 1) lastMoveTraceNs = touchNs;
         byte[] packet = packet(kind, state, first, second);
+        boolean schedule = false;
+        synchronized (batchLock) {
+            if (kind == 6) {
+                // Coalesce consecutive relative mouse deltas by summing dx/dy so no motion is ever lost.
+                byte[] tail = pendingInput.peekLast();
+                if (tail != null && tail[4] == 6) {
+                    ByteBuffer tb = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
+                    tb.putInt(8, tb.getInt(8) + first);
+                    tb.putInt(12, tb.getInt(12) + second);
+                    packet = null;
+                }
+            } else if (kind == 1 && pendingInput.size() >= 16) {
+                byte[] tail = pendingInput.peekLast();
+                if (tail != null && tail[4] == 1) pendingInput.pollLast();
+            }
+            if (packet != null) pendingInput.addLast(packet);
+            if (!batchScheduled) {
+                batchScheduled = true;
+                schedule = true;
+            }
+        }
+        if (!schedule) return;
         final int logSeq = seq;
         try {
-            writer.execute(() -> {
-                try {
-                    writeIfCurrent(stream, packet, false);
-                    if (trace) {
-                        try {
-                            Log.i("UavfInputTrace", "id=" + logSeq + " kind=" + kind + " state=" + state
-                                    + " t_touch_ns=" + touchNs + " t_write_ns=" + System.nanoTime());
-                        } catch (RuntimeException ignored) {
-                            // Unit tests run against stubbed android.util.Log.
-                        }
-                    }
-                } catch (IOException error) {
-                    Log.w("U-AVF", "Guest input write failed", error);
-                }
-            });
+            writer.execute(() -> flushPending(stream, trace, logSeq, kind, state, touchNs));
         } catch (RejectedExecutionException closedWhileDispatching) {
-            // A viewport can disappear while a surface callback is in flight.
+            synchronized (batchLock) { batchScheduled = false; }
+        }
+    }
+
+    private void flushPending(OutputStream stream, boolean trace, int logSeq, int kind, int state, long touchNs) {
+        for (;;) {
+            int count = 0;
+            synchronized (batchLock) {
+                while (count < 64) {
+                    byte[] pkt = pendingInput.pollFirst();
+                    if (pkt == null) break;
+                    System.arraycopy(pkt, 0, batchWire, count * 16, 16);
+                    count++;
+                }
+                if (count == 0) {
+                    batchScheduled = false;
+                    return;
+                }
+            }
+            try {
+                synchronized (stream) {
+                    if (input != stream) {
+                        synchronized (batchLock) { pendingInput.clear(); batchScheduled = false; }
+                        return;
+                    }
+                    stream.write(batchWire, 0, count * 16);
+                    stream.flush();
+                }
+                if (trace) {
+                    trace = false;
+                    try {
+                        Log.i("UavfInputTrace", "id=" + logSeq + " kind=" + kind + " state=" + state
+                                + " batch=" + count + " t_touch_ns=" + touchNs + " t_write_ns=" + System.nanoTime());
+                    } catch (RuntimeException ignored) {}
+                }
+            } catch (IOException error) {
+                Log.w("U-AVF", "Guest input write failed", error);
+                synchronized (batchLock) { pendingInput.clear(); batchScheduled = false; }
+                return;
+            }
         }
     }
 

@@ -45,6 +45,7 @@ final class GuestDisplaySurfaces {
 
     void resumeDecoder() {
         if (decoder != null) decoder.resumeSurface();
+        if (renderer != null) renderer.resumeSurface();
     }
 
     void closeEncoded() {
@@ -57,13 +58,18 @@ final class GuestDisplaySurfaces {
         if (oldSurface != null) viewport.removeView(oldSurface);
     }
 
-    private void closeMavk() {
+    void closeMavk() {
         MavkDisplayRuntime oldRenderer = renderer;
         SurfaceView oldSurface = mavkSurface;
         renderer = null;
         mavkSurface = null;
         if (oldRenderer != null) oldRenderer.close();
         if (oldSurface != null) viewport.removeView(oldSurface);
+    }
+
+    void setEncodedVisible(boolean visible) {
+        SurfaceView s = encodedSurface;
+        if (s != null) s.setVisibility(visible ? android.view.View.VISIBLE : android.view.View.GONE);
     }
 
     void close() {

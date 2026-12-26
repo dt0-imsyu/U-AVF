@@ -4,6 +4,7 @@ package com.example.winavf;
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -91,10 +92,152 @@ final class WindowsSetupRuntime {
     synchronized void start(Runnable ended) {
         if (started) return;
         started = true;
+        registerDiagReceiver();
         new Thread(() -> {
-            run();
-            ended.run();
+            Closeable qaBridge = startQaBridge();
+            try {
+                run();
+            } finally {
+                closeQaBridge(qaBridge);
+                unregisterDiagReceiver();
+                ended.run();
+            }
         }, "U-AVF-Windows-Setup-owner").start();
+    }
+
+    private Closeable startQaBridge() {
+        if (boot != Boot.INSTALLED || !WindowsAvfOwner.isDebuggableQa(context)) {
+            return null;
+        }
+        try {
+            // The release compiler omits this class outside debuggable QA builds.
+            return (Closeable) Class.forName("com.example.winavf.WindowsQaSshBridge")
+                    .getDeclaredMethod("open", WindowsSetupRuntime.class).invoke(null, this);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not start QA bridge", error);
+            return null;
+        }
+    }
+
+    private static void closeQaBridge(Closeable bridge) {
+        if (bridge == null) return;
+        try { bridge.close(); }
+        catch (IOException error) { Log.w(TAG, "Could not close QA bridge", error); }
+    }
+
+    private android.content.BroadcastReceiver diagReceiver;
+    private final java.util.concurrent.atomic.AtomicBoolean diagBusy = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final String QA_DRIVER_UPGRADE = "STAGE_QA_DRIVER";
+    private static final String QA_SIGNED_INSTALL = "INSTALL_QA_DRIVER";
+    // The installed QA relay predates the restricted protocol. Allow this fixed
+    // bootstrap request only from the signed, debuggable QA owner.
+    private static final String QA_DRIVER_COMMAND = "EXEC powershell.exe -NoProfile -NonInteractive -Command "
+            + "\"$ErrorActionPreference='Stop'; $v=@(Get-Volume -FileSystemLabel 'UAVFGPU' | Where-Object DriveLetter); "
+            + "if($v.Count -ne 1){throw 'QA staging volume missing or ambiguous'}; "
+            + "if(!(Get-PnpDevice -PresentOnly | Where-Object InstanceId -Like 'ACPI\\UAV0001\\*')){throw 'QA adapter missing'}; "
+            + "$d=$v[0].DriveLetter+':\\'; $inf=Join-Path $d 'uavfgpu.inf'; $cat=Join-Path $d 'uavfgpu.cat'; "
+            + "$sig=Get-AuthenticodeSignature -LiteralPath $cat; "
+            + "if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne '5B34EA0AB968491A57960DB3B3DD000003CB1F1B'){throw 'QA catalog signature rejected'}; "
+            + "if(!(Select-String -LiteralPath $inf -Pattern '^DriverVer=12/07/2026,1[.]3[.]0[.]10$' -Quiet)){throw 'Unexpected QA driver version'}; "
+            + "& pnputil.exe /add-driver $inf /install; exit $LASTEXITCODE\"";
+
+    private void registerDiagReceiver() {
+        if ((context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
+        try {
+            var receiver = new android.content.BroadcastReceiver() {
+                @Override public void onReceive(Context c, android.content.Intent intent) {
+                    String query = intent == null ? null : intent.getStringExtra("query");
+                    boolean maintenance = (QA_DRIVER_UPGRADE.equals(query) || QA_SIGNED_INSTALL.equals(query)
+                            || "SHUTDOWN".equals(query) || "RESTART".equals(query) || "STATUS".equals(query))
+                            && (installedBoot() || (recoveryBoot() &&
+                                    (QA_SIGNED_INSTALL.equals(query) || "RESTART".equals(query))))
+                            && "com.example.winavf.releaseqa".equals(context.getPackageName());
+                    if (!maintenance && !"PING".equals(query) && !"UMD_LOG".equals(query) && !"CRASHES".equals(query)) return;
+                    if (!diagBusy.compareAndSet(false, true)) return;
+                    new Thread(() -> {
+                        try { readVsockDiagnostics(query); }
+                        finally { diagBusy.set(false); }
+                    }, "U-AVF-WinDiag").start();
+                }
+            };
+            context.registerReceiver(receiver, new android.content.IntentFilter("com.example.winavf.WIN_DIAG_READ"),
+                    "android.permission.DUMP", null, Context.RECEIVER_EXPORTED);
+            diagReceiver = receiver;
+        } catch (Exception e) {
+            Log.w("UAVF-WinDiag", "Failed to register diag receiver", e);
+        }
+    }
+
+    private void unregisterDiagReceiver() {
+        var r = diagReceiver;
+        diagReceiver = null;
+        if (r != null) {
+            try { context.unregisterReceiver(r); } catch (Exception ignored) {}
+        }
+    }
+
+    private void readVsockDiagnostics(String query) {
+        File outFile = new File(context.getFilesDir(), "win-diag-out.txt");
+        try (ParcelFileDescriptor pfd = connectVsock(4056L)) {
+            var fd = pfd.getFileDescriptor();
+            boolean legacyUpgrade = QA_DRIVER_UPGRADE.equals(query);
+            boolean signedInstall = QA_SIGNED_INSTALL.equals(query);
+            boolean upgrade = legacyUpgrade || signedInstall;
+            long deadline = android.os.SystemClock.elapsedRealtime() + (upgrade ? 90_000 : 10_000);
+            String wireQuery = legacyUpgrade ? QA_DRIVER_COMMAND : signedInstall ? "INSTALL_DRIVER" : query;
+            byte[] request = (wireQuery + "\n")
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            var ready = new android.system.StructPollfd();
+            ready.fd = fd;
+            ready.events = (short) android.system.OsConstants.POLLOUT;
+            waitForDiagnosticSocket(ready, deadline);
+            if (android.system.Os.write(fd, request, 0, request.length) != request.length) {
+                throw new IOException("Incomplete Windows diagnostic request");
+            }
+            var buf = new java.io.ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            ready.events = (short) android.system.OsConstants.POLLIN;
+            while (buf.size() < 262144) {
+                waitForDiagnosticSocket(ready, deadline);
+                int count = android.system.Os.read(fd, chunk, 0, Math.min(chunk.length, 262144 - buf.size()));
+                if (count <= 0) break;
+                buf.write(chunk, 0, count);
+            }
+            byte[] data = buf.toByteArray();
+            Files.write(outFile.toPath(), data, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            Log.i("UAVF-WinDiag", "READ bytes=" + data.length + " query=" + query);
+        } catch (Exception e) {
+            String err = "ERR " + e.getClass().getSimpleName() + ": " + rootMessage(e) + "\n";
+            try {
+                Files.writeString(outFile.toPath(), err, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            } catch (Exception ignored) {}
+            Log.w("UAVF-WinDiag", "READ_ERR query=" + query + " err=" + err.trim());
+        }
+    }
+
+    private static void waitForDiagnosticSocket(android.system.StructPollfd ready, long deadline)
+            throws android.system.ErrnoException, IOException {
+        long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+        if (remaining <= 0 || android.system.Os.poll(new android.system.StructPollfd[]{ready}, (int) remaining) == 0) {
+            throw new java.net.SocketTimeoutException("Windows diagnostic response timed out");
+        }
+    }
+
+    private static void saveRecoveryReport(Path staging) {
+        Path report = staging.getParent().resolve("qa-recovery-boot.log");
+        try {
+            Files.deleteIfExists(report);
+            Path disk = staging.resolve("recovery.raw");
+            if (!Files.isRegularFile(disk)) return;
+            try (var volume = Fat32Volume.open(disk.toFile())) {
+                if (!volume.exists("QA-BOOT.LOG")) return;
+                byte[] data = volume.readFile(32 * 1024L, "QA-BOOT.LOG");
+                Files.write(report, data, StandardOpenOption.CREATE_NEW);
+                Log.i(TAG, "Saved WinPE QA recovery report, bytes=" + data.length);
+            }
+        } catch (IOException error) {
+            Log.w(TAG, "Could not read the WinPE QA recovery report", error);
+        }
     }
 
     private void run() {
@@ -151,9 +294,10 @@ final class WindowsSetupRuntime {
             var baseline = new AvfLaunchProfile(4L << 30,
                     profile.matchHostCpus() ? AvfLaunchProfile.MATCH_HOST : AvfLaunchProfile.ONE_CPU);
             effectiveAvf = boot == Boot.INSTALLED ? AvfLaunchProfile.windows(context, diskFirmware, baseline) : baseline;
+            boolean useHugepages = true;
             avf = new WindowsAvfOwner(WindowsAvfOwner.rawConfig(context, wrapper, disk,
                     effectiveAvf.memoryBytes(), AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()),
-                    boot == Boot.READ_ONLY_SETUP, recoveryDisk));
+                    boot == Boot.READ_ONLY_SETUP, recoveryDisk, useHugepages));
             try (var uart = new WindowsKdUart(nativeDir, directory)) {
                 synchronized (this) {
                     if (stopRequested) return;
@@ -167,18 +311,40 @@ final class WindowsSetupRuntime {
                         }
                     }
                     transport = uart;
-                    vm = uart.createVm(avf);
                     try {
-                        avf.observeDeath(vm, reason -> {
-                            deathReason = reason;
-                            Log.i(TAG, "Windows AVF death reason=" + reason);
-                        });
-                        observingDeath = true;
-                        Log.i(TAG, "Windows AVF death callback registered");
-                    } catch (ReflectiveOperationException | RuntimeException | LinkageError absent) {
-                        Log.w(TAG, "Windows AVF death callback unavailable", absent);
+                        vm = uart.createVm(avf);
+                        try {
+                            avf.observeDeath(vm, reason -> {
+                                deathReason = reason;
+                                Log.i(TAG, "Windows AVF death reason=" + reason);
+                            });
+                            observingDeath = true;
+                            Log.i(TAG, "Windows AVF death callback registered");
+                        } catch (ReflectiveOperationException | RuntimeException | LinkageError absent) {
+                            Log.w(TAG, "Windows AVF death callback unavailable", absent);
+                        }
+                        avf.start(vm);
+                    } catch (Exception firstFailure) {
+                        if (!useHugepages) throw firstFailure;
+                        Log.w(TAG, "Windows VM start failed with hugepages=true; retrying with hugepages=false", firstFailure);
+                        if (vm != null) {
+                            try { avf.stop(vm); } catch (Exception ignored) {}
+                            vm = null;
+                        }
+                        useHugepages = false;
+                        avf = new WindowsAvfOwner(WindowsAvfOwner.rawConfig(context, wrapper, disk,
+                                effectiveAvf.memoryBytes(), AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()),
+                                boot == Boot.READ_ONLY_SETUP, recoveryDisk, false));
+                        vm = uart.createVm(avf);
+                        try {
+                            avf.observeDeath(vm, reason -> {
+                                deathReason = reason;
+                                Log.i(TAG, "Windows AVF death reason=" + reason);
+                            });
+                            observingDeath = true;
+                        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {}
+                        avf.start(vm);
                     }
-                    avf.start(vm);
                     phase = Phase.BOOTING;
                 }
                 watchdog.scheduleWithFixedDelay(this::checkGuest, 1, 1, TimeUnit.SECONDS);
@@ -220,6 +386,7 @@ final class WindowsSetupRuntime {
                 }
             }
             if (recoveryStaging != null && retainedAfterStopFailure == null) {
+                if (WindowsAvfOwner.isDebuggableQa(context)) saveRecoveryReport(recoveryStaging);
                 try (var files = Files.walk(recoveryStaging)) {
                     for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(file);
                 } catch (IOException cleanup) {
@@ -363,11 +530,19 @@ final class WindowsSetupRuntime {
         if (transport != null) transport.close();
     }
 
+    synchronized Object vm() { return vm; }
+    synchronized boolean installedBoot() { return boot == Boot.INSTALLED; }
+    synchronized boolean acceptsQaConnections() { return boot == Boot.INSTALLED && vm != null && !stopRequested && !exited; }
+    private synchronized boolean recoveryBoot() { return boot == Boot.RECOVERY; }
+
     /** Adapter for the existing H.264 receiver's app-owned AVF connection. */
     public ParcelFileDescriptor connectVsock(long port) throws IOException, ReflectiveOperationException {
         Object current;
         synchronized (this) {
-            if (port != 4055 || (phase != Phase.WAITING_DISPLAY && phase != Phase.DISPLAYING) || vm == null) {
+            boolean displayActive = phase == Phase.WAITING_DISPLAY || phase == Phase.DISPLAYING;
+            boolean qaMaintenance = port == 4056 && phase == Phase.DISPLAY_UNAVAILABLE
+                    && WindowsAvfOwner.isDebuggableQa(context);
+            if ((port != 4055 && port != 4056 && port != 4057) || (!displayActive && !qaMaintenance) || vm == null) {
                 throw new IOException("Windows Setup display socket is unavailable");
             }
             current = vm;

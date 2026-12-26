@@ -129,12 +129,21 @@ final class UbuntuLaunchFlow {
         int refreshHz = requestedRefreshHz();
         var media = prepared.media();
         Object configuration = configuration(media.kernel(), media.disk(), false, true, prepared.mavk(), refreshHz,
-                false, mode);
+                false, mode, true);
         recordDisplayBoot(prepared.installed(), false, true, prepared.mavk(), refreshHz);
         if (prepared.handoff()) workspace.markHandoffPending();
         guestRevision = 0;
         launchDiagnostic("VM_RUN_BEGIN", "profile=" + (prepared.mavk() ? "MAVK" : "PERSISTENT"));
-        Object vm = host.launch(configuration, "ubuntu-persistent-serial.log");
+        Object vm;
+        try {
+            vm = host.launch(configuration, "ubuntu-persistent-serial.log");
+        } catch (Exception firstFailure) {
+            if (firstFailure instanceof java.util.concurrent.CancellationException) throw firstFailure;
+            android.util.Log.w("UAVF-AVF", "Ubuntu launch failed with hugepages=true; retrying with hugepages=false", firstFailure);
+            Object fallbackConfig = configuration(media.kernel(), media.disk(), false, true, prepared.mavk(), refreshHz,
+                    false, mode, false);
+            vm = host.launch(fallbackConfig, "ubuntu-persistent-serial.log");
+        }
         launchDiagnostic("VM_RUN_RETURNED", "durationMs=" + elapsedLaunchMs());
         if (lifecycle.state() == VmLifecycle.State.ERROR || lifecycle.state() == VmLifecycle.State.STOPPED) {
             launchDiagnostic("VM_RUN_NOT_ACTIVE", "lifecycle=" + lifecycle.state());
@@ -205,11 +214,20 @@ final class UbuntuLaunchFlow {
                 : prepared.layout() == com.example.winavf.storage.UbuntuLiveMedia.Profile.SOFTWARE_X11
                 ? GraphicsProfile.Mode.SOFTWARE_X11 : GraphicsProfile.requested(preferences);
         Object configuration = configuration(prepared.kernel(), prepared.disk(),
-                profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true, mode);
+                profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true, mode, true);
         prepared.invalidateReadyMarker();
         recordDisplayBoot(false, true, profile.supportsEncodedDisplay(), mavk, refreshHz);
         launchDiagnostic("VM_RUN_BEGIN", "profile=" + profile.name() + ",mavk=" + mavk);
-        Object vm = host.launch(configuration, "frame-bridge-test-serial.log");
+        Object vm;
+        try {
+            vm = host.launch(configuration, "frame-bridge-test-serial.log");
+        } catch (Exception firstFailure) {
+            if (firstFailure instanceof java.util.concurrent.CancellationException) throw firstFailure;
+            android.util.Log.w("UAVF-AVF", "Ubuntu Live launch failed with hugepages=true; retrying with hugepages=false", firstFailure);
+            Object fallbackConfig = configuration(prepared.kernel(), prepared.disk(),
+                    profile.disableUdmabuf, profile.hostVirgl, mavk, refreshHz, true, mode, false);
+            vm = host.launch(fallbackConfig, "frame-bridge-test-serial.log");
+        }
         launchDiagnostic("VM_RUN_RETURNED", "durationMs=" + elapsedLaunchMs());
         if (lifecycle.state() == VmLifecycle.State.ERROR || lifecycle.state() == VmLifecycle.State.STOPPED) {
             launchDiagnostic("VM_RUN_NOT_ACTIVE", "lifecycle=" + lifecycle.state());
@@ -227,13 +245,15 @@ final class UbuntuLaunchFlow {
 
     private Object configuration(File kernel, File disk, boolean disableUdmabuf,
                                   boolean hostVirgl, boolean mavk, int refreshHz, boolean temporary,
-                                  GraphicsProfile.Mode mode) throws Exception {
+                                  GraphicsProfile.Mode mode, boolean useHugepages) throws Exception {
         graphics = GraphicsProfile.resolve(preferences, activity.getIntent(), hostVirgl, mavk, mode);
         int requestedRam = preferences.getInt("linux_ram_gib", 4);
         // Live runs share Android's memory with the ISO filesystem cache.
         String ramPreference = temporary ? "ubuntu_live_ram_gib" : "linux_ram_gib";
         int effectiveRam = temporary ? preferences.getInt(ramPreference, 4) : requestedRam;
-        var verifiedProfile = preferences.contains(ramPreference) ? null : AvfLaunchProfile.current(activity);
+        int liveMiB = temporary ? preferences.getInt("ubuntu_live_ram_mib", 0) : 0;
+        if (liveMiB != 0) effectiveRam = liveMiB / 1024;
+        var verifiedProfile = liveMiB != 0 || preferences.contains(ramPreference) ? null : AvfLaunchProfile.current(activity);
         if (verifiedProfile != null && verifiedProfile.memoryBytes() % (1L << 30) == 0) {
             effectiveRam = (int) Math.min(effectiveRam, verifiedProfile.memoryBytes() >> 30);
         }
@@ -252,17 +272,18 @@ final class UbuntuLaunchFlow {
                 && requestsLocalDiskRepair(activity.getIntent());
         var media = new UbuntuVmConfig.Media(kernel, disk, null, inspectionDisk, repairDisk);
         boolean software2d = UbuntuVmConfig.software2d(preferences, hostVirgl, mavk);
-        String cpuTopology = AvfConfigAdapter.ubuntuTopology(activity, resources.memoryBytes(), resources.topology());
-        var options = new UbuntuVmConfig.Options(AvfGuest.UBUNTU_VM, resources.memoryBytes(), cpuTopology,
+        long memoryBytes = liveMiB == 0 ? resources.memoryBytes() : WorkspaceConfig.liveMemoryBytes(liveMiB);
+        String cpuTopology = AvfConfigAdapter.ubuntuTopology(activity, memoryBytes, resources.topology());
+        var options = new UbuntuVmConfig.Options(AvfGuest.UBUNTU_VM, memoryBytes, cpuTopology,
                 viewport.width, viewport.height, refreshHz, disableUdmabuf, hostVirgl, software2d, mavk, mode);
         String gpuProfile = UbuntuVmConfig.describeGpu(preferences, activity.getIntent(), options);
         appendReport("EFFECTIVE_LAUNCH_CONFIG session=" + launchSession + " " + gpuProfile
-                + ",ramBytes=" + resources.memoryBytes() + ",cpu=" + cpuTopology
+                + ",ramBytes=" + memoryBytes + ",cpu=" + cpuTopology
                 + ",display=" + (graphics.display() ? viewport.resolution() : "none") + ",refreshHz=" + refreshHz);
         launchDiagnostic("CONFIG_BUILD_BEGIN", gpuProfile);
-        Object config = UbuntuVmConfig.build(activity, preferences, activity.getIntent(), media, options);
+        Object config = UbuntuVmConfig.build(activity, preferences, activity.getIntent(), media, options, useHugepages);
         if (inspectionDisk != null) launchDiagnostic("INSTALLED_DISK_ATTACHED", repairDisk ? "read-write test repair" : "read-only");
-        launchDiagnostic("CONFIG_BUILT", "gpu=" + gpuProfile + ",ramBytes=" + resources.memoryBytes()
+        launchDiagnostic("CONFIG_BUILT", "gpu=" + gpuProfile + ",ramBytes=" + memoryBytes
                 + ",cpu=" + cpuTopology + ",display=" + viewport.resolution() + ",refreshHz=" + refreshHz);
         return config;
     }

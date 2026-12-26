@@ -2,6 +2,7 @@
 package com.example.winavf;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 import android.os.ParcelFileDescriptor;
 import android.os.Binder;
 import android.os.IBinder;
@@ -27,18 +28,31 @@ final class WindowsAvfOwner {
 
     static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
                             boolean matchHostCpus, boolean readOnly, File recovery) throws ReflectiveOperationException {
+        return rawConfig(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly, recovery, true);
+    }
+
+    static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
+                            boolean matchHostCpus, boolean readOnly, File recovery,
+                            boolean useHugepages) throws ReflectiveOperationException {
         Class<?> custom = AvfConfigAdapter.imageType();
         Object customBuilder = AvfConfigAdapter.imageBuilder(custom, "VmRun", "", wrapper);
         AvfConfigAdapter.configureNetwork(customBuilder, false);
         AvfCapabilities.optional(customBuilder, "useAutoMemoryBalloon", boolean.class, true);
         Class<?> diskType = AvfCapabilities.type(custom.getName() + "$Disk");
-        if (recovery != null) AvfConfigAdapter.addDisk(customBuilder, diskType, recovery, true);
+        // Only the disposable QA recovery image accepts writes for a WinPE startup report.
+        if (recovery != null) AvfConfigAdapter.addDisk(customBuilder, diskType, recovery, !isDebuggableQa(context));
         AvfConfigAdapter.addDisk(customBuilder, diskType, disk, readOnly);
+        if ((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            File gpuStaging = new File(context.getFilesDir(), "uavf-gpu-staging.img");
+            if (gpuStaging.isFile() && gpuStaging.length() > 0) {
+                AvfConfigAdapter.addDisk(customBuilder, diskType, gpuStaging, true);
+            }
+        }
         Object image = AvfCapabilities.required(customBuilder, "build");
 
         Class<?> config = AvfCapabilities.type("android.system.virtualmachine.VirtualMachineConfig");
         Object builder = AvfConfigAdapter.vmBuilder(context, memoryBytes,
-                matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU");
+                matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU", useHugepages);
         AvfConfigAdapter.configureUart(builder);
         set(builder, "setCustomImageConfig", custom, image);
         Method toRaw = AvfCapabilities.declaredMethod(config, "toVsRawConfig");
@@ -46,6 +60,11 @@ final class WindowsAvfOwner {
         if (!AvfConfigAdapter.configureRawInput(raw))
             android.util.Log.i("UAVF-Windows", "AVF inputDevices is unavailable. Keeping framework defaults.");
         return raw;
+    }
+
+    static boolean isDebuggableQa(Context context) {
+        return "com.example.winavf.releaseqa".equals(context.getPackageName())
+                && (context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
     }
 
     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {

@@ -36,6 +36,7 @@ p.add_argument('--udfread-library',type=Path,
 p.add_argument('--windows-wim-library',type=Path,
                help='ARM64 Windows WIM conversion and WinPE staging library')
 p.add_argument('--windows-iso-boot-runtime',type=Path,help='Small WinPE runtime bundle for ISO-only Setup')
+p.add_argument('--windows-qa-recovery-relay',type=Path,help='Isolated headless WinPE maintenance binary')
 p.add_argument('--windows-guided-profile',type=Path,help='Directory containing the boot-file fingerprints of previously prepared Windows disks')
 p.add_argument('--compatibility-assets',type=Path,help='Verified additive diagnostic overlay; never replaces a baseline payload')
 p.add_argument('--compatibility-ubuntu-installer',type=Path,help='Audited replacement for the U-AVF 1.2.5 Ubuntu installer')
@@ -98,6 +99,17 @@ windows_runtime='assets/windows-setup/iso-boot-runtime.zip'
 windows_commands={'assets/windows-setup/'+name for name in
                   ('INSTALL.CMD','BASE.CMD','BOOTPREP.CMD','FIRSTBOT.CMD','DISPLAY.CMD')}
 windows_entries={}
+qa_recovery_relay = 'assets/windows-setup/qa-recovery-relay.exe'
+if a.windows_qa_recovery_relay:
+    if not (a.qa_isolated and a.qa_debuggable):
+        p.error('The recovery relay requires an isolated debuggable QA build')
+    relay = a.windows_qa_recovery_relay.read_bytes()
+    if not (64 <= len(relay) <= 2 * 1024**2 and relay[:2] == b'MZ'):
+        p.error('Invalid WinPE maintenance executable')
+    pe = struct.unpack_from('<I', relay, 60)[0]
+    if relay[pe:pe + 6] != b'PE\0\0\x64\xaa':
+        p.error('The WinPE maintenance executable must be ARM64')
+    windows_entries[qa_recovery_relay] = relay
 if a.windows_iso_boot_runtime:
     if a.windows_iso_boot_runtime.stat().st_size > 4 * 1024**2:
         p.error('The WinPE runtime bundle exceeds 4 MiB')
@@ -253,6 +265,8 @@ with zipfile.ZipFile(a.base) as original,zipfile.ZipFile(a.output/'resource-base
         product_ui['assets/product-ui/'+name] = repo/'android-app/assets/product-ui'/name
     for entry in original.infolist():
         if entry.filename=='assets/windows-setup/guided.delta':
+            continue
+        if entry.filename == qa_recovery_relay and not (a.qa_isolated and a.qa_debuggable):
             continue
         if entry.filename in replaced or entry.filename in product_ui or entry.filename in mavk_entries or entry.filename in windows_entries or entry.filename in compatibility_entries or entry.filename.startswith(('META-INF/','res/','assets/legal/')) or entry.filename=='classes.dex':continue
         data=original.read(entry.filename);result.writestr(entry,data)
