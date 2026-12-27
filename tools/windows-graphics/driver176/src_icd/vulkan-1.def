@@ -1,0 +1,8 @@
+LIBRARY vulkan-1.dll
+EXPORTS
+    vkCreateInstance
+    vkEnumerateInstanceExtensionProperties
+    vkEnumerateInstanceLayerProperties
+    vkEnumerateInstanceVersion
+    vkGetDeviceProcAddr
+    vkGetInstanceProcAddr
