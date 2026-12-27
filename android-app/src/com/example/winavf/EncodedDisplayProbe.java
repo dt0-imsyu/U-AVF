@@ -63,7 +63,11 @@ final class EncodedDisplayProbe {
     private volatile boolean sessionStreamEnded;
     private volatile boolean streamConnected;
     private volatile int captureGeneration;
+    private volatile int windowsRotationGeneration;
+    private volatile java.util.function.IntConsumer onWindowsRotationCapability;
     int captureGeneration(){return hasActiveDesktopFrame()?captureGeneration:0;}
+    int windowsPhysicalGridGeneration(){return hasActiveDesktopFrame()?windowsRotationGeneration:0;}
+    void onWindowsRotationCapability(java.util.function.IntConsumer callback){onWindowsRotationCapability=callback;}
     boolean retryableSessionEnd() { return sessionStreamEnded; }
     boolean streamConnected() { return streamConnected; }
     boolean hasDesktopFrame() { return firstFrame; }
@@ -298,6 +302,7 @@ final class EncodedDisplayProbe {
 
     private void receive(SurfaceHolder holder) {
         captureGeneration=0;
+        windowsRotationGeneration=0;
         try {
             synchronized (this) {
                 report = new PrintWriter(new FileOutputStream(new File(activity.getExternalFilesDir(null), "encoded-display-report.txt")));
@@ -347,9 +352,17 @@ final class EncodedDisplayProbe {
                         UvfDiagnosticPacket.length(header,generation);
                         byte[] text=new byte[length];readExactly(input,text);
                         diagnosticBytes+=length;
+                        String diag=new String(text,java.nio.charset.StandardCharsets.UTF_8);
+                        if(embedded && acceptNativeWindowsMode && captureGeneration>0
+                                && diag.contains("UAVF_WINDOWS_ROTATION_V1")) {
+                            int rotGen=captureGeneration;
+                            windowsRotationGeneration=rotGen;
+                            java.util.function.IntConsumer cb=onWindowsRotationCapability;
+                            if(cb!=null) main.post(() -> cb.accept(rotGen));
+                        }
                         // Metadata is not a decoded/presented frame; bounded log only.
                         if(diagnosticBytes<=1024*1024) synchronized(this) {
-                            report.print("GUEST_SOURCE ");report.print(new String(text,java.nio.charset.StandardCharsets.UTF_8));report.flush();
+                            report.print("GUEST_SOURCE ");report.print(diag);report.flush();
                         }
                         continue;
                     }

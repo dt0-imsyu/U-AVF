@@ -13,6 +13,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** Owns display connection epochs and the ordered UIN1 writer for one viewport. */
 final class DisplayConnection implements AutoCloseable {
@@ -173,6 +175,44 @@ final class DisplayConnection implements AutoCloseable {
             writeIfCurrent(stream, packet, required);
             return null;
         }).get(5, TimeUnit.SECONDS);
+    }
+
+    record RotationLink(int epoch, int generation, OutputStream stream) {}
+
+    synchronized RotationLink rotationLink(int generation) {
+        return closed || generation <= 0 || input == null
+                ? null : new RotationLink(epoch, generation, input);
+    }
+
+    private synchronized boolean current(RotationLink link) {
+        return !closed && link.epoch() == epoch && input == link.stream();
+    }
+
+    boolean queueWindowsRotation(RotationLink link, int delta, BooleanSupplier wanted,
+                                 Consumer<Boolean> complete) {
+        if (link == null || delta < 1 || delta > 3 || !current(link)) return false;
+        byte[] wire = packet(6, delta, 0x31544f52, link.generation());
+        try {
+            writer.execute(() -> {
+                boolean written = false;
+                try {
+                    synchronized (link.stream()) {
+                        if (current(link) && wanted.getAsBoolean()) {
+                            link.stream().write(wire);
+                            link.stream().flush();
+                            written = true;
+                        }
+                    }
+                } catch (IOException error) {
+                    Log.w("U-AVF", "Windows rotation write failed", error);
+                } finally {
+                    complete.accept(written);
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException closing) {
+            return false;
+        }
     }
 
     void drain() throws Exception {

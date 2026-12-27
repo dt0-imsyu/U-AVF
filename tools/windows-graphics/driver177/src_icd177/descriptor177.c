@@ -1,0 +1,939 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 ASEbrahim and MaliBridge contributors
+ *
+ * Descriptor update templates and private data.
+ *
+ * A template's data is laid out by the app (offsets and strides into its own structures). The
+ * server's copy of the template is created with packed entries instead, and every update packs
+ * the app's data the same way before sending it, so the server passes the blob straight on.
+ */
+#define _GNU_SOURCE
+#include "vkb_client.h"
+#include "write62_descriptor.h"
+#include "gen/vkb_client_gen.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct vkb_template {
+    uint32_t count;
+    size_t size;                          /* packed bytes */
+    VkDescriptorUpdateTemplateEntry *app; /* the app's entries */
+    size_t *packed;                       /* packed offset per entry */
+    size_t *elem;                         /* element size per entry (inline: 1) */
+} vkb_template;
+
+static size_t elem_size(VkDescriptorType t)
+{
+    switch (t) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        return sizeof(VkDescriptorImageInfo);
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+        return sizeof(VkDescriptorBufferInfo);
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        return sizeof(VkBufferView);
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+        return 1;
+    default:
+        return 8;
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateDescriptorUpdateTemplate(VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
+                                                                       const VkAllocationCallbacks *pAllocator,
+                                                                       VkDescriptorUpdateTemplate *pTemplate)
+{
+    uint32_t n = pCreateInfo->descriptorUpdateEntryCount;
+    vkb_template *t = calloc(1, sizeof(*t));
+    t->count = n;
+    t->app = calloc(n ? n : 1, sizeof(*t->app));
+    t->packed = calloc(n ? n : 1, sizeof(size_t));
+    t->elem = calloc(n ? n : 1, sizeof(size_t));
+    VkDescriptorUpdateTemplateEntry *packed = calloc(n ? n : 1, sizeof(*packed));
+    size_t off = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkDescriptorUpdateTemplateEntry *e = &pCreateInfo->pDescriptorUpdateEntries[i];
+        t->app[i] = *e;
+        size_t es = elem_size(e->descriptorType);
+        t->elem[i] = es;
+        t->packed[i] = off;
+        packed[i] = *e;
+        packed[i].offset = off;
+        packed[i].stride = es;
+        off += (es * e->descriptorCount + 7) & ~(size_t)7;
+    }
+    t->size = off;
+    VkDescriptorUpdateTemplateCreateInfo ci = *pCreateInfo;
+    ci.pDescriptorUpdateEntries = packed;
+    VkResult r = vkb_wire_vkCreateDescriptorUpdateTemplate(device, &ci, pAllocator, pTemplate);
+    free(packed);
+    if (r != VK_SUCCESS) {
+        free(t->app);
+        free(t->packed);
+        free(t->elem);
+        free(t);
+        return r;
+    }
+    vkb_map_put(&vkb_dev(device)->templates, (uint64_t)*pTemplate, t);
+    return r;
+}
+
+static void template_free(vkb_template *t)
+{
+    if (!t) return;
+    free(t->app);
+    free(t->packed);
+    free(t->elem);
+    free(t);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate tmpl,
+                                                                    const VkAllocationCallbacks *pAllocator)
+{
+    if (!tmpl) return;
+    template_free(vkb_map_remove(&vkb_dev(device)->templates, (uint64_t)tmpl));
+    vkb_wire_vkDestroyDescriptorUpdateTemplate(device, tmpl, pAllocator);
+}
+
+static void pack(const vkb_template *t, const void *pData, uint8_t *out)
+{
+    const uint8_t *src = pData;
+    for (uint32_t i = 0; i < t->count; i++) {
+        const VkDescriptorUpdateTemplateEntry *e = &t->app[i];
+        uint8_t *dst = out + t->packed[i];
+        if (e->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            memcpy(dst, src + e->offset, e->descriptorCount);
+            continue;
+        }
+        size_t es = t->elem[i];
+        for (uint32_t j = 0; j < e->descriptorCount; j++) memcpy(dst + j * es, src + e->offset + (size_t)j * e->stride, es);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate tmpl,
+                                                                    const void *pData)
+{
+    extern void w62_update_template(vkb_device *, VkDescriptorSet, uint32_t, const VkDescriptorUpdateTemplateEntry *, const void *);
+    vkb_device *dev = vkb_dev(device);
+    vkb_template *t = vkb_map_get(&dev->templates, (uint64_t)tmpl);
+    if (!t) {
+        w62_poison_set(dev, set);
+        VKB_ERR("vkUpdateDescriptorSetWithTemplate with an unknown template");
+        return;
+    }
+    w62_update_template(dev, set, t->count, t->app, pData);
+    vkb_call c;
+    vkb_call_begin(&c, VKB_CMD_vkbDescUpdateRaw, dev->obj.table);
+    vkb_enc_u64(&c.e, dev->obj.remote);
+    vkb_enc_bytes(&c.e, &set, sizeof(set));
+    vkb_enc_bytes(&c.e, &tmpl, sizeof(tmpl));
+    /* Packed straight into the request. */
+    vkb_enc_u8(&c.e, 1);
+    vkb_enc_u64(&c.e, t->size);
+    size_t at = vkb_enc_raw(&c.e, NULL, t->size);
+    if (!c.e.oom) pack(t, pData, c.e.buf + at);
+    if (!vkb_call_exec_async(&c)) w62_poison_set(dev, set);
+}
+
+/*
+ * vkUpdateDescriptorSets, packed (vkbUpdateDescSets, server_dsmap.c): DXVK writes every binding
+ * of the set it just allocated, one VkWriteDescriptorSet per binding, ~1 KB per update in the
+ * generic encoding (64-byte structs, chain ends, presence bytes, whole image infos) - 29 MB/s of
+ * Subnautica's 45 MB/s over the bridge (2026-10-12). Per write: a u32 (type | UDS_SET new set |
+ * UDS_RANGE explicit element and count | binding << 8), the set when it changes, element and
+ * count unless 0 and 1, then per descriptor only what its type reads (a sampled image: view and
+ * layout). Copies, pNext chains and types beyond the core ones go the generic way, as does
+ * everything unless VKBRIDGE_DESC_PACK=1 (off by default, conn.c vkb_desc_packed).
+ */
+#define UDS_SET 0x10u
+#define UDS_RANGE 0x20u
+
+static size_t uds_desc_size(VkDescriptorType t)
+{
+    switch (t) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        return 8;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        return 20;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        return 12;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+        return 24;
+    default:
+        return 0;
+    }
+}
+
+/* Packed updates are capped at VKBRIDGE_DESC_PACK_MAX bytes (4096 by default, 0: no cap); bigger
+ * ones go the generic way. Elden Ring (vkd3d-proton) fills its descriptor heaps at start with a
+ * handful of updates of up to a million descriptors each; packed, those left the picture with
+ * garbage textures on the S11 Ultra (2026-10-28: wrong-colour blocks, speckled floors, broken
+ * glyphs), the same updates sent the generic way do not. The packed bytes were checked against the
+ * app's writes for 8.4M calls and matched. DXVK's per-draw updates, what packing is for, are well
+ * under 4 KB. */
+static size_t pack_max(void)
+{
+    static long v = -1;
+    if (v < 0) {
+        const char *e = getenv("VKBRIDGE_DESC_PACK_MAX");
+        v = e && *e ? atol(e) : 4096;
+        if (v < 0) v = 0;
+    }
+    return (size_t)v;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkUpdateDescriptorSets(VkDevice device, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc,
+                                                         const VkCopyDescriptorSet *cp)
+{
+    size_t size = 12;
+    VkDescriptorSet prev = VK_NULL_HANDLE;
+    int packable = nc == 0 && nw > 0 && vkb_desc_packed();
+    for (uint32_t i = 0; i < nw && packable; i++) {
+        VkDescriptorType t = w[i].descriptorType;
+        size_t ds = uds_desc_size(t);
+        int has = !ds                                                                     ? 0
+                  : t == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ? w[i].pTexelBufferView != NULL
+                  : ds == 24                                                              ? w[i].pBufferInfo != NULL
+                                                                                          : w[i].pImageInfo != NULL;
+        if (w[i].pNext || !has || !w[i].dstSet || !w[i].descriptorCount || w[i].dstBinding >= (1u << 24)) packable = 0;
+        size += 4 + (w[i].dstSet != prev ? 8 : 0) + (w[i].dstArrayElement || w[i].descriptorCount != 1 ? 8 : 0) +
+                ds * w[i].descriptorCount;
+        prev = w[i].dstSet;
+    }
+    if (packable && pack_max() && size > pack_max()) packable = 0;
+    if (!packable) {
+        vkb_wire_vkUpdateDescriptorSets(device, nw, w, nc, cp);
+        return;
+    }
+    vkb_device *dev = vkb_dev(device);
+    vkb_call c;
+    vkb_call_begin(&c, VKB_CMD_vkbUpdateDescSets, dev->obj.table);
+    size_t at = vkb_enc_raw(&c.e, NULL, size);
+    if (c.e.oom) {
+        w62_update_begin(dev,nw,w,nc,cp);
+        vkb_call_exec_async(&c); /* reports the failure and releases the call */
+        w62_update_end(dev,nw,w,nc,cp,0);
+        return;
+    }
+    uint8_t *o = c.e.buf + at;
+#define PUT(v)                      \
+    do {                            \
+        __typeof__(v) v_ = (v);     \
+        memcpy(o, &v_, sizeof(v_)); \
+        o += sizeof(v_);            \
+    } while (0)
+    PUT(dev->obj.remote);
+    PUT(nw);
+    prev = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < nw; i++) {
+        const VkWriteDescriptorSet *x = &w[i];
+        int ranged = x->dstArrayElement || x->descriptorCount != 1;
+        PUT((uint32_t)x->descriptorType | (x->dstSet != prev ? UDS_SET : 0) | (ranged ? UDS_RANGE : 0) | x->dstBinding << 8);
+        if (x->dstSet != prev) PUT((uint64_t)x->dstSet);
+        prev = x->dstSet;
+        if (ranged) {
+            PUT(x->dstArrayElement);
+            PUT(x->descriptorCount);
+        }
+        for (uint32_t j = 0; j < x->descriptorCount; j++) {
+            switch (x->descriptorType) {
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                PUT((uint64_t)x->pImageInfo[j].sampler);
+                break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                PUT((uint64_t)x->pImageInfo[j].sampler);
+                /* fall through */
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                PUT((uint64_t)x->pImageInfo[j].imageView);
+                PUT((uint32_t)x->pImageInfo[j].imageLayout);
+                break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                PUT((uint64_t)x->pTexelBufferView[j]);
+                break;
+            default:
+                PUT((uint64_t)x->pBufferInfo[j].buffer);
+                PUT((uint64_t)x->pBufferInfo[j].offset);
+                PUT((uint64_t)x->pBufferInfo[j].range);
+                break;
+            }
+        }
+    }
+#undef PUT
+    w62_update_begin(dev,nw,w,nc,cp);
+    int w62_ack=vkb_call_exec_async(&c);
+    w62_update_end(dev,nw,w,nc,cp,w62_ack&&!vkb_async_results());
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate tmpl,
+                                                                        VkPipelineLayout layout, uint32_t set, const void *pData)
+{
+    vkb_cmdbuf *cb = vkb_cb(commandBuffer);
+    vkb_template *t = vkb_map_get(&cb->device->templates, (uint64_t)tmpl);
+    if (!t) {
+        VKB_ERR("vkCmdPushDescriptorSetWithTemplateKHR with an unknown template");
+        return;
+    }
+    vkb_enc *e = vkb_cmd_record_begin(commandBuffer, VKB_CMD_vkbPushDescRaw);
+    if (!e) return;
+    vkb_enc_u64(e, cb->obj.remote);
+    vkb_enc_bytes(e, &tmpl, sizeof(tmpl));
+    vkb_enc_bytes(e, &layout, sizeof(layout));
+    vkb_enc_u32(e, set);
+    vkb_enc_u8(e, 1);
+    vkb_enc_u64(e, t->size);
+    size_t at = vkb_enc_raw(e, NULL, t->size);
+    if (!e->oom) pack(t, pData, e->buf + at);
+    vkb_cmd_record_end(commandBuffer);
+}
+
+/* ------------------------------------------------------------------ private data (client-local) */
+
+typedef struct vkb_private_slot {
+    vkb_map values;
+} vkb_private_slot;
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreatePrivateDataSlot(VkDevice device, const VkPrivateDataSlotCreateInfo *pCreateInfo,
+                                                              const VkAllocationCallbacks *pAllocator, VkPrivateDataSlot *pSlot)
+{
+    (void)device;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    vkb_private_slot *s = calloc(1, sizeof(*s));
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    vkb_map_init(&s->values);
+    *pSlot = (VkPrivateDataSlot)(uintptr_t)s;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyPrivateDataSlot(VkDevice device, VkPrivateDataSlot slot, const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)pAllocator;
+    vkb_private_slot *s = (vkb_private_slot *)(uintptr_t)slot;
+    if (!s) return;
+    vkb_map_destroy(&s->values);
+    free(s);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkSetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+                                                       VkPrivateDataSlot slot, uint64_t data)
+{
+    (void)device;
+    (void)objectType;
+    vkb_private_slot *s = (vkb_private_slot *)(uintptr_t)slot;
+    vkb_map_put(&s->values, objectHandle, (void *)(uintptr_t)data);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkGetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+                                                   VkPrivateDataSlot slot, uint64_t *pData)
+{
+    (void)device;
+    (void)objectType;
+    vkb_private_slot *s = (vkb_private_slot *)(uintptr_t)slot;
+    *pData = (uint64_t)(uintptr_t)vkb_map_get(&s->values, objectHandle);
+}
+
+/* ------------------------------------------------------------------ debug utils (no-ops) */
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
+{
+    (void)device;
+    (void)pNameInfo;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkSetDebugUtilsObjectTagEXT(VkDevice device, const VkDebugUtilsObjectTagInfoEXT *pTagInfo)
+{
+    (void)device;
+    (void)pTagInfo;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkQueueBeginDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+    (void)queue;
+    (void)pLabelInfo;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkQueueEndDebugUtilsLabelEXT(VkQueue queue)
+{
+    (void)queue;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkQueueInsertDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+    (void)queue;
+    (void)pLabelInfo;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateDebugUtilsMessengerEXT(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT *pCreateInfo,
+                                                                     const VkAllocationCallbacks *pAllocator, VkDebugUtilsMessengerEXT *pMessenger)
+{
+    (void)instance;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    static uint64_t next = 1;
+    *pMessenger = (VkDebugUtilsMessengerEXT)(uintptr_t)__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMessengerEXT messenger,
+                                                                  const VkAllocationCallbacks *pAllocator)
+{
+    (void)instance;
+    (void)messenger;
+    (void)pAllocator;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkSubmitDebugUtilsMessageEXT(VkInstance instance, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                               VkDebugUtilsMessageTypeFlagsEXT types,
+                                                               const VkDebugUtilsMessengerCallbackDataEXT *pData)
+{
+    (void)instance;
+    (void)severity;
+    (void)types;
+    (void)pData;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkCmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer,
+                                                                       const VkPushDescriptorSetWithTemplateInfo *pInfo)
+{
+    vkb_ep_vkCmdPushDescriptorSetWithTemplate(commandBuffer, pInfo->descriptorUpdateTemplate, pInfo->layout, pInfo->set, pInfo->pData);
+}
+
+/* ------------------------------------------------------------------ host image copy (not offered) */
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCopyMemoryToImage(VkDevice device, const VkCopyMemoryToImageInfo *pInfo)
+{
+    (void)device;
+    (void)pInfo;
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCopyImageToMemory(VkDevice device, const VkCopyImageToMemoryInfo *pInfo)
+{
+    (void)device;
+    (void)pInfo;
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCopyImageToImage(VkDevice device, const VkCopyImageToImageInfo *pInfo)
+{
+    (void)device;
+    (void)pInfo;
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkTransitionImageLayout(VkDevice device, uint32_t transitionCount,
+                                                              const VkHostImageLayoutTransitionInfo *pTransitions)
+{
+    (void)device;
+    (void)transitionCount;
+    (void)pTransitions;
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+/* ------------------------------------------------------------------ descriptor set batching */
+
+/*
+ * DXVK allocates a descriptor set (or two) per draw; one round trip each was most of a frame's
+ * time. Sets are allocated from the server in batches per (pool, layout) and handed out here. A
+ * pool's reset or destruction drops what was cached for it (the reset freed those sets anyway).
+ *
+ * Where it can, the client keeps the pool's books: what each layout takes of every descriptor
+ * type, and what the pool has left. A batch then asks for no more than fits, and a pool that is
+ * full answers VK_ERROR_OUT_OF_POOL_MEMORY here, without a round trip (DXVK fills a pool every few
+ * hundred draws). Pools and layouts the books cannot follow (sets freed one by one, inline uniform
+ * blocks, mutable or variable-count descriptors) go by the driver's answers: a batch that does not
+ * fit falls back to what the app asked for, so the app sees the out-of-pool error when it would.
+ */
+#define DS_BATCH 256
+#define DS_TYPES 12 /* VK_DESCRIPTOR_TYPE_SAMPLER..INPUT_ATTACHMENT, then ACCELERATION_STRUCTURE_KHR */
+
+static int ds_type_index(VkDescriptorType t)
+{
+    if ((uint32_t)t <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) return (int)t;
+    if (t == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) return 11;
+    return -1;
+}
+
+typedef struct ds_cache {
+    VkDescriptorPool pool;
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet sets[DS_BATCH];
+    uint32_t n;
+    uint32_t batch;              /* grows from 4 to the pool's max_batch while the pool keeps up */
+    struct ds_cache *next;       /* hash chain */
+    struct ds_cache *pnext;      /* the pool's caches */
+} ds_cache;
+
+static pthread_mutex_t ds_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Pools, layouts and caches are found by hash: DXVK on an Unreal game makes thousands of each,
+ * and walking lists of them on every allocation took half of DXVK's submission thread (Deep
+ * Rock Galactic at ~5 fps on the tablet, 2026-10-11). */
+#define DS_HB 4096
+static unsigned ds_hash(uint64_t k)
+{
+    k ^= k >> 29;
+    k *= 0xbf58476d1ce4e5b9ull;
+    k ^= k >> 32;
+    return (unsigned)k & (DS_HB - 1);
+}
+static ds_cache *ds_caches[DS_HB];
+
+/* Pools the app made, with the batch they allow: a pool sized for exactly what the app will
+ * allocate (DXVK's sampler pool) must not lose capacity to prefetching. */
+typedef struct ds_pool {
+    VkDescriptorPool pool;
+    uint32_t max_batch;
+    int books;                   /* capacity below is kept */
+    uint32_t max_sets, sets_left;
+    uint32_t size[DS_TYPES], left[DS_TYPES];
+    uint32_t grown;              /* pools' worth added to the books since the last reset */
+    ds_cache *caches;
+    struct ds_pool *next;        /* hash chain */
+} ds_pool;
+static ds_pool *ds_pools[DS_HB];
+
+/* Layouts with what one set of them takes; known = 0 when the books cannot follow it. */
+typedef struct ds_layout {
+    VkDescriptorSetLayout layout;
+    int known;
+    uint32_t count[DS_TYPES];
+    struct ds_layout *next;      /* hash chain */
+} ds_layout;
+static ds_layout *ds_layouts[DS_HB];
+
+static ds_pool *pool_find(VkDescriptorPool pool)
+{
+    for (ds_pool *p = ds_pools[ds_hash((uint64_t)pool)]; p; p = p->next)
+        if (p->pool == pool) return p;
+    return NULL;
+}
+
+static ds_layout *layout_find(VkDescriptorSetLayout layout)
+{
+    for (ds_layout *l = ds_layouts[ds_hash((uint64_t)layout)]; l; l = l->next)
+        if (l->layout == layout) return l;
+    return NULL;
+}
+
+static unsigned cache_hash(VkDescriptorPool pool, VkDescriptorSetLayout layout)
+{
+    return ds_hash((uint64_t)pool * 31 ^ (uint64_t)layout);
+}
+
+static void cache_unhash(ds_cache *c)
+{
+    for (ds_cache **pp = &ds_caches[cache_hash(c->pool, c->layout)]; *pp; pp = &(*pp)->next)
+        if (*pp == c) {
+            *pp = c->next;
+            return;
+        }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo *ci,
+                                                                  const VkAllocationCallbacks *pAllocator, VkDescriptorSetLayout *pLayout)
+{
+    VkResult r = vkb_wire_vkCreateDescriptorSetLayout(device, ci, pAllocator, pLayout);
+    if (r != VK_SUCCESS) return r;
+    ds_layout *l = calloc(1, sizeof(*l));
+    if (!l) return r;
+    l->layout = *pLayout;
+    /* Binding flags only matter for variable counts; anything else in the chain is left alone. */
+    l->known = 1;
+    for (const VkBaseInStructure *n = ci->pNext; n; n = n->pNext) {
+        if (n->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+            l->known = 0;
+            continue;
+        }
+        const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf = (const void *)n;
+        for (uint32_t i = 0; i < bf->bindingCount; i++)
+            if (bf->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) l->known = 0;
+    }
+    for (uint32_t i = 0; i < ci->bindingCount && l->known; i++) {
+        int t = ds_type_index(ci->pBindings[i].descriptorType);
+        if (t < 0) l->known = 0;
+        else l->count[t] += ci->pBindings[i].descriptorCount;
+    }
+    pthread_mutex_lock(&ds_lock);
+    ds_layout **head = &ds_layouts[ds_hash((uint64_t)l->layout)];
+    l->next = *head;
+    *head = l;
+    pthread_mutex_unlock(&ds_lock);
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout,
+                                                               const VkAllocationCallbacks *pAllocator)
+{
+    w62_dsl_destroy(vkb_dev(device),layout);
+    if (!layout) return;
+    pthread_mutex_lock(&ds_lock);
+    for (ds_layout **pp = &ds_layouts[ds_hash((uint64_t)layout)]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->layout == layout) {
+            ds_layout *l = *pp;
+            *pp = l->next;
+            free(l);
+            break;
+        }
+    }
+    /* Sets cached for it stay allocated in their pools, but a new layout may get its handle.
+     * Rare (pipeline layouts live long): every pool's caches are looked at. */
+    for (unsigned b = 0; b < DS_HB; b++)
+        for (ds_pool *p = ds_pools[b]; p; p = p->next)
+            for (ds_cache **pp = &p->caches; *pp;) {
+                if ((*pp)->layout == layout) {
+                    ds_cache *c = *pp;
+                    *pp = c->pnext;
+                    cache_unhash(c);
+                    free(c);
+                } else {
+                    pp = &(*pp)->pnext;
+                }
+            }
+    pthread_mutex_unlock(&ds_lock);
+    vkb_wire_vkDestroyDescriptorSetLayout(device, layout, pAllocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *ci,
+                                                             const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pPool)
+{
+    VkResult r = vkb_wire_vkCreateDescriptorPool(device, ci, pAllocator, pPool);
+    if (r != VK_SUCCESS) return r;
+    ds_pool *p = calloc(1, sizeof(*p));
+    if (!p) return r;
+    p->pool = *pPool;
+    p->max_batch = ci->maxSets >= 256 ? ci->maxSets / 8 : 1;
+    if (p->max_batch > DS_BATCH) p->max_batch = DS_BATCH;
+    p->books = !ci->pNext && !(ci->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+    p->max_sets = p->sets_left = ci->maxSets;
+    for (uint32_t i = 0; i < ci->poolSizeCount && p->books; i++) {
+        int t = ds_type_index(ci->pPoolSizes[i].type);
+        if (t < 0) p->books = 0;
+        else p->size[t] += ci->pPoolSizes[i].descriptorCount;
+    }
+    memcpy(p->left, p->size, sizeof(p->left));
+    VKB_DBG("descriptor pool: maxSets %u, %u pool sizes, prefetch up to %u%s", ci->maxSets, ci->poolSizeCount,
+            p->max_batch, p->books ? ", capacity tracked" : "");
+    pthread_mutex_lock(&ds_lock);
+    ds_pool **head = &ds_pools[ds_hash((uint64_t)p->pool)];
+    p->next = *head;
+    *head = p;
+    pthread_mutex_unlock(&ds_lock);
+    return r;
+}
+
+/* create: p is the pool's record (caches exist only for pools the books know). */
+static ds_cache *ds_find(VkDescriptorPool pool, VkDescriptorSetLayout layout, ds_pool *create)
+{
+    ds_cache **head = &ds_caches[cache_hash(pool, layout)];
+    for (ds_cache *c = *head; c; c = c->next)
+        if (c->pool == pool && c->layout == layout) return c;
+    if (!create) return NULL;
+    ds_cache *c = calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->pool = pool;
+    c->layout = layout;
+    c->batch = 4;
+    c->next = *head;
+    *head = c;
+    c->pnext = create->caches;
+    create->caches = c;
+    return c;
+}
+
+/* A reset frees the pool's sets, cached ones included; destruction also forgets the pool. The
+ * learned batch size survives a reset (pools are reset every frame). */
+static void ds_drop_pool(VkDescriptorPool pool, int destroy)
+{
+    pthread_mutex_lock(&ds_lock);
+    ds_pool *p = pool_find(pool);
+    if (p) {
+        for (ds_cache *c = p->caches, *nx; c; c = nx) {
+            nx = c->pnext;
+            if (destroy) {
+                cache_unhash(c);
+                free(c);
+            } else {
+                c->n = 0;
+            }
+        }
+        if (destroy) p->caches = NULL;
+    }
+    if (p && !destroy) {
+        p->sets_left = p->max_sets;
+        memcpy(p->left, p->size, sizeof(p->left));
+        p->grown = 0;
+    }
+    pthread_mutex_unlock(&ds_lock);
+}
+
+/* How many sets of layout l still fit in pool p by the books; UINT32_MAX when not kept. */
+static uint32_t ds_fits(const ds_pool *p, const ds_layout *l)
+{
+    if (!p->books || !l || !l->known) return UINT32_MAX;
+    uint32_t n = p->sets_left;
+    for (int t = 0; t < DS_TYPES; t++)
+        if (l->count[t] && p->left[t] / l->count[t] < n) n = p->left[t] / l->count[t];
+    return n;
+}
+
+/* Fills the cache for (pool, layout) with `want` sets; returns the driver's result. */
+static VkResult ds_refill(VkDevice device, ds_pool *p, const ds_layout *l, ds_cache *c, uint32_t want)
+{
+    VkDescriptorSetLayout layouts[DS_BATCH];
+    for (uint32_t i = 0; i < want; i++) layouts[i] = c->layout;
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, c->pool, want, layouts};
+    VkResult r = vkb_wire_vkAllocateDescriptorSets(device, &ai, c->sets + c->n);
+    if (r != VK_SUCCESS) return r;
+    c->n += want;
+    if (ds_fits(p, l) != UINT32_MAX) {
+        p->sets_left -= want;
+        for (int t = 0; t < DS_TYPES; t++) p->left[t] -= want * l->count[t];
+    }
+    return r;
+}
+
+/*
+ * Sets the client names itself: with the pool's books kept and every layout known, whether the
+ * allocation fits is known here, so the sets get names (VKB_DS_TAG | n) at once and the server
+ * allocates the driver's sets without a reply (server_dsmap.c). All or nothing, as the spec has
+ * it. VK_ERROR_UNKNOWN: not for this path (a layout the books cannot follow).
+ */
+#define VKB_DS_TAG 0xDDDD000000000000ull /* server_dsmap.c: not a pointer, tagged or not */
+#define DS_NAMED_MAX 1024
+
+/* A set no pool like this one can hold (more of a type than the pool has, or a type it has none
+ * of): the server grows a pool by others of the same size (server_pools.c), so no growth helps. */
+static int ds_oversize(const ds_pool *p, const VkDescriptorSetAllocateInfo *ai)
+{
+    if (ai->descriptorSetCount > p->max_sets * 8) return 1;
+    for (uint32_t i = 0; i < ai->descriptorSetCount; i++) {
+        const ds_layout *l = layout_find(ai->pSetLayouts[i]);
+        if (!l || !l->known) continue;
+        for (int t = 0; t < DS_TYPES; t++)
+            if (l->count[t] > p->size[t]) return 1;
+    }
+    return 0;
+}
+
+/* Set by ds_allocate on this thread: the refusal was a pool full after its growth, the normal
+ * "pool full" DXVK and vkd3d-proton answer by moving on to another pool. Not a failure. */
+static __thread int ds_full_answer;
+uint32_t vkb_stat_pool_full; /* VKBRIDGE_STATS */
+
+static VkResult ds_alloc_named(VkDevice device, ds_pool *p, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out)
+{
+    static uint64_t next_name;
+    uint32_t n = ai->descriptorSetCount;
+    if (!n || n > DS_NAMED_MAX) return VK_ERROR_UNKNOWN;
+    uint64_t need[DS_TYPES] = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        const ds_layout *l = layout_find(ai->pSetLayouts[i]);
+        if (!l || !l->known) return VK_ERROR_UNKNOWN;
+        for (int t = 0; t < DS_TYPES; t++) need[t] += l->count[t];
+    }
+    if (n > p->sets_left) return VK_ERROR_OUT_OF_POOL_MEMORY;
+    for (int t = 0; t < DS_TYPES; t++)
+        if (need[t] > p->left[t]) return VK_ERROR_OUT_OF_POOL_MEMORY;
+    if (ds_oversize(p, ai)) return VK_ERROR_OUT_OF_POOL_MEMORY; /* the books add pools' worth; the server's pools stay this size */
+    vkb_device *dev = vkb_dev(device);
+    vkb_call c;
+    vkb_call_begin(&c, VKB_CMD_vkbAllocDescSets, dev->obj.table);
+    vkb_enc_u64(&c.e, dev->obj.remote);
+    vkb_enc_bytes(&c.e, &ai->descriptorPool, sizeof(ai->descriptorPool));
+    vkb_enc_u32(&c.e, n);
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = (VkDescriptorSet)(VKB_DS_TAG | __atomic_add_fetch(&next_name, 1, __ATOMIC_RELAXED));
+        vkb_enc_bytes(&c.e, &ai->pSetLayouts[i], sizeof(ai->pSetLayouts[i]));
+        vkb_enc_u64(&c.e, (uint64_t)out[i]);
+    }
+    if (!vkb_call_exec_async(&c)) {
+        for (uint32_t i = 0; i < n; i++) out[i] = VK_NULL_HANDLE;
+        return vkb_device_lost("vkAllocateDescriptorSets");
+    }
+    p->sets_left -= n;
+    for (int t = 0; t < DS_TYPES; t++) p->left[t] -= (uint32_t)need[t];
+    return VK_SUCCESS;
+}
+
+static VkResult ds_allocate(VkDevice device, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out);
+
+/* A refused allocation, with what the books said (Hades' Vulkan renderer drew black on sets it
+ * was refused, 2026-10-11). The first few only. */
+static void ds_report_failure(const VkDescriptorSetAllocateInfo *ai, VkResult r)
+{
+    static int told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) >= 12) return;
+    pthread_mutex_lock(&ds_lock);
+    ds_pool *p = pool_find(ai->descriptorPool);
+    const ds_layout *l = ai->descriptorSetCount ? layout_find(ai->pSetLayouts[0]) : NULL;
+    char line[512];
+    int len = snprintf(line, sizeof(line), "vkAllocateDescriptorSets refused (%d): %u set(s), pNext %s; pool %s", r, ai->descriptorSetCount,
+                       ai->pNext ? "set" : "none", p ? "" : "unknown");
+    if (p) {
+        len += snprintf(line + len, sizeof(line) - (size_t)len, "maxSets %u left %u books %d batch %u grown %u (pools' worth %u), left/size:",
+                        p->max_sets, p->sets_left, p->books, p->max_batch, p->grown, p->grown + 1);
+        for (int t = 0; t < DS_TYPES && len < (int)sizeof(line) - 24; t++)
+            if (p->size[t]) len += snprintf(line + len, sizeof(line) - (size_t)len, " t%d %u/%u", t, p->left[t], p->size[t]);
+    }
+    if (l) {
+        len += snprintf(line + len, sizeof(line) - (size_t)len, "; layout known %d needs:", l->known);
+        for (int t = 0; t < DS_TYPES && len < (int)sizeof(line) - 16; t++)
+            if (l->count[t]) len += snprintf(line + len, sizeof(line) - (size_t)len, " t%d %u", t, l->count[t]);
+    }
+    pthread_mutex_unlock(&ds_lock);
+    VKB_WARN("%s", line);
+}
+
+static __thread int ds_used_wire;
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out)
+{
+    ds_full_answer = 0;
+    ds_used_wire = 0;
+    VkResult r = ds_allocate(device, ai, out);
+    if (r == VK_SUCCESS && !ds_used_wire) {
+        w62_sets_allocated(vkb_dev(device), ai, out);
+    }
+    if (r != VK_SUCCESS && ds_full_answer) {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            VKB_INFO("descriptor pool full after growing to 8 pools' worth: handed back to the app, which moves on to another "
+                     "pool (normal for DXVK and vkd3d-proton; counted in VKBRIDGE_STATS, not said again)");
+        __atomic_add_fetch(&vkb_stat_pool_full, 1, __ATOMIC_RELAXED);
+    } else if (r != VK_SUCCESS) {
+        __atomic_add_fetch(&vkb_stat_refused, 1, __ATOMIC_RELAXED);
+        ds_report_failure(ai, r);
+    }
+    return r;
+}
+
+static VkResult ds_allocate(VkDevice device, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out)
+{
+    /* Variable descriptor counts and the like are per allocation: those go straight through.
+     * On Windows, server_dsmap.c supports VKB_CMD_vkbAllocDescSets (0-RT client-named sets)
+     * and DS_BATCH=256 fallback; enable whenever VKBRIDGE_SYNC / VKBRIDGE_NO_DS_BATCH are off. */
+    static int ds_opt_on = -1;
+    if (ds_opt_on < 0) {
+        const char *s = getenv("VKBRIDGE_SYNC");
+        const char *nb = getenv("VKBRIDGE_NO_DS_BATCH");
+        ds_opt_on = !(s && *s && strcmp(s, "0")) && !(nb && *nb && strcmp(nb, "0"));
+    }
+    if (ai->pNext || !ds_opt_on) {
+        ds_used_wire = 1;
+        return vkb_wire_vkAllocateDescriptorSets(device, ai, out);
+    }
+    pthread_mutex_lock(&ds_lock);
+    ds_pool *p = pool_find(ai->descriptorPool);
+    if (!p || p->max_batch <= 1) {
+        pthread_mutex_unlock(&ds_lock);
+        ds_used_wire = 1;
+        return vkb_wire_vkAllocateDescriptorSets(device, ai, out);
+    }
+    if (p->books) {
+        VkResult nr = ds_alloc_named(device, p, ai, out);
+        /* Past a pool's size, the server grows it by another like it (server_pools.c) and the
+         * books follow, up to 8 pools' worth per reset: enough for renderers that count on the
+         * driver allocating past maxSets (Hades' Vulkan renderer: 8192 sets a frame from a pool of
+         * 8192). Then "full" goes back to the app: DXVK retires a full pool and resets it once the
+         * GPU is done; never full, it kept allocating from one pool, never reset it, outgrew the
+         * server's 64 overflow pools and its sets came out null (Deep Rock Galactic hung loading). */
+        int oversize = nr == VK_ERROR_OUT_OF_POOL_MEMORY && ds_oversize(p, ai);
+        while (nr == VK_ERROR_OUT_OF_POOL_MEMORY && !oversize && p->grown < 7) {
+            p->grown++;
+            p->sets_left += p->max_sets;
+            for (int t = 0; t < DS_TYPES; t++) p->left[t] += p->size[t];
+            nr = ds_alloc_named(device, p, ai, out);
+        }
+        ds_full_answer = nr == VK_ERROR_OUT_OF_POOL_MEMORY && !oversize;
+        if (nr != VK_ERROR_UNKNOWN) {
+            pthread_mutex_unlock(&ds_lock);
+            return nr;
+        }
+    }
+    VkResult r = VK_SUCCESS;
+    uint32_t done = 0;
+    for (; done < ai->descriptorSetCount; done++) {
+        ds_cache *c = ds_find(ai->descriptorPool, ai->pSetLayouts[done], p);
+        if (!c) {
+            r = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+        }
+        if (c->batch > p->max_batch) c->batch = p->max_batch;
+        if (!c->n) {
+            const ds_layout *l = layout_find(c->layout);
+            uint32_t fits = ds_fits(p, l), want = c->batch < fits ? c->batch : fits;
+            if (!want) {
+                r = VK_ERROR_OUT_OF_POOL_MEMORY;
+                break;
+            }
+            r = ds_refill(device, p, l, c, want);
+            if ((r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) && want > 1) {
+                /* The driver disagrees with the batch (or the books): just what was asked for. */
+                c->batch = want / 2 > 4 ? want / 2 : 4;
+                r = ds_refill(device, p, l, c, 1);
+            } else if (r == VK_SUCCESS && c->batch < p->max_batch && want == c->batch) {
+                c->batch = c->batch * 2 > p->max_batch ? p->max_batch : c->batch * 2;
+            }
+            if (r != VK_SUCCESS) break;
+        }
+        out[done] = c->sets[--c->n];
+    }
+    if (r != VK_SUCCESS) {
+        /* None allocated, as the spec has it: what was taken goes back to the cache. */
+        for (uint32_t i = 0; i < done; i++) {
+            ds_cache *c = ds_find(ai->descriptorPool, ai->pSetLayouts[i], NULL);
+            if (c && c->n < DS_BATCH) c->sets[c->n++] = out[i];
+        }
+        for (uint32_t i = 0; i < ai->descriptorSetCount; i++) out[i] = VK_NULL_HANDLE;
+    }
+    pthread_mutex_unlock(&ds_lock);
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
+{
+    w62_pool_forget(vkb_dev(device),pool);
+    ds_drop_pool(pool, 0);
+    return vkb_wire_vkResetDescriptorPool(device, pool, flags);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks *pAllocator)
+{
+    w62_pool_forget(vkb_dev(device),pool);
+    if (!pool) return;
+    ds_drop_pool(pool, 1);
+    pthread_mutex_lock(&ds_lock);
+    for (ds_pool **pp = &ds_pools[ds_hash((uint64_t)pool)]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->pool == pool) {
+            ds_pool *p = *pp;
+            *pp = p->next;
+            free(p);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ds_lock);
+    vkb_wire_vkDestroyDescriptorPool(device, pool, pAllocator);
+}

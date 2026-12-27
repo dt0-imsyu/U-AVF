@@ -38,6 +38,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     private boolean directEnabled;
     private boolean directPresented;
     private boolean directFailed;
+    private WindowsPhysicalRotation physicalRotation;
 
     WindowsSessionViewport(Activity activity, Handler ui, RuntimeTransition transition, GuestDisplaySurfaces surfaces,
                            FrameSurfaceView frame, DisplayConnection connection, GuestInput input, Host host) {
@@ -125,6 +126,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     @Override public void detachDisplay() {
         displayLossGeneration++;
         directPresented = false;
+        if (physicalRotation != null) { physicalRotation.close(); physicalRotation = null; }
         input.releaseKeys();
         connection.begin();
         if (activity instanceof MainActivity ma) ma.applySessionRefreshRate(0);
@@ -159,12 +161,21 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
             if (compose != null) compose.bringToFront();
             host.geometry(surfaces.renderer().frameWidth(), surfaces.renderer().frameHeight());
             host.present(surfaces.renderer().frameWidth(), surfaces.renderer().frameHeight());
+            if (physicalRotation == null) {
+                boolean guestPortrait = surfaces.renderer().frameHeight() > surfaces.renderer().frameWidth();
+                physicalRotation = new WindowsPhysicalRotation(activity, ui, connection, () -> {
+                    EncodedDisplayProbe dec = surfaces.decoder();
+                    return dec == null ? null : connection.rotationLink(dec.windowsPhysicalGridGeneration());
+                }, guestPortrait);
+            }
+            physicalRotation.tryDispatch();
             android.util.Log.i("UAVF-WinMali", "Switched Windows viewport to direct 3-AHB MaliBridge SurfaceControl");
         }, reason -> {
             android.util.Log.w("UAVF-WinMali", "Windows MaliBridge inactive/fallback: " + reason);
             if (!surfaces.ownsMavk(mavkView) || !session.viewing(setup) || activity.isDestroyed()) return;
             directPresented = false;
             directFailed = true;
+            if (physicalRotation != null) { physicalRotation.close(); physicalRotation = null; }
             surfaces.setEncodedVisible(true);
             if (activity instanceof MainActivity ma) ma.applySessionRefreshRate(0);
         surfaces.closeMavk();
@@ -217,6 +228,11 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
         var decoder = new EncodedDisplayProbe(activity, setup, reqHz, () -> displayEnded(setup, surface, epoch), 640, 480);
         decoder.acceptNativeWindowsMode(setup.installedBoot() || setup.hasDisplayedFrame());
         decoder.onStreamGeometry(() -> updateGeometry(surface, decoder));
+        decoder.onWindowsRotationCapability(generation -> {
+            if (activity.isDestroyed() || !session.viewing(setup) || !directPresented
+                    || physicalRotation == null || generation <= 0) return;
+            physicalRotation.tryDispatch();
+        });
         surfaces.useDecoder(decoder);
         ensureWindowsMaliBridge(setup);
         decoder.startEmbedded(surface, stream -> {
