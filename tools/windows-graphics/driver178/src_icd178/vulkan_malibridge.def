@@ -1,0 +1,12 @@
+LIBRARY vulkan_malibridge.dll
+EXPORTS
+    uavf_avf_present
+    uavf_avf_wsi_acquire_raw
+    uavf_avf_wsi_create_raw
+    uavf_avf_wsi_present_mode
+    uavf_avf_wsi_present_raw
+    uavf_avf_wsi_retire_raw
+    uavf_qa35_probe_fence_status
+    vk_icdGetInstanceProcAddr
+    vk_icdGetPhysicalDeviceProcAddr
+    vk_icdNegotiateLoaderICDInterfaceVersion

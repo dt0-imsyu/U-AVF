@@ -201,10 +201,20 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
 
     fun dialogPermissions(title: String, body: String, commands: String): Boolean {
         if (!ownDialogs) return false
+        val shizuku = ShizukuAvfGranter.status(activity)
+        val statusNote = when (shizuku) {
+            ShizukuAvfGranter.Status.READY -> strings["shizuku_status_ready"]
+            ShizukuAvfGranter.Status.NEEDS_AUTH -> strings["shizuku_status_auth"]
+            ShizukuAvfGranter.Status.NOT_RUNNING -> strings["shizuku_status_stopped"]
+            else -> strings["shizuku_status_missing"]
+        }
+        val canGrant = shizuku == ShizukuAvfGranter.Status.READY || shizuku == ShizukuAvfGranter.Status.NEEDS_AUTH
         dialog = DialogState.Message(
             title = strings["dlg_permissions_title"],
-            body = strings["dlg_permissions_body"],
+            body = strings["dlg_permissions_body"] + "\n\n" + statusNote,
             monoBlock = commands,
+            shizukuActionLabel = strings["shizuku_grant_btn"],
+            shizukuActionEnabled = canGrant,
         )
         onDialogConfirm = null
         refresh()
@@ -398,6 +408,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             diagStatus = diagStatus,
             diagItems = diag.items,
             permissionsGranted = activity.composeHasAvfPermissions(),
+            shizukuStatus = ShizukuAvfGranter.status(activity).name,
             createOs = buildOs,
             createName = createName,
             createRamGiB = ram,
@@ -838,6 +849,35 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             val cm = activity.getSystemService(ClipboardManager::class.java)
             cm.setPrimaryClip(ClipData.newPlainText("OpenAVF diagnostics", text))
             showMessage(if (langCode == "ru") "Диагностика скопирована в буфер обмена" else "Diagnostics copied to clipboard")
+        } catch (t: Throwable) {
+            showMessage("Clipboard unavailable")
+        }
+    }
+
+    override fun grantAvfViaShizuku() {
+        ShizukuAvfGranter.requestOrGrant(activity) { granted, err ->
+            if (granted) {
+                dialog = null
+                onDialogConfirm = null
+                showMessage(strings["shizuku_grant_ok"])
+                activity.composeStartCompatibility()
+                refresh()
+            } else {
+                val base = strings["shizuku_grant_fail"]
+                showMessage(if (!err.isNullOrBlank()) "$base ($err)" else base)
+                refresh()
+            }
+        }
+    }
+
+    override fun copyAdbPermissions() {
+        val pkg = activity.packageName
+        val cmds = "adb shell pm grant $pkg android.permission.MANAGE_VIRTUAL_MACHINE\n" +
+            "adb shell pm grant $pkg android.permission.USE_CUSTOM_VIRTUAL_MACHINE"
+        try {
+            val cm = activity.getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newPlainText("OpenAVF ADB permissions", cmds))
+            showMessage(if (langCode == "ru") "ADB-команды скопированы в буфер обмена" else "ADB commands copied to clipboard")
         } catch (t: Throwable) {
             showMessage("Clipboard unavailable")
         }

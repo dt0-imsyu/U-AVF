@@ -162,11 +162,10 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
             host.geometry(surfaces.renderer().frameWidth(), surfaces.renderer().frameHeight());
             host.present(surfaces.renderer().frameWidth(), surfaces.renderer().frameHeight());
             if (physicalRotation == null) {
-                boolean guestPortrait = surfaces.renderer().frameHeight() > surfaces.renderer().frameWidth();
                 physicalRotation = new WindowsPhysicalRotation(activity, ui, connection, () -> {
                     EncodedDisplayProbe dec = surfaces.decoder();
                     return dec == null ? null : connection.rotationLink(dec.windowsPhysicalGridGeneration());
-                }, guestPortrait);
+                });
             }
             physicalRotation.tryDispatch();
             android.util.Log.i("UAVF-WinMali", "Switched Windows viewport to direct 3-AHB MaliBridge SurfaceControl");

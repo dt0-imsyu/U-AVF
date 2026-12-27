@@ -66,6 +66,8 @@ sealed class DialogState {
         val cancelLabel: String? = null,
         val destructive: Boolean = false,
         val monoBlock: String? = null,
+        val shizukuActionLabel: String? = null,
+        val shizukuActionEnabled: Boolean = false,
     ) : DialogState()
     data class Choice(
         override val title: String,
@@ -141,6 +143,7 @@ data class AppUiState(
     val diagStatus: String = "wait",
     val diagItems: List<DiagItem> = emptyList(),
     val permissionsGranted: Boolean = true,
+    val shizukuStatus: String = "NOT_INSTALLED",
     // create draft
     val createOs: OsKind = OsKind.WINDOWS,
     val createName: String = "",
@@ -200,6 +203,8 @@ interface OpenAvfActions {
 
     fun rerunDiagnostics()
     fun exportDiagnostics()
+    fun grantAvfViaShizuku()
+    fun copyAdbPermissions()
     fun showAbout()
     fun showPrivacy()
     fun showContact()

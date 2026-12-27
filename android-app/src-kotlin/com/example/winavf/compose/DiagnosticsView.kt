@@ -68,6 +68,34 @@ fun DiagnosticsView(
             Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (!state.permissionsGranted) {
+                val shizukuStatusText = when (state.shizukuStatus) {
+                    "READY" -> s["shizuku_status_ready"]
+                    "NEEDS_AUTH" -> s["shizuku_status_auth"]
+                    "NOT_RUNNING" -> s["shizuku_status_stopped"]
+                    else -> s["shizuku_status_missing"]
+                }
+                val shizukuCanGrant = state.shizukuStatus == "READY" || state.shizukuStatus == "NEEDS_AUTH"
+                Card(Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(s["dlg_permissions_title"], color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(shizukuStatusText, color = p.text2, fontSize = 12.sp, lineHeight = 18.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PrimaryButton(
+                                text = s["shizuku_grant_btn"],
+                                onClick = { actions.grantAvfViaShizuku() },
+                                small = true,
+                                enabled = shizukuCanGrant,
+                            )
+                            SecondaryButton(
+                                text = s["btn_copy_adb"],
+                                onClick = { actions.copyAdbPermissions() },
+                                small = true,
+                            )
+                        }
+                    }
+                }
+            }
             state.diagItems.forEach { item -> DiagRow(item) }
         }
 

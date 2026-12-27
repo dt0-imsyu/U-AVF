@@ -23,15 +23,14 @@ final class WindowsPhysicalRotation implements AutoCloseable {
     private boolean closed;
 
     WindowsPhysicalRotation(Activity activity, Handler ui, DisplayConnection connection,
-                            Supplier<DisplayConnection.RotationLink> linkSupplier,
-                            boolean guestStartsPortrait) {
+                            Supplier<DisplayConnection.RotationLink> linkSupplier) {
         this.activity = activity;
         this.ui = ui;
         this.connection = connection;
         this.linkSupplier = linkSupplier;
         int now = currentRotation();
         boolean hostPortrait = isPortraitViewport();
-        this.confirmedRotation = (hostPortrait == guestStartsPortrait) ? now : ((now + 1) & 3);
+        this.confirmedRotation = hostPortrait ? ((now + 1) & 3) : now;
         this.displayManager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
         this.listener = new DisplayManager.DisplayListener() {
             @Override public void onDisplayAdded(int displayId) {}

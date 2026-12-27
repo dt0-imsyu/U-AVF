@@ -109,9 +109,21 @@ fun OpenAvfDialog(dialog: DialogState, actions: OpenAvfActions) {
                         )
                     }
                     Spacer(Modifier.height(18.dp))
+                    if (dialog.shizukuActionLabel != null) {
+                        PrimaryButton(
+                            text = dialog.shizukuActionLabel,
+                            onClick = { actions.grantAvfViaShizuku() },
+                            enabled = dialog.shizukuActionEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)) {
                         if (dialog.cancelLabel != null) {
                             SecondaryButton(dialog.cancelLabel, { actions.dismissDialog() })
+                        }
+                        if (dialog.shizukuActionLabel != null && !dialog.monoBlock.isNullOrEmpty()) {
+                            SecondaryButton(s["btn_copy_adb"], { actions.copyAdbPermissions() })
                         }
                         PrimaryButton(
                             text = dialog.confirmLabel ?: s["btn_ok"],
