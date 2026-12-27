@@ -1,9 +1,10 @@
 # OpenAVF (`staging`)
 
-[https://img.shields.io/badge/Android-16%2B%20(AVF]-141414?style=flat-square)
-[https://img.shields.io/badge/Arch-ARM64-141414?style=flat-square]
-[https://img.shields.io/badge/Branch-staging-2b6cb0?style=flat-square]
-[https://img.shields.io/badge/License-Source--Available%20%2B%20OSS-141414?style=flat-square]
+![Platform](https://img.shields.io/badge/Android-16%2B%20(AVF)-141414?style=flat-square)
+![Arch](https://img.shields.io/badge/Arch-ARM64-141414?style=flat-square)
+![Branch](https://img.shields.io/badge/Branch-staging-2b6cb0?style=flat-square)
+![License](https://img.shields.io/badge/License-Source--Available%20%2B%20OSS-141414?style=flat-square)
+
 
 > [!NOTE]
 > Active development branch for **OpenAVF** (formerly U-AVF). Stable builds are published on [`main`](https://github.com/dt0-imsyu/U-AVF/tree/main) and in [Releases](https://github.com/dt0-imsyu/U-AVF/releases).
