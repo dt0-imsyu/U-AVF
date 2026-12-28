@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Zlib
-"""Adapt DXVK sharing, fences, and failed queue cleanup for the U-AVF ICD."""
+"""Adapt DXVK render passes, sharing, fences and queue cleanup for the U-AVF ICD."""
 
 import argparse
 from pathlib import Path
@@ -10,6 +10,26 @@ def edit(source: str, old: str, new: str) -> str:
     if source.count(old) != 1:
         raise SystemExit(f"Unexpected DXVK source: {old.splitlines()[0]}")
     return source.replace(old, new, 1)
+
+
+def mali_render_passes(src: Path) -> dict[Path, str]:
+    device = src / "dxvk/dxvk_device.cpp"
+    source = device.read_text(encoding="utf-8")
+    before = "    applyTristate(tilerMode, m_options.tilerMode);"
+    after = """    // Heaven 4.0 on r49p1 hits GROUP_ERROR_FATAL 0x3c1 with DXVK's
+    // tiler policy. Prefer primary recording and the normal flush policy.
+    // Keep tessellation enabled and respect explicit dxvk.tilerMode settings.
+    if (m_adapter->matchesDriver(VK_DRIVER_ID_ARM_PROPRIETARY, Version(49, 1, 0), Version(49, 2, 0))
+     && std::string_view(m_properties.core.properties.deviceName).rfind("Mali-G925", 0) == 0
+     && env::getExeName() == "Heaven.exe")
+      tilerMode = false;
+
+""" + before
+    if source.count(after) == 1:
+        return {}
+    source = edit(source, '#include "dxvk_device.h"',
+                  '#include "dxvk_device.h"\n#include "../util/util_env.h"\n#include <string_view>')
+    return {device: edit(source, before, after)}
 
 
 def queue_cleanup(src: Path) -> dict[Path, str]:
@@ -125,9 +145,16 @@ def queue_cleanup(src: Path) -> dict[Path, str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Dedicated DXVK build checkout")
-    src = parser.parse_args().source / "src"
+    parser.add_argument("--mali-only", action="store_true",
+                        help="Apply only the r49p1 render-pass fix to an existing QA DXVK checkout")
+    args = parser.parse_args()
+    src = args.source / "src"
+    files = mali_render_passes(src)
+    if args.mali_only:
+        for path, source in files.items():
+            path.write_text(source, encoding="utf-8")
+        return
     folder = src / "d3d11"
-    files = {}
 
     texture = folder / "d3d11_texture.cpp"
     source = edit(texture.read_text(encoding="utf-8"), """    HANDLE hSharedHandle;

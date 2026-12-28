@@ -53,6 +53,9 @@ if not dxvk_src.exists():
         cs_p.write_text(cs_txt.replace("m_condOnSync.notify_one();", "m_condOnSync.notify_all();"), encoding="utf-8")
         print("Applied dxvk_cs.cpp notify_all fix", flush=True)
 
+sp.run([sys.executable, str(Path(__file__).resolve().parents[1] / "prepare-uavf-dxvk.py"),
+        "--mali-only", str(dxvk_src)], check=True)
+
 env = os.environ.copy()
 env["PATH"] = f"{shim_dir};{NINJA_DIR};{LLVM};{env.get('PATH', '')}"
 
