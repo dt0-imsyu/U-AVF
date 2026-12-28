@@ -354,7 +354,7 @@ final class EncodedDisplayProbe {
                         diagnosticBytes+=length;
                         String diag=new String(text,java.nio.charset.StandardCharsets.UTF_8);
                         if(embedded && acceptNativeWindowsMode && captureGeneration>0
-                                && diag.contains("UAVF_WINDOWS_ROTATION_V1")) {
+                                && (diag.contains("UAVF_WINDOWS_ROTATION_V1") || diag.contains("UAVF_WINDOWS_ROTATION_V2"))) {
                             int rotGen=captureGeneration;
                             windowsRotationGeneration=rotGen;
                             java.util.function.IntConsumer cb=onWindowsRotationCapability;

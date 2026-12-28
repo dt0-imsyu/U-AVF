@@ -141,6 +141,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       this.restoreProductNavigation(savedState);
       guestSession.reconnectRunningFrameVmIfPresent();
       if (savedState == null) {
+         ThermalProbe.runAsync(this);
          var app = this.getApplicationContext();
          new Thread(() -> {
             try {
