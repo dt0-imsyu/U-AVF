@@ -25,7 +25,7 @@ BASE, T, R = args.base.resolve(), args.tools.resolve(), args.maintenance.resolve
 S6 = BASE / "stage6"
 SRC_179 = S6 / "src_icd179"
 OUT_179 = args.output.resolve()
-version = "179_2" if args.vidpn720 else "179_1"
+version = "179_4" if args.vidpn720 else "179_1"
 DST_DRV = OUT_179 / f"driver{version}"
 DST_DRV.mkdir(parents=True, exist_ok=False)
 SHA1 = args.publisher
@@ -65,10 +65,17 @@ base_flags = [
     "-Wno-int-to-pointer-cast",
     "-Wno-incompatible-pointer-types",
 ]
-# Keep the same QA object archive for all other commands.
+
+# Recompile user-mode ICD units with 179.4 optimizations across all 3 arches:
+# - phys179.c: 2000ms memory budget cache
+# - descriptor177.c: overflow pool leak safeguard (p->grown < 0)
+# - wsi179_3.c: retire completed writes for unmapped/freed allocations in q1390_publish_exact_all
+# - queue179_3.c: MAX_REFS=256 and 96ms q76_join window to eliminate gt=1 full-heap readbacks
 RECOMPILE_179 = {
     "physdev": Path(__file__).with_name("phys179.c"),
     "descriptor": Path(__file__).with_name("descriptor177.c"),
+    "wsi_win32": Path(__file__).with_name("wsi179_3.c"),
+    "queue1390": Path(__file__).with_name("queue179_3.c"),
 }
 
 
@@ -122,10 +129,15 @@ for row in Path(__file__).with_name("baseline.sha256").read_text(encoding="ascii
     digest, name = row.split()
     copy_pinned(BASE / "driver179" / name, name, digest)
 if args.vidpn720:
-    copy_pinned(args.vidpn720, "uavfgpu.sys",
-                "aba081b0573c037c70faacf87656a91ea72cfaf315daf9d4ccf243f9c02c46e7")
-    run([SIGNTOOL, "sign", "/v", "/fd", "SHA256", "/sha1", SHA1, "/s", "My",
-         str(DST_DRV / "uavfgpu.sys")], label="sign 720p KMD")
+    kmd_sha = hashlib.sha256(args.vidpn720.read_bytes()).hexdigest()
+    if kmd_sha == "aba081b0573c037c70faacf87656a91ea72cfaf315daf9d4ccf243f9c02c46e7":
+        shutil.copy2(args.vidpn720, DST_DRV / "uavfgpu.sys")
+        run([SIGNTOOL, "sign", "/v", "/fd", "SHA256", "/sha1", SHA1, "/s", "My",
+             str(DST_DRV / "uavfgpu.sys")], label="sign 720p KMD")
+    elif kmd_sha == "8bb3d7fc64f946e96b0120183400486af0f4775ce8a44444ee6d6fdd2693cffc":
+        shutil.copy2(args.vidpn720, DST_DRV / "uavfgpu.sys")
+    else:
+        raise ValueError(f"Unexpected vidpn720 KMD SHA256: {kmd_sha}")
 else:
     copy_pinned(BASE / "driver178/uavfgpu.sys", "uavfgpu.sys",
                 "4e79e17384870e05162234961f84a16feed8c7636b3d81b63819c9600f846262")
@@ -135,7 +147,7 @@ inf = Path(__file__).with_name("uavfgpu.inf").read_text(encoding="ascii")
 if args.vidpn720:
     if inf.count("31.0.179.1") != 1:
         raise ValueError("Unexpected baseline INF version")
-    inf = inf.replace("31.0.179.1", "31.0.179.2")
+    inf = inf.replace("31.0.179.1", "31.0.179.4")
 (DST_DRV / "uavfgpu.inf").write_text(inf, encoding="ascii", newline="\r\n")
 for arch, prefix in [("arm64", ""), ("arm64ec", "ec_"), ("x86", "x86_")]:
     rel = prefix + "vulkan_malibridge.dll"

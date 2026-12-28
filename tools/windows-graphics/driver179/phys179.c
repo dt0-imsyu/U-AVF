@@ -649,7 +649,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkGetPhysicalDeviceMemoryProperties2(VkPhysica
     if (vkb_physdev_ready(pd) && budget && !other_ext) {
         ULONGLONG now = GetTickCount64();
         pthread_mutex_lock(&bcache_lock);
-        if (bcache_pd == physicalDevice && (now - bcache_ms) < 250ULL) {
+        if (bcache_pd == physicalDevice && (now - bcache_ms) < 2000ULL) {
             pMemoryProperties->memoryProperties = pd->client_mem;
             memcpy(budget->heapBudget, bcache_b, sizeof(bcache_b));
             memcpy(budget->heapUsage, bcache_u, sizeof(bcache_u));
