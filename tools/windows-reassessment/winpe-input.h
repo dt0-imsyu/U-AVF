@@ -2,9 +2,19 @@
  * No input hook, driver, or desktop security override. */
 typedef struct {char magic[4];uint8_t kind,value;uint16_t reserved;int32_t x,y;} UinPacket;
 _Static_assert(sizeof(UinPacket)==16,"UIN1 ABI");
+#ifdef UAVF_WINDOWS_WORKSPACE_ROTATION
+#include "workspace-display-rotation.h"
+#include "workspace-pointer-grid.h"
+#endif
 typedef struct {
     SOCKET client;
     volatile LONG stopping,accepted,rejected;
+#ifdef UAVF_WINDOWS_WORKSPACE_ROTATION
+    UavfRotationOwner *rotation_owner;
+    uint32_t rotation_generation;
+    wchar_t exact_desktop[CCHDEVICENAME];
+    int reject_down;
+#endif
 #ifdef UAVF_QA_CAPTURE_LEASE
     volatile LONG64 *capture_until;
     uint32_t generation;
@@ -95,6 +105,14 @@ static DWORD WINAPI input_worker(void *arg) {
         if(got!=sizeof(p))break;
 #ifdef UAVF_QA_CAPTURE_LEASE
         if(capture_control(s,&p,GetTickCount64()))continue;
+#endif
+#ifdef UAVF_WINDOWS_WORKSPACE_ROTATION
+        if(p.kind==6 && !memcmp(p.magic,"UIN1",4) && !p.reserved &&
+           s->rotation_owner && p.value>=1 && p.value<=3 &&
+           (uint32_t)p.x==UAVF_UIN_ROTATION_MAGIC && (uint32_t)p.y==s->rotation_generation) {
+            InterlockedIncrement(uavf_rotation_apply(s->rotation_owner,p.value)?&s->accepted:&s->rejected);
+            continue;
+        }
 #endif
         InterlockedIncrement(inject_packet(&p)?&s->accepted:&s->rejected);
     }

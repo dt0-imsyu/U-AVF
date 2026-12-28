@@ -149,6 +149,9 @@ int wmain(int argc,wchar_t **argv) {
         fprintf(report,"OPTIONAL_CLIPBOARD_SIDECAR_PID=%lu; NOT_CLIPBOARD_PASS=1\n",pid);fflush(report);
     }
 #endif
+#ifdef UAVF_WINDOWS_WORKSPACE_ROTATION
+    UavfRotationOwner rotation_owner={0};
+#endif
     for(unsigned generation=1;generation&&(live||generation<=2);generation++) {
 #if !UAVF_DIRECT_ACCEPT
         if(!live) {
@@ -182,9 +185,18 @@ int wmain(int argc,wchar_t **argv) {
         DWORD timeout_ms=5000;setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,(char*)&timeout_ms,sizeof(timeout_ms));
         setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout_ms,sizeof(timeout_ms));
         int width=GetSystemMetrics(SM_CXSCREEN),height=GetSystemMetrics(SM_CYSCREEN);
+        UinState input_state={0};input_state.client=client;
+#ifdef UAVF_WINDOWS_WORKSPACE_ROTATION
+        DWORD running_session=0;
+        DEVMODEW desktop={0};
+        if(live && ProcessIdToSessionId(GetCurrentProcessId(),&running_session) &&
+           running_session && running_session==WTSGetActiveConsoleSessionId() &&
+           uavf_query_desktop_rotation(&desktop,input_state.exact_desktop)){
+            width=(int)desktop.dmPelsWidth;height=(int)desktop.dmPelsHeight;
+        }else input_state.exact_desktop[0]=L'\0';
+#endif
         if(width<2||height<2||width>4096||height>4096){closesocket(client);goto done;}
         UvfHeader hello={{'U','V','F','1'},1,4,1,generation,0,(uint16_t)width,(uint16_t)height,0,0,0};
-        UinState input_state={0};input_state.client=client;
 #ifdef UAVF_QA_CAPTURE_LEASE
         SECURITY_ATTRIBUTES inherit={sizeof(inherit),NULL,TRUE};
         HANDLE lease=live?CreateFileMappingW(INVALID_HANDLE_VALUE,&inherit,PAGE_READWRITE,0,sizeof(LONG64),NULL):NULL;
@@ -200,6 +212,16 @@ int wmain(int argc,wchar_t **argv) {
         fprintf(report,"CLOCK_SEND_END OK=%d WSA=%d\n",hello_sent,WSAGetLastError());fflush(report);
         if(hello_sent)while(got<8){int r=recv(client,((char*)&host_clock)+got,8-got,0);if(r<=0)break;got+=r;}
         fprintf(report,"CLOCK_ACK_BYTES=%d WSA=%d\n",got,WSAGetLastError());fflush(report);
+#ifdef UAVF_WINDOWS_WORKSPACE_ROTATION
+        if(got==8 && input_state.exact_desktop[0]){
+            static const char cap[]="UAVF_WINDOWS_ROTATION_V1";
+            UvfHeader announce={{'U','V','F','1'},1,6,1,generation,0,(uint16_t)width,(uint16_t)height,0,sizeof(cap)-1,0};
+            if(send_all(client,&announce,40)&&send_all(client,cap,sizeof(cap)-1)){
+                input_state.rotation_owner=&rotation_owner;
+                input_state.rotation_generation=generation;
+            }
+        }
+#endif
         unsigned frames=0,last_sequence=0;ULONGLONG started=GetTickCount64();
         DWORD input_timeout=1000;setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,(char*)&input_timeout,sizeof(input_timeout));
         HANDLE input_thread=got==8?CreateThread(NULL,0,input_worker,&input_state,0,NULL):NULL;
