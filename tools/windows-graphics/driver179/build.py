@@ -1,4 +1,8 @@
-"""Re-link the three QA 179 ICDs with native Vulkan features and the signed 178.4 miniport."""
+"""Build all three QA ICDs with native Vulkan features.
+
+The default 179.1 package retains the signed 178.4 miniport. For 179.2,
+pass --vidpn720 pointing to vidpn720.sys from build-vidpn720.py.
+"""
 from pathlib import Path
 import argparse
 import hashlib
@@ -14,12 +18,15 @@ parser.add_argument("tools", type=Path)
 parser.add_argument("maintenance", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--publisher", required=True, help="QA signing certificate thumbprint")
+parser.add_argument("--vidpn720", type=Path, metavar="SYS",
+                    help="Package the verified unsigned 720p miniport from build-vidpn720.py as 179.2")
 args = parser.parse_args()
 BASE, T, R = args.base.resolve(), args.tools.resolve(), args.maintenance.resolve()
 S6 = BASE / "stage6"
 SRC_179 = S6 / "src_icd179"
 OUT_179 = args.output.resolve()
-DST_DRV = OUT_179 / "driver179_1"
+version = "179_2" if args.vidpn720 else "179_1"
+DST_DRV = OUT_179 / f"driver{version}"
 DST_DRV.mkdir(parents=True, exist_ok=False)
 SHA1 = args.publisher
 LLVM = T / "toolchains/llvm-mingw-20260826-clean-extract/llvm-mingw-20260826-ucrt-x86_64/bin"
@@ -114,11 +121,22 @@ def copy_pinned(src, name, digest):
 for row in Path(__file__).with_name("baseline.sha256").read_text(encoding="ascii").splitlines():
     digest, name = row.split()
     copy_pinned(BASE / "driver179" / name, name, digest)
-copy_pinned(BASE / "driver178/uavfgpu.sys", "uavfgpu.sys",
-            "4e79e17384870e05162234961f84a16feed8c7636b3d81b63819c9600f846262")
+if args.vidpn720:
+    copy_pinned(args.vidpn720, "uavfgpu.sys",
+                "aba081b0573c037c70faacf87656a91ea72cfaf315daf9d4ccf243f9c02c46e7")
+    run([SIGNTOOL, "sign", "/v", "/fd", "SHA256", "/sha1", SHA1, "/s", "My",
+         str(DST_DRV / "uavfgpu.sys")], label="sign 720p KMD")
+else:
+    copy_pinned(BASE / "driver178/uavfgpu.sys", "uavfgpu.sys",
+                "4e79e17384870e05162234961f84a16feed8c7636b3d81b63819c9600f846262")
 copy_pinned(S6 / "uavf-vkb-relay179.exe", "uavf-vkb-relay.exe",
             "d7d7060b816b23dad6b4217685a6c070fe8bd8231de6f82491db3bc0f6535c65")
-shutil.copy2(Path(__file__).with_name("uavfgpu.inf"), DST_DRV / "uavfgpu.inf")
+inf = Path(__file__).with_name("uavfgpu.inf").read_text(encoding="ascii")
+if args.vidpn720:
+    if inf.count("31.0.179.1") != 1:
+        raise ValueError("Unexpected baseline INF version")
+    inf = inf.replace("31.0.179.1", "31.0.179.2")
+(DST_DRV / "uavfgpu.inf").write_text(inf, encoding="ascii", newline="\r\n")
 for arch, prefix in [("arm64", ""), ("arm64ec", "ec_"), ("x86", "x86_")]:
     rel = prefix + "vulkan_malibridge.dll"
     shutil.copy2(OUT_179 / arch / "vulkan_malibridge.dll", DST_DRV / rel)
@@ -132,4 +150,4 @@ for name in all_files:
 run([MAKECAT, "-v", "uavfgpu.cdf"], cwd=DST_DRV, label="makecat uavfgpu.cat")
 (DST_DRV / "uavfgpu.cdf").unlink()
 run([SIGNTOOL, "sign", "/v", "/fd", "SHA256", "/sha1", SHA1, "/s", "My", str(DST_DRV / "uavfgpu.cat")], label="sign uavfgpu.cat")
-print("DRIVER179_1_READY:", DST_DRV, flush=True)
+print(f"DRIVER{version}_READY:", DST_DRV, flush=True)
