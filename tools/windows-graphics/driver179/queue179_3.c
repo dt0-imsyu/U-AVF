@@ -527,6 +527,29 @@ int q1390_sem_already_published(vkb_device *d, const VkSemaphoreWaitInfo *p){
  ReleaseSRWLockShared(&lk);
  return ok;
 }
+/* Returns 1 when every awaited timeline value has already been submitted by a completed
+ * synchronous vkQueueSubmit/vkQueueSubmit2 (recorded in timeline.signals[] only after
+ * server ACK). Safe to bypass client aq_flush and server order_wait (VKB_CALL_POLL)
+ * even while another thread is concurrently recording or submitting newer work. */
+int q1390_sem_signal_submitted(vkb_device *d, const VkSemaphoreWaitInfo *p){
+ if(!d||!p||p->pNext||!p->semaphoreCount||p->semaphoreCount>Q1380_MAX_QUEUES||!p->pSemaphores||!p->pValues)return 0;
+ if(!q1390_native_sync(d)||vkb_async_results())return 0;
+ int ok=0;
+ AcquireSRWLockShared(&lk);
+ vkb1390 *s=get(d);
+ if(s&&!s->permanent_opaque){
+  ok=1;
+  for(unsigned i=0;i<p->semaphoreCount;i++){
+   sem_slot *x=semfind(s,p->pSemaphores[i]);
+   if(!x||!x->timeline.trusted||!x->timeline.generation){ok=0;break;}
+   uint64_t need=p->pValues[i];
+   if(need<=x->timeline.initial)continue;
+   if(!x->timeline.count||need>x->timeline.signals[x->timeline.count-1].value){ok=0;break;}
+  }
+ }
+ ReleaseSRWLockShared(&lk);
+ return ok;
+}
 VkResult q1390_wait_publish(vkb_device*d,const VkSemaphoreWaitInfo*p){
  SP79(14,0);
  VkResult r=VK_SUCCESS; int handled=0;q54_fail=q54_op=q54_extra=q57_bits=q60_src=0;

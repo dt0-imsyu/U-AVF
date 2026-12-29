@@ -25,7 +25,7 @@ BASE, T, R = args.base.resolve(), args.tools.resolve(), args.maintenance.resolve
 S6 = BASE / "stage6"
 SRC_179 = S6 / "src_icd179"
 OUT_179 = args.output.resolve()
-version = "179_4" if args.vidpn720 else "179_1"
+version = "179_5" if args.vidpn720 else "179_1"
 DST_DRV = OUT_179 / f"driver{version}"
 DST_DRV.mkdir(parents=True, exist_ok=False)
 SHA1 = args.publisher
@@ -66,16 +66,21 @@ base_flags = [
     "-Wno-incompatible-pointer-types",
 ]
 
-# Recompile user-mode ICD units with 179.4 optimizations across all 3 arches:
+# Recompile user-mode ICD units with 179.5 optimizations across all 3 arches:
 # - phys179.c: 2000ms memory budget cache
 # - descriptor177.c: overflow pool leak safeguard (p->grown < 0)
 # - wsi179_3.c: retire completed writes for unmapped/freed allocations in q1390_publish_exact_all
-# - queue179_3.c: MAX_REFS=256 and 96ms q76_join window to eliminate gt=1 full-heap readbacks
+# - queue179_3.c: MAX_REFS=256, 96ms q76_join window, and q1390_sem_signal_submitted()
+# - icd179_5.c / query179_5.c: bypass cross-thread async barrier (VKB_CALL_POLL) on
+#   vkWaitSemaphores and vkGetQueryPoolResults(WAIT_BIT) when already submitted, plus
+#   cache-hit shortcut for already-ready WAIT_BIT queries
 RECOMPILE_179 = {
     "physdev": Path(__file__).with_name("phys179.c"),
     "descriptor": Path(__file__).with_name("descriptor177.c"),
     "wsi_win32": Path(__file__).with_name("wsi179_3.c"),
     "queue1390": Path(__file__).with_name("queue179_3.c"),
+    "icd": Path(__file__).with_name("icd179_5.c"),
+    "query": Path(__file__).with_name("query179_5.c"),
 }
 
 
@@ -147,7 +152,7 @@ inf = Path(__file__).with_name("uavfgpu.inf").read_text(encoding="ascii")
 if args.vidpn720:
     if inf.count("31.0.179.1") != 1:
         raise ValueError("Unexpected baseline INF version")
-    inf = inf.replace("31.0.179.1", "31.0.179.4")
+    inf = inf.replace("31.0.179.1", "31.0.179.5")
 (DST_DRV / "uavfgpu.inf").write_text(inf, encoding="ascii", newline="\r\n")
 for arch, prefix in [("arm64", ""), ("arm64ec", "ec_"), ("x86", "x86_")]:
     rel = prefix + "vulkan_malibridge.dll"
