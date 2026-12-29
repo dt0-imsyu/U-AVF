@@ -68,6 +68,10 @@ def build_so(
         ("CMakeFiles/vkbridge_jni.dir/server/server_conn.c.o", "server_conn.c", "server_conn.o"),
         ("CMakeFiles/vkbridge_jni.dir/server/server_errata.c.o", "server_errata.c", "server_errata.o"),
         ("CMakeFiles/vkbridge_jni.dir/server/server_errata_cmd.c.o", "server_errata_cmd.c", "server_errata_cmd.o"),
+        ("CMakeFiles/vkbridge_jni.dir/server/server_pcache.c.o", "server_pcache.c", "server_pcache.o"),
+        ("CMakeFiles/vkbridge_jni.dir/server/server_memory.c.o", "server_memory.c", "server_memory.o"),
+        ("CMakeFiles/vkbridge_jni.dir/server/server_instance.c.o", "server_instance.c", "server_instance.o"),
+        ("CMakeFiles/vkbridge_jni.dir/server/server_presets.c.o", "server_presets.c", "server_presets.o"),
     ]
     replaced_units = []
     for unit, src_name, obj_name in units:
