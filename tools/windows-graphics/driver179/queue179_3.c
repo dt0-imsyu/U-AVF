@@ -471,26 +471,46 @@ static int q76_join(vkb1390 **state,vkb_device*d,uint64_t *ticks,unsigned *tag){
  if(!s||s->permanent_opaque||!s->inflight||s->join76||!s->unique||
     !q1390_native_sync(d)||vkb_async_results())return 0;
  uint64_t epoch=s->unique;uintptr_t stamp=(uintptr_t)s;
- const uint64_t issue81=q81_pending(s);const DWORD limit81=96u;
+ const uint64_t issue81=q81_pending(s);
+ const DWORD limit81=96u;
  LARGE_INTEGER a,b,f;
  if(!QueryPerformanceFrequency(&f)||f.QuadPart<=0||!QueryPerformanceCounter(&a)||a.QuadPart<s->cool76)return 0;
  HANDLE e=CreateEventA(NULL,FALSE,FALSE,NULL);
  if(!e){*tag=4;return 0;}
  s->join76=e;
- ReleaseSRWLockExclusive(&lk);
- DWORD rc=WaitForSingleObject(e,limit81);
- AcquireSRWLockExclusive(&lk);
- vkb1390*cur=get(d);
- int same=cur&&(uintptr_t)cur==stamp&&cur->unique==epoch&&cur->join76==e;
- if(same)cur->join76=NULL;
+ /* A submit can start between SetEvent and reacquiring lk. In that case
+  * the event described an earlier idle point. Wait for the new ACK within
+  * the original budget instead of fetching the entire mapped heap.
+  * The auto-reset event stays registered across the handoff. */
+ DWORD remaining=limit81,rc;
+ bool rejoined=false;
+ vkb1390*cur;
+ for(;;){
+  ReleaseSRWLockExclusive(&lk);
+  rc=WaitForSingleObject(e,remaining);
+  AcquireSRWLockExclusive(&lk);
+  cur=get(d);
+  if(!cur||(uintptr_t)cur!=stamp||cur->unique!=epoch||cur->join76!=e){
+   CloseHandle(e);
+   *state=NULL;
+   return -1;
+  }
+  if(rc!=WAIT_OBJECT_0||!cur->inflight||cur->permanent_opaque)break;
+  if(!QueryPerformanceCounter(&b)||b.QuadPart<a.QuadPart){rc=WAIT_FAILED;break;}
+  uint64_t ms=(uint64_t)(b.QuadPart-a.QuadPart)*1000u/(uint64_t)f.QuadPart;
+  if(ms>=limit81){rc=WAIT_TIMEOUT;break;}
+  remaining=limit81-(DWORD)ms;
+  rejoined=true;
+ }
+ cur->join76=NULL;
  CloseHandle(e);
- *state=same?cur:NULL;
- if(!same)return -1;
+ *state=cur;
  int measured=QueryPerformanceCounter(&b)&&b.QuadPart>=a.QuadPart;
  if(measured)*ticks=(uint64_t)(b.QuadPart-a.QuadPart)*1000000u/(uint64_t)f.QuadPart;
  int ok=rc==WAIT_OBJECT_0&&!cur->inflight&&!cur->permanent_opaque&&(!issue81||cur->issue==issue81);
  if(rc==WAIT_TIMEOUT&&measured&&b.QuadPart<INT64_MAX-f.QuadPart/50)cur->cool76=b.QuadPart+f.QuadPart/50;
- *tag=(issue81?16u:0u)+(ok?1u:rc==WAIT_TIMEOUT?2u:rc==WAIT_OBJECT_0?3u:4u);
+ /* Tag 5 distinguishes a recovered handoff in QA76_JOIN. */
+ *tag=(issue81?16u:0u)+(ok?(rejoined?5u:1u):rc==WAIT_TIMEOUT?2u:rc==WAIT_OBJECT_0?3u:4u);
  return ok;
 }
 

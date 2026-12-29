@@ -1,7 +1,7 @@
 """Build all three QA ICDs with native Vulkan features.
 
-The default 179.1 package retains the signed 178.4 miniport. For 179.2,
-pass --vidpn720 pointing to vidpn720.sys from build-vidpn720.py.
+The default 179.1 package retains the signed 178.4 miniport. For 179.6,
+pass --vidpn720 pointing to the verified 179.2 miniport.
 """
 from pathlib import Path
 import argparse
@@ -19,13 +19,13 @@ parser.add_argument("maintenance", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--publisher", required=True, help="QA signing certificate thumbprint")
 parser.add_argument("--vidpn720", type=Path, metavar="SYS",
-                    help="Package the verified unsigned 720p miniport from build-vidpn720.py as 179.2")
+                    help="Package the verified 179.2 720p miniport with the current ICDs")
 args = parser.parse_args()
 BASE, T, R = args.base.resolve(), args.tools.resolve(), args.maintenance.resolve()
 S6 = BASE / "stage6"
 SRC_179 = S6 / "src_icd179"
 OUT_179 = args.output.resolve()
-version = "179_5" if args.vidpn720 else "179_1"
+version = "179_6" if args.vidpn720 else "179_1"
 DST_DRV = OUT_179 / f"driver{version}"
 DST_DRV.mkdir(parents=True, exist_ok=False)
 SHA1 = args.publisher
@@ -66,11 +66,11 @@ base_flags = [
     "-Wno-incompatible-pointer-types",
 ]
 
-# Recompile user-mode ICD units with 179.5 optimizations across all 3 arches:
+# Recompile user-mode ICD units across all 3 arches:
 # - phys179.c: 2000ms memory budget cache
 # - descriptor177.c: overflow pool leak safeguard (p->grown < 0)
 # - wsi179_3.c: retire completed writes for unmapped/freed allocations in q1390_publish_exact_all
-# - queue179_3.c: MAX_REFS=256, 96ms q76_join window, and q1390_sem_signal_submitted()
+# - queue179_3.c: recheck outstanding submissions within the same 96 ms join budget
 # - icd179_5.c / query179_5.c: bypass cross-thread async barrier (VKB_CALL_POLL) on
 #   vkWaitSemaphores and vkGetQueryPoolResults(WAIT_BIT) when already submitted, plus
 #   cache-hit shortcut for already-ready WAIT_BIT queries
@@ -152,7 +152,7 @@ inf = Path(__file__).with_name("uavfgpu.inf").read_text(encoding="ascii")
 if args.vidpn720:
     if inf.count("31.0.179.1") != 1:
         raise ValueError("Unexpected baseline INF version")
-    inf = inf.replace("31.0.179.1", "31.0.179.5")
+    inf = inf.replace("31.0.179.1", "31.0." + version.replace("_", "."))
 (DST_DRV / "uavfgpu.inf").write_text(inf, encoding="ascii", newline="\r\n")
 for arch, prefix in [("arm64", ""), ("arm64ec", "ec_"), ("x86", "x86_")]:
     rel = prefix + "vulkan_malibridge.dll"
