@@ -1,0 +1,434 @@
+--- a/server/server_errata.h
++++ b/server/server_errata.h
+@@ -32,6 +32,7 @@
+     int probe; /* the startup probe's: an imitation only, for one probe (vkb_errata_probe_begin);
+                   it publishes nothing a server thread without a table would fall back to, and logs
+                   no totals */
++    uint8_t dyn_eds3_only; /* Arm CSF >= r44p1 with passing dyn_state probe: only EDS3 (3893903) needs re-emit */
+ } vkb_errata_dev;
+ 
+ /* The device a wrapper runs for: the call's table; on a thread without one (the server's own
+--- a/server/server_errata.c
++++ b/server/server_errata.c
+@@ -107,7 +107,8 @@
+          {V(48, 0), V(54, 0), FAM_ANY, NULL, "EDS3 conservative raster, line mode, sample mask"},
+          {V(46, 0), V(51, 0), FAM_JM, NULL, "job manager GPUs"}},
+         vkb_errata_dyn_install, vkb_errata_dyn_imitate},
+-    [VKB_ERRATUM_VB_SPLIT] = {"vb_split", "MK-05", "vb_strides", 0, G_ALWAYS, G_ALWAYS,
++    [VKB_ERRATUM_VB_SPLIT] = {"vb_split", "MK-05", "vb_strides", 1, G_PROBE_FAIL | G_IN_RANGE | G_VERSION_UNKNOWN,
++        G_PROBE_FAIL | G_IN_RANGE,
+         {{V(0, 0), V(48, 0), FAM_ANY, NULL, "ANGLE: below r48; Arm: r42p0-r47p0"}}, vkb_errata_vb_install,
+         vkb_errata_vb_imitate},
+     /* Safe mode: on every driver. Arm lists r49p1-r51p0, but Ori and the Will of the Wisps on a
+@@ -637,6 +638,11 @@
+                 block_add(block, sizeof(block), "errata: %s ON (%s) - %s, no fix in this build yet", x->name, why, x->mk);
+         }
+     }
++    if ((e->on >> VKB_ERRATUM_DYN_REEMIT & 1) && !(e->forced >> VKB_ERRATUM_DYN_REEMIT & 1) &&
++        !(imitate >> VKB_ERRATUM_DYN_REEMIT & 1) && d.arm && d.known && d.family == FAM_CSF &&
++        V(d.r, d.p) >= V(44, 1) && probe_result("dyn_state") != VKB_ERRATA_PROBE_FAIL) {
++        e->dyn_eds3_only = 1;
++    }
+ 
+     /* Logged in full once per (GPU, driver, mode, decisions with their reasons, imitations). The
+      * driver is the version decoded, not where it was read: a device made through a Vulkan 1.0/1.1
+--- a/server/server_errata_cmd.c
++++ b/server/server_errata_cmd.c
+@@ -143,7 +143,9 @@
+ typedef struct vkb_errata_cmd {
+     vkb_errata_dev *owner;
+     pthread_mutex_t lock, plock;
+-    uint64_t gen; /* changes when a command buffer's state goes (the per-thread cache) */
++    uint64_t gen;  /* changes when a command buffer's state goes (the per-thread cache) */
++    uint64_t pgen; /* changes when a pipeline is destroyed (the per-thread cull cache) */
++    uint32_t dyn_mask; /* S_* bits re-emitted by dyn_reemit (S_EDS3 on CSF >= r44p1, else S_ALL) */
+     cbs *cb[CB_BUCKETS];
+     pinfo *pl[PL_BUCKETS];
+     int life_on, imi_vb_on, imi_vb_bug, imi_vb_single;
+@@ -164,6 +166,17 @@
+     uint64_t gen;
+ } tc;
+ 
++#define TPC_N 128u
++typedef struct {
++    VkPipeline p;
++    uint8_t valid, pdyn, tdyn, custom, cls;
++} pinfo_cull_ent;
++static __thread struct {
++    vkb_errata_cmd *c;
++    uint64_t pgen;
++    pinfo_cull_ent e[TPC_N];
++} tpc;
++
+ #define ADD(x, n) __atomic_add_fetch(&(x), (n), __ATOMIC_RELAXED)
+ 
+ static vkb_errata_cmd *C(void)
+@@ -230,6 +243,44 @@
+     pinfo *i = c->pl[h];
+     while (i && i->p != p) i = i->next;
+     if (i) *out = *i;
++    pthread_mutex_unlock(&c->plock);
++    return i != NULL;
++}
++
++static int pinfo_get_cull(vkb_errata_cmd *c, VkPipeline p, uint8_t *pdyn, uint8_t *tdyn, uint8_t *custom, uint8_t *cls)
++{
++    uint64_t pg = __atomic_load_n(&c->pgen, __ATOMIC_ACQUIRE);
++    if (__builtin_expect(tpc.c != c || tpc.pgen != pg, 0)) {
++        memset(tpc.e, 0, sizeof(tpc.e));
++        tpc.c = c;
++        tpc.pgen = pg;
++    }
++    uint64_t k = (uint64_t)(uintptr_t)p;
++    unsigned slot = (unsigned)(((k >> 4) ^ (k >> 11) ^ (k >> 18)) & (TPC_N - 1u));
++    pinfo_cull_ent *ent = &tpc.e[slot];
++    if (__builtin_expect(ent->valid && ent->p == p, 1)) {
++        *pdyn = ent->pdyn;
++        *tdyn = ent->tdyn;
++        *custom = ent->custom;
++        *cls = ent->cls;
++        return 1;
++    }
++    unsigned h = hsh(k, PL_BUCKETS);
++    pthread_mutex_lock(&c->plock);
++    pinfo *i = c->pl[h];
++    while (i && i->p != p) i = i->next;
++    if (i) {
++        ent->p = p;
++        ent->valid = 1;
++        ent->pdyn = (i->dyn & S_CULL) != 0;
++        ent->tdyn = i->topo_dyn;
++        ent->custom = i->custom;
++        ent->cls = i->cls;
++        *pdyn = ent->pdyn;
++        *tdyn = ent->tdyn;
++        *custom = ent->custom;
++        *cls = ent->cls;
++    }
+     pthread_mutex_unlock(&c->plock);
+     return i != NULL;
+ }
+@@ -503,6 +554,7 @@
+                 pinfo *x = *pp;
+                 *pp = x->next;
+                 free(x);
++                __atomic_add_fetch(&c->pgen, 1, __ATOMIC_RELEASE);
+                 break;
+             }
+         pthread_mutex_unlock(&c->plock);
+@@ -695,17 +747,22 @@
+     if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
+     ADD(c->binds, 1);
+     cbs *s = cb_find(c, cb, 0);
+-    if (!s || !(s->set | s->ever | s->vb_stride)) return;
++    uint32_t mask = c->dyn_mask ? c->dyn_mask : S_ALL;
++    uint32_t need_set = s ? (s->set & mask) : 0;
++    uint32_t need_vb = (s && (mask & S_STRIDE)) ? s->vb_stride : 0;
++    if (!s || !(need_set | s->ever | need_vb)) return;
+     pinfo pi;
+     if (!pinfo_get(c, p, &pi)) {
+         ADD(c->nopipe, 1);
+         return;
+     }
+-    unsigned n = emit(&c->fix_dyn, cb, &s->v, pi.dyn & s->set), nv = 0, ns = 0;
+-    if (pi.dyn & S_STRIDE)
+-        nv = rebind(&c->fix_dyn, cb, s->vb, s->vb_stride & s->vb_buf);
+-    else
+-        s->vb_stride = 0; /* static strides: the dynamic ones are gone */
++    unsigned n = need_set ? emit(&c->fix_dyn, cb, &s->v, pi.dyn & need_set) : 0, nv = 0, ns = 0;
++    if (mask & S_STRIDE) {
++        if (pi.dyn & S_STRIDE)
++            nv = rebind(&c->fix_dyn, cb, s->vb, s->vb_stride & s->vb_buf);
++        else
++            s->vb_stride = 0; /* static strides: the dynamic ones are gone */
++    }
+     vkb_errata_dev *e = c->owner;
+     if ((e->targeted | e->imitated) >> VKB_ERRATUM_DYN_REEMIT & 1) {
+         uint32_t st = S_EDS3 & ~pi.dyn & s->ever;
+@@ -757,12 +814,12 @@
+ /* A graphics bind: the pipeline's class and whether its cull mode and topology are dynamic */
+ static void cull_bind(vkb_errata_cmd *c, cullst *u, VkPipeline p)
+ {
+-    pinfo pi;
+-    if (!pinfo_get(c, p, &pi)) memset(&pi, 0, sizeof(pi));
+-    u->pdyn = (pi.dyn & S_CULL) != 0;
+-    u->tdyn = pi.topo_dyn;
+-    u->custom = pi.custom;
+-    u->cls = pi.cls;
++    uint8_t pdyn = 0, tdyn = 0, custom = 0, cls = 0;
++    pinfo_get_cull(c, p, &pdyn, &tdyn, &custom, &cls);
++    u->pdyn = pdyn;
++    u->tdyn = tdyn;
++    u->custom = custom;
++    u->cls = cls;
+     if (!u->pdyn) u->have = 0, u->sent_ok = 0; /* a static cull mode ends the dynamic one */
+     if (!u->tdyn) u->topo_have = 0;
+ }
+@@ -897,6 +954,7 @@
+     pthread_mutex_init(&c->plock, NULL);
+     c->owner = e;
+     c->gen = __atomic_add_fetch(&gen_base, 1ull << 32, __ATOMIC_RELAXED);
++    c->pgen = __atomic_add_fetch(&gen_base, 1ull << 32, __ATOMIC_RELAXED);
+     e->cmd = c;
+     if (!e->probe) __atomic_store_n(&last_cmd, c, __ATOMIC_RELEASE);
+     return c;
+@@ -955,22 +1013,27 @@
+     if (!c) return;
+     life_install(t, c);
+     c->fix_dyn = t->real;
++    c->dyn_mask = (e->dyn_eds3_only && !(e->imitated >> VKB_ERRATUM_DYN_REEMIT & 1)) ? S_EDS3 : S_ALL;
++    vkb_errata_info_once("errata: dyn_reemit: scope %s (mask 0x%x)",
++                         c->dyn_mask == S_EDS3 ? "EDS3-only (3893903)" : "full (depth/stencil/cull/stride+EDS3)", c->dyn_mask);
+     ERRATA_HOOK(t, vkCmdBindPipeline, f_CmdBindPipeline);
+-    ERRATA_HOOK(t, vkCmdBindVertexBuffers, f_CmdBindVertexBuffers);
+-    ERRATA_HOOK(t, vkCmdBindVertexBuffers2, f_CmdBindVertexBuffers2);
+     ERRATA_HOOK(t, vkCmdExecuteCommands, f_CmdExecuteCommands);
+-    ERRATA_HOOK(t, vkCmdSetDepthTestEnable, f_vkCmdSetDepthTestEnable);
+-    ERRATA_HOOK(t, vkCmdSetDepthWriteEnable, f_vkCmdSetDepthWriteEnable);
+-    ERRATA_HOOK(t, vkCmdSetDepthCompareOp, f_vkCmdSetDepthCompareOp);
+-    ERRATA_HOOK(t, vkCmdSetStencilTestEnable, f_vkCmdSetStencilTestEnable);
+-    ERRATA_HOOK(t, vkCmdSetStencilOp, f_vkCmdSetStencilOp);
+-    ERRATA_HOOK(t, vkCmdSetStencilCompareMask, f_vkCmdSetStencilCompareMask);
+-    ERRATA_HOOK(t, vkCmdSetStencilWriteMask, f_vkCmdSetStencilWriteMask);
+-    ERRATA_HOOK(t, vkCmdSetStencilReference, f_vkCmdSetStencilReference);
+-    ERRATA_HOOK(t, vkCmdSetCullMode, f_vkCmdSetCullMode);
+     ERRATA_HOOK(t, vkCmdSetSampleMaskEXT, f_vkCmdSetSampleMaskEXT);
+     ERRATA_HOOK(t, vkCmdSetLineRasterizationModeEXT, f_vkCmdSetLineRasterizationModeEXT);
+     ERRATA_HOOK(t, vkCmdSetConservativeRasterizationModeEXT, f_vkCmdSetConservativeRasterizationModeEXT);
++    if (c->dyn_mask & ~S_EDS3) {
++        ERRATA_HOOK(t, vkCmdBindVertexBuffers, f_CmdBindVertexBuffers);
++        ERRATA_HOOK(t, vkCmdBindVertexBuffers2, f_CmdBindVertexBuffers2);
++        ERRATA_HOOK(t, vkCmdSetDepthTestEnable, f_vkCmdSetDepthTestEnable);
++        ERRATA_HOOK(t, vkCmdSetDepthWriteEnable, f_vkCmdSetDepthWriteEnable);
++        ERRATA_HOOK(t, vkCmdSetDepthCompareOp, f_vkCmdSetDepthCompareOp);
++        ERRATA_HOOK(t, vkCmdSetStencilTestEnable, f_vkCmdSetStencilTestEnable);
++        ERRATA_HOOK(t, vkCmdSetStencilOp, f_vkCmdSetStencilOp);
++        ERRATA_HOOK(t, vkCmdSetStencilCompareMask, f_vkCmdSetStencilCompareMask);
++        ERRATA_HOOK(t, vkCmdSetStencilWriteMask, f_vkCmdSetStencilWriteMask);
++        ERRATA_HOOK(t, vkCmdSetStencilReference, f_vkCmdSetStencilReference);
++        ERRATA_HOOK(t, vkCmdSetCullMode, f_vkCmdSetCullMode);
++    }
+ }
+ 
+ void vkb_errata_vb_install(vkb_srv_table *t, vkb_errata_dev *e)
+@@ -1034,6 +1097,7 @@
+     pthread_mutex_destroy(&c->lock);
+     pthread_mutex_destroy(&c->plock);
+     tc.c = NULL;
++    tpc.c = NULL;
+     vkb_errata_cmd *exp = c;
+     __atomic_compare_exchange_n(&last_cmd, &exp, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+     free(c);
+--- a/server/server_conn.c
++++ b/server/server_conn.c
+@@ -426,6 +426,9 @@
+     if (pos > total)
+         return snprintf(buf, cap, "in the driver's own End, after the stream of %u command(s)%s%s", total, bn ? "; the last: " : "", before);
+     uint32_t id = __atomic_load_n(&c->replay_ring[(pos - 1) % VKB_REPLAY_RING], __ATOMIC_RELAXED);
++    if (total == UINT32_MAX)
++        return snprintf(buf, cap, "inside %s, command %u%s%s", id < VKB_CMD_COUNT ? vkb_cmd_names[id] : "?", pos,
++                        bn ? "; after: " : "", before);
+     return snprintf(buf, cap, "inside %s, command %u of %u%s%s", id < VKB_CMD_COUNT ? vkb_cmd_names[id] : "?", pos, total,
+                     bn ? "; after: " : "", before);
+ }
+@@ -1144,10 +1147,22 @@
+     pthread_mutex_unlock(&failed_lock);
+ }
+ 
+-static int is_stream_cmd(uint32_t id)
+-{
+-    const char *n = vkb_cmd_names[id];
+-    return !strncmp(n, "vkCmd", 5) || id == VKB_CMD_vkBeginCommandBuffer || id == VKB_CMD_vkbPushDescRaw;
++static uint8_t stream_cmd_lut[VKB_CMD_COUNT];
++static int stream_cmd_lut_ready;
++
++static void init_stream_cmd_lut(void)
++{
++    for (uint32_t id = 0; id < VKB_CMD_COUNT; id++) {
++        const char *n = vkb_cmd_names[id];
++        stream_cmd_lut[id] = (n && !strncmp(n, "vkCmd", 5)) || id == VKB_CMD_vkBeginCommandBuffer || id == VKB_CMD_vkbPushDescRaw;
++    }
++    __atomic_store_n(&stream_cmd_lut_ready, 1, __ATOMIC_RELEASE);
++}
++
++static inline int is_stream_cmd(uint32_t id)
++{
++    if (__builtin_expect(!__atomic_load_n(&stream_cmd_lut_ready, __ATOMIC_ACQUIRE), 0)) init_stream_cmd_lut();
++    return stream_cmd_lut[id];
+ }
+ 
+ int q1545validop(uint32_t op) __attribute__((visibility("hidden")));
+@@ -1220,8 +1235,13 @@
+     }
+     VkResult begin_r = VK_SUCCESS;
+     size_t pos = 0;
+-    vkb_enc scratch;
+-    vkb_enc_init(&scratch);
++    vkb_srv_call sub;
++    memset(&sub, 0, sizeof(sub));
++    vkb_enc_init(&sub.r);
++    sub.dt = c->dt;
++    sub.table = c->table;
++    sub.conn = c->conn;
++    sub.in_stream = 1;
+     uint32_t ncmds = 0;
+     int xfb_left_out = 0; /* a vkCmdBeginTransformFeedbackEXT left out: its end is too */
+     if (vkb_emu_bc_batch_open) vkb_emu_bcn_batch_drop(); /* never left open by a stream; to be sure */
+@@ -1229,57 +1249,39 @@
+     vkb_srv_replay_n = 0;
+     vkb_srv_replay_gfx = vkb_srv_replay_comp = 0; /* pipelines are bound anew in every command buffer */
+     vkb_srv_replay_lw_set = 0;
+-    if (c->conn) {
+-        /* how many commands the stream holds (headers only), for "command 14 of 31" */
+-        uint32_t total = 0;
+-        for (size_t q = 0; s && q + 8 <= len; total++) {
+-            uint32_t qn;
+-            memcpy(&qn, s + q + 4, 4);
+-            q += 8;
+-            if (qn > len - q) {
+-                total++;
+-                break;
+-            }
+-            q += ((size_t)qn + 7) & ~(size_t)7;
+-        }
+-        __atomic_store_n(&c->conn->replay_total, total, __ATOMIC_RELAXED);
+-    }
++    if (c->conn) __atomic_store_n(&c->conn->replay_total, UINT32_MAX, __ATOMIC_RELAXED);
+     while (s && pos + 8 <= len) {
+         uint32_t id, n;
+         memcpy(&id, s + pos, 4);
+         memcpy(&n, s + pos + 4, 4);
+         pos += 8;
+-        if (id >= VKB_CMD_COUNT || !is_stream_cmd(id) || n > len - pos) {
++        if (__builtin_expect(id >= VKB_CMD_COUNT || !is_stream_cmd(id) || n > len - pos, 0)) {
+             VKB_ERR("command stream: bad entry (id %u, %u bytes) after %u commands", id, n, ncmds);
+             c->status = VKB_ST_BAD_MESSAGE;
+             vkb_emu_bcn_batch_drop();
+             vkb_srv_replay_cb = VK_NULL_HANDLE;
+             replay_end(c->conn);
+-            vkb_enc_free(&scratch);
++            vkb_enc_free(&sub.r);
+             return;
+         }
+-        vkb_srv_call sub;
+-        memset(&sub, 0, sizeof(sub));
+         vkb_dec_init(&sub.d, s + pos, n, c->d.arena, NULL, 0);
+-        sub.r = scratch;
+         vkb_enc_reset(&sub.r);
+-        sub.dt = c->dt;
+-        sub.table = c->table;
+-        sub.conn = c->conn;
+-        sub.in_stream = 1;
+-        vkb_srv_current_cmd = vkb_cmd_names[id];
+-        vkb_srv_replay_ring[ncmds % VKB_REPLAY_RING] = vkb_cmd_names[id];
++        sub.status = VKB_ST_OK;
++        sub.nclose = 0;
++        const char *cname = vkb_cmd_names[id];
++        vkb_srv_current_cmd = cname;
++        vkb_srv_replay_ring[ncmds % VKB_REPLAY_RING] = cname;
+         vkb_srv_replay_n = ncmds + 1;
+         replay_at(c->conn, ncmds + 1, id);
+         uint8_t need = needs_pipeline[id];
+-        if (need && !(need == 1 ? vkb_srv_replay_gfx : vkb_srv_replay_comp)) {
++        if (__builtin_expect(need && !(need == 1 ? vkb_srv_replay_gfx : vkb_srv_replay_comp), 0)) {
+             unbound_say(c, cb, id, need == 2);
+             if (id == VKB_CMD_vkCmdBeginTransformFeedbackEXT) xfb_left_out = 1;
+             pos += (n + 7) & ~(size_t)7;
+             ncmds++;
+             continue;
+         }
+-        if (id == VKB_CMD_vkCmdEndTransformFeedbackEXT && xfb_left_out) {
++        if (__builtin_expect(id == VKB_CMD_vkCmdEndTransformFeedbackEXT && xfb_left_out, 0)) {
+             xfb_left_out = 0; /* its begin was left out */
+             pos += (n + 7) & ~(size_t)7;
+             ncmds++;
+@@ -1288,13 +1290,12 @@
+         test_delay(id);
+         /* BC uploads back to back share one barrier pair (server_emu_bcn.c): any other command first
+          * gets the batch's copies */
+-        if (vkb_emu_bc_batch_open && id != VKB_CMD_vkCmdCopyBufferToImage && id != VKB_CMD_vkCmdCopyBufferToImage2)
++        if (__builtin_expect(vkb_emu_bc_batch_open && id != VKB_CMD_vkCmdCopyBufferToImage && id != VKB_CMD_vkCmdCopyBufferToImage2, 0))
+             vkb_emu_bcn_batch_flush();
+         vkb_srv_handlers[id](&sub);
+         vkb_srv_current_cmd = vkb_cmd_names[VKB_CMD_vkEndCommandBuffer];
+-        scratch = sub.r;
+-        if (sub.status != VKB_ST_OK) {
+-            VKB_ERR("command stream: %s failed (status %u)", vkb_cmd_names[id], sub.status);
++        if (__builtin_expect(sub.status != VKB_ST_OK, 0)) {
++            VKB_ERR("command stream: %s failed (status %u)", cname, sub.status);
+             if (id == VKB_CMD_vkBeginCommandBuffer) {
+                 /* The begin never reached the driver (its encoding did not decode): recording into
+                  * a command buffer that was not begun would hand the driver one in the wrong state. */
+@@ -1303,34 +1304,36 @@
+                 vkb_emu_bcn_batch_drop();
+                 vkb_srv_replay_cb = VK_NULL_HANDLE;
+                 replay_end(c->conn);
+-                vkb_enc_free(&scratch);
++                vkb_enc_free(&sub.r);
+                 vkb_enc_u32(&c->r, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
+                 return;
+             }
+         }
+-        if (id == VKB_CMD_vkBeginCommandBuffer && scratch.len >= 4) memcpy(&begin_r, scratch.buf, 4);
+-        if (id == VKB_CMD_vkBeginCommandBuffer && begin_r == VK_SUCCESS && test_begin_fail()) {
+-            c->dt->vkEndCommandBuffer(cb); /* begun by the driver: the test's refusal leaves it ended */
+-            begin_r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-            VKB_WARN("VKBRIDGE_TEST_BEGIN_FAIL: vkBeginCommandBuffer refused on purpose");
+-        }
+-        if (id == VKB_CMD_vkBeginCommandBuffer && begin_r != VK_SUCCESS) {
+-            /* The driver refused the begin: nothing more goes into this command buffer, no end,
+-             * and submits leave it out until it is recorded again. */
+-            VKB_ERR("command buffer %p: the driver would not begin it (%d); its %zu bytes of commands are dropped "
+-                    "and submits leave it out", (void *)cb, begin_r, len);
+-            failed_set(cb, 1);
+-            vkb_emu_bcn_batch_drop();
+-            vkb_srv_replay_cb = VK_NULL_HANDLE;
+-            replay_end(c->conn);
+-            vkb_enc_free(&scratch);
+-            vkb_enc_u32(&c->r, (uint32_t)begin_r);
+-            return;
++        if (__builtin_expect(id == VKB_CMD_vkBeginCommandBuffer, 0)) {
++            if (sub.r.len >= 4) memcpy(&begin_r, sub.r.buf, 4);
++            if (begin_r == VK_SUCCESS && test_begin_fail()) {
++                c->dt->vkEndCommandBuffer(cb); /* begun by the driver: the test's refusal leaves it ended */
++                begin_r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++                VKB_WARN("VKBRIDGE_TEST_BEGIN_FAIL: vkBeginCommandBuffer refused on purpose");
++            }
++            if (begin_r != VK_SUCCESS) {
++                /* The driver refused the begin: nothing more goes into this command buffer, no end,
++                 * and submits leave it out until it is recorded again. */
++                VKB_ERR("command buffer %p: the driver would not begin it (%d); its %zu bytes of commands are dropped "
++                        "and submits leave it out", (void *)cb, begin_r, len);
++                failed_set(cb, 1);
++                vkb_emu_bcn_batch_drop();
++                vkb_srv_replay_cb = VK_NULL_HANDLE;
++                replay_end(c->conn);
++                vkb_enc_free(&sub.r);
++                vkb_enc_u32(&c->r, (uint32_t)begin_r);
++                return;
++            }
+         }
+         pos += (n + 7) & ~(size_t)7;
+         ncmds++;
+     }
+-    vkb_enc_free(&scratch);
++    vkb_enc_free(&sub.r);
+     if (vkb_emu_bc_batch_open) vkb_emu_bcn_batch_flush();
+     vkb_srv_current_cmd = "vkEndCommandBuffer (the driver's, after the stream)";
+     if (c->conn) {
+@@ -1877,9 +1880,12 @@
+     where[0] = 0;
+     if (vkb_srv_replay_cb) {
+         uint32_t pos = __atomic_load_n(&conn->replay_pos, __ATOMIC_RELAXED), total = __atomic_load_n(&conn->replay_total, __ATOMIC_RELAXED);
+-        if (pos && pos <= total)
+-            snprintf(where, sizeof(where), "command %u of %u of command buffer %p's replay", pos, total, (void *)vkb_srv_replay_cb);
+-        else
++        if (pos && pos <= total) {
++            if (total == UINT32_MAX)
++                snprintf(where, sizeof(where), "command %u of command buffer %p's replay", pos, (void *)vkb_srv_replay_cb);
++            else
++                snprintf(where, sizeof(where), "command %u of %u of command buffer %p's replay", pos, total, (void *)vkb_srv_replay_cb);
++        } else
+             snprintf(where, sizeof(where), "after the %u command(s) of command buffer %p's replay", total, (void *)vkb_srv_replay_cb);
+     } else if (st->busy == 2) {
+         snprintf(where, sizeof(where), "a request of an asynchronous batch; the rest of the batch is dropped");
