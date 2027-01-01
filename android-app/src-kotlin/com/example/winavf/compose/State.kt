@@ -44,6 +44,12 @@ data class WorkspaceItem(
 
 data class DiagSub(val label: String, val value: String, val passed: Boolean, val failed: Boolean)
 
+data class ReadinessItem(
+    val title: String,
+    val value: String,
+    val status: String, // pass | warn | fail | wait
+)
+
 data class DiagItem(
     val name: String,
     val passed: Int,
@@ -141,6 +147,7 @@ data class AppUiState(
     val diagObserved: Int = 0,
     val diagTotal: Int = 32,
     val diagStatus: String = "wait",
+    val diagSummary: List<ReadinessItem> = emptyList(),
     val diagItems: List<DiagItem> = emptyList(),
     val permissionsGranted: Boolean = true,
     val shizukuStatus: String = "NOT_INSTALLED",

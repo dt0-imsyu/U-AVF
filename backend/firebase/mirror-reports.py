@@ -26,6 +26,7 @@ from google.cloud import firestore
 
 TARGET_ROOT = 'compatibility'
 SOURCE_ROOT = 'compatibility_devices'
+V3_ROOT = 'manufacturers'
 
 SLUG = re.compile(r'^[a-z0-9][a-z0-9._-]{0,127}$')
 
@@ -93,6 +94,121 @@ def reporter_tests(manufacturer, model, config, config_doc):
         yield manufacturer, model, config, reporter_doc.collection('tests')
 
 
+def v3_manufacturer_devices(client):
+    """Yield (manufacturer, model, device_doc) for v3/1.2.5/1.2.7 layouts under manufacturers/."""
+    root = client.collection(V3_ROOT)
+    for manufacturer_doc in root.list_documents():
+        manufacturer = manufacturer_doc.id
+        if not valid_slug(manufacturer):
+            continue
+        for sub in manufacturer_doc.collections():
+            name = sub.id
+            if name == 'models':
+                # manufacturers/{mfr}/models/{model}/devices/{deviceId}
+                for model_doc in sub.list_documents():
+                    model = model_doc.id
+                    if not valid_slug(model):
+                        continue
+                    for device_doc in model_doc.collection('devices').list_documents():
+                        yield manufacturer, model, device_doc
+            else:
+                # manufacturers/{mfr}/{model}/{deviceId}
+                model = name
+                if not valid_slug(model):
+                    continue
+                for device_doc in sub.list_documents():
+                    yield manufacturer, model, device_doc
+
+
+def mirror_v3_manufacturers(client, dry_run=False, verbose=False):
+    """Mirror v3/1.2.7 runs and runtime errors from manufacturers/ into compatibility/{mfr}-{model}/."""
+    seen = copied = skipped = devices = errors_copied = 0
+    for manufacturer, model, device_doc in v3_manufacturer_devices(client):
+        devices += 1
+        if verbose:
+            print('v3 device %s/%s/%s' % (manufacturer, model, device_doc.id), file=sys.stderr)
+        device_id = device_document_id(manufacturer, model)
+        target_tests = client.collection(TARGET_ROOT).document(device_id).collection('tests')
+        target_errors = client.collection(TARGET_ROOT).document(device_id).collection('errors')
+
+        for run_snap in device_doc.collection('runs').stream():
+            seen += 1
+            data = run_snap.to_dict() or {}
+            if not data:
+                skipped += 1
+                continue
+            run_id = run_snap.id
+            destination = target_tests.document(run_id)
+            if not destination.get().exists:
+                payload = plain(data)
+                payload.update({
+                    'manufacturer': manufacturer,
+                    'model': model,
+                    'configuration': data.get('configuration', ''),
+                    'run': run_id,
+                    'sourcePath': run_snap.reference.path,
+                    'mirroredAt': firestore.SERVER_TIMESTAMP,
+                })
+                if dry_run:
+                    print('would mirror v3 %s -> %s' % (run_snap.reference.path, destination.path))
+                else:
+                    destination.set(payload)
+                copied += 1
+            else:
+                skipped += 1
+
+            # Mirror errors nested under runs/{testId}/errors/{reportId}
+            for err_snap in run_snap.reference.collection('errors').stream():
+                err_data = err_snap.to_dict() or {}
+                if not err_data:
+                    continue
+                err_dest = target_errors.document(err_snap.id)
+                if err_dest.get().exists:
+                    continue
+                err_payload = plain(err_data)
+                err_payload.update({
+                    'manufacturer': manufacturer,
+                    'model': model,
+                    'runId': run_id,
+                    'sourcePath': err_snap.reference.path,
+                    'mirroredAt': firestore.SERVER_TIMESTAMP,
+                })
+                if dry_run:
+                    print('would mirror v3 error %s -> %s' % (err_snap.reference.path, err_dest.path))
+                else:
+                    err_dest.set(err_payload)
+                errors_copied += 1
+
+        # Mirror standalone device errors under {deviceId}/errors/{reportId}
+        for err_snap in device_doc.collection('errors').stream():
+            err_data = err_snap.to_dict() or {}
+            if not err_data:
+                continue
+            err_dest = target_errors.document(err_snap.id)
+            if err_dest.get().exists:
+                continue
+            err_payload = plain(err_data)
+            err_payload.update({
+                'manufacturer': manufacturer,
+                'model': model,
+                'sourcePath': err_snap.reference.path,
+                'mirroredAt': firestore.SERVER_TIMESTAMP,
+            })
+            if dry_run:
+                print('would mirror v3 error %s -> %s' % (err_snap.reference.path, err_dest.path))
+            else:
+                err_dest.set(err_payload)
+            errors_copied += 1
+
+    return {
+        'v3Devices': devices,
+        'v3Inspected': seen,
+        'v3Mirrored': copied,
+        'v3ErrorsMirrored': errors_copied,
+        'v3Skipped': skipped,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', default='u-avf-7481c')
@@ -151,13 +267,16 @@ def main():
                 destination.set(payload)
             copied += 1
 
-    print(json.dumps({
+    v3_stats = mirror_v3_manufacturers(client, dry_run=args.dry_run, verbose=args.verbose)
+    summary = {
         'groups': groups,
         'inspected': seen,
         'mirrored': copied,
         'skipped': skipped,
         'dryRun': args.dry_run,
-    }))
+    }
+    summary.update(v3_stats)
+    print(json.dumps(summary))
     return 0
 
 

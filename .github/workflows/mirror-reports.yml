@@ -104,10 +104,15 @@ jobs:
           report_args=(--days "${DAYS:-30}" --output-root scratch/diag_reports)
           if [ -n "$APP_VERSION" ]; then
             report_args+=(--version "$APP_VERSION")
+          else
+            report_args+=(--split-by-version)
           fi
           python tools/diagnostics/fetch_version_report.py "${report_args[@]}"
 
-          summary_file=$(find scratch/diag_reports -maxdepth 2 -name SUMMARY.md | head -n 1)
+          summary_file="scratch/diag_reports/all/SUMMARY.md"
+          if [ ! -f "$summary_file" ]; then
+            summary_file=$(find scratch/diag_reports -maxdepth 2 -name SUMMARY.md | head -n 1)
+          fi
           if [ -n "$summary_file" ] && [ -f "$summary_file" ]; then
             cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
           fi

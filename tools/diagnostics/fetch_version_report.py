@@ -92,6 +92,70 @@ def decode_rest_document(doc: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def load_firebase_cli_token() -> str:
+    """Read cached OAuth access token from `firebase login` configstore if present."""
+    candidates = [
+        Path.home() / ".config" / "configstore" / "firebase-tools.json",
+    ]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "configstore" / "firebase-tools.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            tok = cfg.get("tokens", {}).get("access_token", "")
+            if isinstance(tok, str) and tok.strip():
+                return tok.strip()
+        except Exception:
+            continue
+    return ""
+
+
+def fetch_collection_group_via_rest(
+    project: str, collection_id: str, token: str, limit: int = 2000
+) -> list[dict[str, Any]]:
+    """Run a Firestore REST structuredQuery across a collectionGroup (e.g. runs, errors)."""
+    url = f"https://firestore.googleapis.com/v1/projects/{project}/databases/(default)/documents:runQuery"
+    body = json.dumps({
+        "structuredQuery": {
+            "from": [{"collectionId": collection_id, "allDescendants": True}],
+            "limit": limit,
+        }
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            rows = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "ignore")[:240]
+        print(f"WARN: REST collectionGroup {collection_id} HTTP {err.code}: {detail}", file=sys.stderr)
+        return []
+    docs: list[dict[str, Any]] = []
+    for row in rows:
+        doc = row.get("document")
+        if doc:
+            docs.append(decode_rest_document(doc))
+    return docs
+
+
+def parse_manufacturer_from_path(path: str) -> tuple[str, str]:
+    """Extract (manufacturer, model) from a manufacturers/... Firestore path."""
+    m = re.search(r"/documents/manufacturers/([^/]+)/(?:models/)?([^/]+)/", "/" + path.lstrip("/"))
+    if m:
+        return m.group(1), m.group(2)
+    return "unknown", "unknown"
+
+
 def fetch_via_rest(project: str, collection: str, token: str, page_size: int = 300) -> list[dict[str, Any]]:
     base = f"https://firestore.googleapis.com/v1/projects/{project}/databases/(default)/documents/{collection}"
     docs: list[dict[str, Any]] = []
@@ -126,6 +190,7 @@ def normalize_doc(doc: dict[str, Any], kind: str) -> dict[str, Any]:
     out["_createdAt"] = created
     out["createdAtIso"] = created.isoformat() if created else "unknown"
     out["appVersion"] = str(out.get("appVersion") or "unknown")
+    out["appVersionBase"] = out["appVersion"].split("/", 1)[0].strip() or "unknown"
     out["versionCode"] = int(out.get("versionCode") or 0)
     guest = str(out.get("guestOs") or out.get("guest") or "none").lower()
     if "win" in guest:
@@ -159,16 +224,49 @@ def normalize_doc(doc: dict[str, Any], kind: str) -> dict[str, Any]:
             out.get("errorSignature") or f"{out['guestOs']}:{out['stage']}:{out['errorCode'].lower()}"
         )
         out["avfModuleVersion"] = str(out.get("avfModuleVersion") or "unavailable")
+        out["ubuntuVerdict"] = str(out.get("ubuntuVerdict") or ("ready_single_cpu" if out["avfPassed"] else "not_tested"))
+        out["windowsVerdict"] = str(out.get("windowsVerdict") or "not_tested")
+        out["gpuAccelVerdict"] = str(out.get("gpuAccelVerdict") or "not_tested")
+        out["softRenderVerdict"] = str(out.get("softRenderVerdict") or "not_tested")
+        out["multicoreReady"] = bool(out.get("multicoreReady", out["vcpuCount"] > 1 and out["avfPassed"]))
         out["logTail"] = str(out.get("logTail") or out.get("failureCodes") or "")
         out["docId"] = str(out.get("snapshotId") or out.get("testId") or out.get("_docId") or "unknown")
     else:
-        out["stage"] = str(out.get("stage") or "runtime_crash")
-        out["errorCode"] = str(out.get("errorCode") or out.get("kind") or "UNKNOWN")
+        raw_kind = str(out.get("kind") or "").upper()
+        raw_op = str(out.get("operation") or "").upper()
+        inferred_stage = str(out.get("stage") or "")
+        if not inferred_stage:
+            if raw_kind == "KD_MEMORY_REPLY":
+                inferred_stage = "windows_boot"
+            elif raw_kind == "DISPLAY_CONNECTION" or raw_op == "DISPLAY_RECONNECT":
+                inferred_stage = "display_connect"
+            elif raw_kind == "AVF_RUNTIME":
+                inferred_stage = "avf_init"
+            elif raw_op in ("SHUTDOWN", "REBOOT"):
+                inferred_stage = "shutdown_hang"
+            elif raw_kind == "GUEST_RUNTIME":
+                inferred_stage = "windows_boot" if out["guestOs"] == "windows" else "guest_boot"
+            else:
+                inferred_stage = "runtime_crash"
+        out["stage"] = inferred_stage
+        raw_status = str(out.get("status") or "").strip()
+        default_code = f"KD_STATUS_{raw_status.upper()}" if (raw_kind == "KD_MEMORY_REPLY" and raw_status) else (raw_kind or "UNKNOWN")
+        out["errorCode"] = str(out.get("errorCode") or default_code)
         out["errorSignature"] = str(
             out.get("errorSignature") or f"{out['guestOs']}:{out['stage']}:{out['errorCode'].lower()}"
         )
         out["exitReason"] = str(out.get("exitReason") or "none")
-        out["logTail"] = str(out.get("logTail") or "")
+        raw_tail = str(out.get("logTail") or "")
+        if not raw_tail and (raw_kind or raw_op):
+            parts = [f"v3_incident appVersion={out['appVersion']} guest={out['guestOs']}"]
+            if raw_op:
+                parts.append(f"operation={raw_op}")
+            if raw_kind:
+                parts.append(f"kind={raw_kind}")
+            if raw_status:
+                parts.append(f"status=0x{raw_status}")
+            raw_tail = " ".join(parts)
+        out["logTail"] = raw_tail
         out["docId"] = str(out.get("reportId") or out.get("_docId") or "unknown")
     return out
 
@@ -186,10 +284,37 @@ def fetch_from_firestore(
 
     bearer = os.environ.get("FIREBASE_ACCESS_TOKEN", "").strip()
     has_creds = bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"))
+    if not has_creds and not bearer:
+        bearer = load_firebase_cli_token()
 
     if not has_creds and bearer:
         reports = [normalize_doc(d, "report") for d in fetch_via_rest(project, "diagnostic_reports", bearer)]
         snapshots = [normalize_doc(d, "snapshot") for d in fetch_via_rest(project, "avf_snapshots", bearer)]
+        if include_legacy_v3:
+            seen_snap_ids = {s["docId"] for s in snapshots}
+            for raw in fetch_collection_group_via_rest(project, "runs", bearer):
+                path = raw.get("_path", "")
+                if "/documents/manufacturers/" not in path:
+                    continue
+                mfr, mdl = parse_manufacturer_from_path(path)
+                raw.setdefault("manufacturer", mfr)
+                raw.setdefault("model", mdl)
+                doc = normalize_doc(raw, "snapshot")
+                if doc["docId"] not in seen_snap_ids:
+                    snapshots.append(doc)
+                    seen_snap_ids.add(doc["docId"])
+            seen_rep_ids = {r["docId"] for r in reports}
+            for raw in fetch_collection_group_via_rest(project, "errors", bearer):
+                path = raw.get("_path", "")
+                if "/documents/manufacturers/" not in path:
+                    continue
+                mfr, mdl = parse_manufacturer_from_path(path)
+                raw.setdefault("manufacturer", mfr)
+                raw.setdefault("model", mdl)
+                doc = normalize_doc(raw, "report")
+                if doc["docId"] not in seen_rep_ids:
+                    reports.append(doc)
+                    seen_rep_ids.add(doc["docId"])
         return reports, snapshots
 
     try:
@@ -227,7 +352,7 @@ def fetch_from_firestore(
     snapshots = query_collection("avf_snapshots", "snapshot")
 
     if include_legacy_v3:
-        # Also collect legacy v3 compatibility runs under manufacturers/.../runs if present.
+        # Also collect legacy v3/1.2.7 runs and runtime errors under manufacturers/...
         seen_snap_ids = {s["docId"] for s in snapshots}
         try:
             for snap in client.collection_group("runs").stream():
@@ -240,12 +365,35 @@ def fetch_from_firestore(
                 doc_id = str(data.get("testId") or snap.id)
                 if doc_id in seen_snap_ids:
                     continue
+                mfr, mdl = parse_manufacturer_from_path("/documents/" + path)
+                data.setdefault("manufacturer", mfr)
+                data.setdefault("model", mdl)
                 data["_docId"] = doc_id
                 data["_path"] = path
                 snapshots.append(normalize_doc(data, "snapshot"))
                 seen_snap_ids.add(doc_id)
         except Exception as err:
             print(f"WARN: skipped legacy v3 runs scan: {err}", file=sys.stderr)
+
+        seen_rep_ids = {r["docId"] for r in reports}
+        try:
+            for snap in client.collection_group("errors").stream():
+                path = snap.reference.path
+                if not path.startswith("manufacturers/"):
+                    continue
+                data = snap.to_dict() or {}
+                doc_id = str(data.get("reportId") or snap.id)
+                if doc_id in seen_rep_ids:
+                    continue
+                mfr, mdl = parse_manufacturer_from_path("/documents/" + path)
+                data.setdefault("manufacturer", mfr)
+                data.setdefault("model", mdl)
+                data["_docId"] = doc_id
+                data["_path"] = path
+                reports.append(normalize_doc(data, "report"))
+                seen_rep_ids.add(doc_id)
+        except Exception as err:
+            print(f"WARN: skipped legacy v3 errors scan: {err}", file=sys.stderr)
 
     return reports, snapshots
 
@@ -257,8 +405,9 @@ def filter_records(
     since: dt.datetime | None,
 ) -> list[dict[str, Any]]:
     filtered = []
+    ver_base = version.split("/", 1)[0].strip() if version else None
     for r in records:
-        if version and r["appVersion"] != version:
+        if version and r["appVersion"] != version and r.get("appVersionBase") != ver_base:
             continue
         if guest_os and r["guestOs"] != guest_os:
             continue
@@ -396,9 +545,22 @@ def build_summary(
             "total": 0,
             "passed": 0,
             "failed": 0,
+            "ubuntuVerdict": s["ubuntuVerdict"],
+            "windowsVerdict": s["windowsVerdict"],
+            "gpuAccelVerdict": s["gpuAccelVerdict"],
+            "multicoreReady": s["multicoreReady"],
             "failStages": collections.Counter(),
             "graphicsProfiles": collections.Counter(),
         })
+        if entry["gpuRenderer"] in ("unknown", "NOT_TESTED") and s["gpuRenderer"] not in ("unknown", "NOT_TESTED"):
+            entry["gpuRenderer"] = s["gpuRenderer"]
+        if entry["ubuntuVerdict"] == "not_tested" and s["ubuntuVerdict"] != "not_tested":
+            entry["ubuntuVerdict"] = s["ubuntuVerdict"]
+        if entry["windowsVerdict"] == "not_tested" and s["windowsVerdict"] != "not_tested":
+            entry["windowsVerdict"] = s["windowsVerdict"]
+        if entry["gpuAccelVerdict"] == "not_tested" and s["gpuAccelVerdict"] != "not_tested":
+            entry["gpuAccelVerdict"] = s["gpuAccelVerdict"]
+        entry["multicoreReady"] = entry["multicoreReady"] or s["multicoreReady"]
         entry["total"] += 1
         entry["graphicsProfiles"][s["graphicsProfile"]] += 1
         if s["avfPassed"]:
@@ -420,6 +582,10 @@ def build_summary(
             "total": entry["total"],
             "passed": entry["passed"],
             "failed": entry["failed"],
+            "ubuntuVerdict": entry["ubuntuVerdict"],
+            "windowsVerdict": entry["windowsVerdict"],
+            "gpuAccelVerdict": entry["gpuAccelVerdict"],
+            "multicoreReady": entry["multicoreReady"],
             "failStages": dict(entry["failStages"]),
             "graphicsProfiles": dict(entry["graphicsProfiles"]),
         })
@@ -527,14 +693,16 @@ def render_markdown(data: dict[str, Any]) -> str:
     ])
     if avf["devices"]:
         lines.extend([
-            "| Device / SoC / API | GPU Renderer | Pass | Fail | Fail Stages | Profiles |",
-            "| --- | --- | ---: | ---: | --- | --- |",
+            "| Device / SoC / API | GPU | Ubuntu | Windows | GPU Accel | Multicore | Pass/Fail | Fail Stages |",
+            "| --- | --- | --- | --- | --- | --- | ---: | --- |",
         ])
         for d in avf["devices"]:
             fs = ", ".join(f"{k}:{v}" for k, v in d["failStages"].items()) or "-"
-            gp = ", ".join(f"{k}:{v}" for k, v in d["graphicsProfiles"].items()) or "-"
+            mc = "yes" if d.get("multicoreReady") else "no"
             lines.append(
-                f"| {d['device']} | {d['gpuRenderer']} | {d['passed']} | {d['failed']} | `{fs}` | `{gp}` |"
+                f"| {d['device']} | {d['gpuRenderer']} | `{d.get('ubuntuVerdict', 'not_tested')}` | "
+                f"`{d.get('windowsVerdict', 'not_tested')}` | `{d.get('gpuAccelVerdict', 'not_tested')}` | "
+                f"`{mc}` | {d['passed']}/{d['failed']} | `{fs}` |"
             )
         lines.append("")
     else:
@@ -560,6 +728,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Skip scanning legacy manufacturers/.../runs v3 collection group")
     parser.add_argument("--max-samples", type=int, default=3,
                         help="Representative raw logs saved per cluster (default: 3)")
+    parser.add_argument("--split-by-version", action="store_true",
+                        help="Also generate per-version subdirectories for every appVersion found (e.g. 1.2.7, 1.3.0)")
     args = parser.parse_args(argv)
 
     since = (
@@ -597,12 +767,29 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=out_dir,
         max_samples=max(1, min(10, args.max_samples)),
     )
+    per_versions: list[str] = []
+    if args.split_by_version and not args.version:
+        versions = sorted({d["appVersionBase"] for d in (reports + snapshots) if d.get("appVersionBase") and d["appVersionBase"] != "unknown"})
+        for ver in versions:
+            v_reports = [r for r in reports if r.get("appVersionBase") == ver]
+            v_snaps = [s for s in snapshots if s.get("appVersionBase") == ver]
+            build_summary(
+                version_label=ver,
+                guest_os_filter=args.guest_os,
+                days=args.days,
+                reports=v_reports,
+                snapshots=v_snaps,
+                out_dir=args.output_root / slugify(ver),
+                max_samples=max(1, min(10, args.max_samples)),
+            )
+            per_versions.append(ver)
     print(json.dumps({
         "summaryMarkdown": str(out_dir / "SUMMARY.md"),
         "summaryJson": str(out_dir / "summary.json"),
         "diagnosticReports": summary["totals"]["diagnosticReports"],
         "avfSnapshots": summary["totals"]["avfSnapshots"],
         "clusters": len(summary["topClusters"]),
+        "versions": per_versions,
     }))
     return 0
 

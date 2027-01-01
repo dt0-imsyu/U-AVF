@@ -196,14 +196,14 @@ private fun ViewContent(view: AppView, state: AppUiState, actions: OpenAvfAction
 private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
     val p = LocalPalette.current
     val s = strings()
-    Column(
-        Modifier
-            .width(268.dp)
-            .fillMaxHeight()
-            .background(p.sidebar)
-            .border(1.dp, p.border)
-            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 16.dp),
-    ) {
+    Row(Modifier.width(268.dp).fillMaxHeight()) {
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .background(p.sidebar)
+                .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 16.dp),
+        ) {
         Row(
             Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -265,6 +265,8 @@ private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
         SidebarNavButton(s["nav_settings"], "gear", state.view == AppView.APP_SETTINGS || state.view == AppView.DIAGNOSTICS) {
             actions.navigate(AppView.APP_SETTINGS)
         }
+        }
+        Box(Modifier.width(1.dp).fillMaxHeight().background(p.border))
     }
 }
 

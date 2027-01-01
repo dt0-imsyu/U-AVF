@@ -13,7 +13,7 @@ public final class CompatibilityChecks {
             "Запись на тестовый диск", "Обмен через vsock",
             "U-Boot", "UEFI", "FDT", "PCI Host Bridge", "Virtio block", "GPT / ESP",
             "EFI loader", "CPU", "Linux userspace", "Shutdown", "Restart",
-            "Lifecycle recovery", "Virtual display", "Software desktop", "VirGL", "Mavk", "Windows",
+            "Lifecycle recovery", "Virtual display", "Software desktop", "VirGL", "MaliBridge", "Windows",
             "Интерфейсы AVF", "Передача звука", "Передача ввода", "llvmpipe", "H.264", "softpipe");
     /** The first four legacy checks describe host prerequisites, not guest observations. */
     public static final DiagnosticRun.Stage[] STAGES = {
@@ -34,8 +34,8 @@ public final class CompatibilityChecks {
         PERMISSIONS("Разрешения", 2, 1),
         AVF("Виртуализация", 0, AVF_INTERFACES, 4),
         UEFI("UEFI", 3, 9, 10, 11, 12, 14, 15),
-        GUEST("Гостевая система", 5, 16, 6, 13, 7, 8, 17),
-        GRAPHICS("Графика", 24, 29, 31, 30),
+        GUEST("Гостевая система", 5, 16, 6, 13, 7, 8, 17, 25),
+        GRAPHICS("Графика", 24, 29, 31),
         AUDIO_INPUT("Звук и ввод", 27, 28),
         LIFECYCLE("Управление VM", 18, 19);
 

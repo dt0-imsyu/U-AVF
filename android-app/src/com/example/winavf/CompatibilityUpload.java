@@ -337,6 +337,11 @@ final class CompatibilityUpload {
                 .put("totalRamGb", integer(d.totalRamGb()))
                 .put("avfModuleVersion", value(s.avfModuleVersion()))
                 .put("avfSnapshotHash", value(s.avfSnapshotHash()))
+                .put("ubuntuVerdict", value(s.ubuntuVerdict()))
+                .put("windowsVerdict", value(s.windowsVerdict()))
+                .put("gpuAccelVerdict", value(s.gpuAccelVerdict()))
+                .put("softRenderVerdict", value(s.softRenderVerdict()))
+                .put("multicoreReady", new JSONObject().put("booleanValue", s.multicoreReady()))
                 .put("logTail", value(s.logTail()))
                 .put("logBytes", integer(s.logBytes()))
                 .put("logTruncated", new JSONObject().put("booleanValue", s.logTruncated()));

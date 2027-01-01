@@ -20,6 +20,7 @@ import com.example.winavf.compose.OpenAvfActions
 import com.example.winavf.compose.OpenAvfApp
 import com.example.winavf.compose.OpenAvfStrings
 import com.example.winavf.compose.OsKind
+import com.example.winavf.compose.ReadinessItem
 import com.example.winavf.compose.StringsData
 import com.example.winavf.compose.UiTheme
 import com.example.winavf.compose.WorkspaceItem
@@ -408,6 +409,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             diagObserved = diag.observed,
             diagTotal = diag.total,
             diagStatus = diagStatus,
+            diagSummary = buildReadinessItems(s),
             diagItems = diag.items,
             permissionsGranted = activity.composeHasAvfPermissions(),
             shizukuStatus = ShizukuAvfGranter.status(activity).name,
@@ -551,16 +553,57 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         else DateFormat.getDateInstance(DateFormat.SHORT).format(Date(last))
     }
 
+    private fun buildReadinessItems(s: OpenAvfStrings): List<ReadinessItem> {
+        val results = activity.composeCompatibilityResults()
+        val mem = android.app.ActivityManager.MemoryInfo()
+        runCatching { activity.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(mem) }
+        val rd = com.example.winavf.diagnostics.ReadinessSummary.fromChecks(
+            results, mem.totalMem, Runtime.getRuntime().availableProcessors() > 1,
+        )
+        val ubuntu = when (rd.ubuntuVerdict()) {
+            "ready_multicore" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready"], "pass")
+            "ready_single_cpu" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready_1cpu"], "warn")
+            "api_only" -> ReadinessItem(s["rd_ubuntu"], s["rd_api_only"], "warn")
+            "unavailable" -> ReadinessItem(s["rd_ubuntu"], s["rd_no"], "fail")
+            else -> ReadinessItem(s["rd_ubuntu"], s["rd_wait"], "wait")
+        }
+        val windows = when (rd.windowsVerdict()) {
+            "likely_ready" -> ReadinessItem(s["rd_windows"], s["rd_likely"], "pass")
+            "api_only" -> ReadinessItem(s["rd_windows"], s["rd_api_only"], "warn")
+            "limited_single_cpu" -> ReadinessItem(s["rd_windows"], s["rd_ready_1cpu"], "warn")
+            "unavailable" -> ReadinessItem(s["rd_windows"], s["rd_no"], "fail")
+            else -> ReadinessItem(s["rd_windows"], s["rd_wait"], "wait")
+        }
+        val gpu = when (rd.gpuAccelVerdict()) {
+            "malibridge_ready" -> ReadinessItem(s["rd_gpu"], s["rd_ready"], "pass")
+            "vulkan_only" -> ReadinessItem(s["rd_gpu"], s["rd_vulkan_only"], "warn")
+            "software_only" -> ReadinessItem(s["rd_gpu"], s["rd_sw_only"], "warn")
+            "unavailable" -> ReadinessItem(s["rd_gpu"], s["rd_no"], "fail")
+            else -> ReadinessItem(s["rd_gpu"], s["rd_wait"], "wait")
+        }
+        val soft = when (rd.softRenderVerdict()) {
+            "llvmpipe_ready" -> ReadinessItem(s["rd_soft"], s["rd_llvmpipe"], "pass")
+            "softpipe_only" -> ReadinessItem(s["rd_soft"], s["rd_softpipe"], "warn")
+            "unavailable" -> ReadinessItem(s["rd_soft"], s["rd_no"], "fail")
+            else -> ReadinessItem(s["rd_soft"], s["rd_wait"], "wait")
+        }
+        return listOf(ubuntu, windows, gpu, soft)
+    }
+
     private class DiagResult(val items: List<DiagItem>, val passed: Int, val total: Int, val observed: Int)
 
     private fun buildDiagItems(s: OpenAvfStrings): DiagResult {
         val results = activity.composeCompatibilityResults()
+        // Keep only meaningful user-facing checks:
+        //  - Removed legacy H.264 codec check (30)
+        //  - Renamed Mavk -> MaliBridge (24) alongside llvmpipe (29) and softpipe (31)
+        //  - Added Windows AVF readiness (25) under Guest system
         val defs = listOf(
             Triple("diag_perm", "shield", intArrayOf(2, 1)),
             Triple("diag_avf", "cpu", intArrayOf(0, 26, 4, 3)),
             Triple("diag_uefi", "display", intArrayOf(9, 10, 11, 12, 14, 15)),
-            Triple("diag_guest", "live", intArrayOf(5, 16, 6, 13, 7, 8, 17)),
-            Triple("diag_gpu", "mouse", intArrayOf(24, 29, 30, 31)),
+            Triple("diag_guest", "live", intArrayOf(5, 16, 6, 13, 7, 8, 17, 25)),
+            Triple("diag_gpu", "mouse", intArrayOf(24, 29, 31)),
             Triple("diag_audio", "sound", intArrayOf(27, 28)),
             Triple("diag_lifecycle", "clock", intArrayOf(18, 19)),
         )
@@ -576,23 +619,27 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             val subs = ArrayList<DiagSub>(indices.size)
             for (idx in indices) {
                 val raw = results.getOrNull(idx) ?: "Not checked"
-                if (raw.startsWith("NOT_TESTED") && raw.contains("NOT_YET_OBSERVED")) continue
+                val notObserved = raw.startsWith("NOT_TESTED")
                 val ok = raw.startsWith("Passed") || raw.startsWith("PASS")
                 val fail = raw.startsWith("Failed") || raw.startsWith("FAIL") || raw.startsWith("TIMEOUT") || raw.startsWith("UNSUPPORTED")
-                val waiting = raw == "Waiting" || raw.isEmpty() || raw == "Not checked"
+                val waiting = raw == "Waiting" || raw.isEmpty() || raw == "Not checked" || notObserved
                 if (ok) passed++
                 if (!waiting && (ok || fail || raw.startsWith("SKIP") || raw.startsWith("Skipped"))) observed++
                 if (fail) failedAny = true
                 val value = when {
                     ok -> "OK"
-                    fail -> raw.substringBefore(' ').take(16)
-                    waiting -> if (raw == "Waiting") "…" else "—"
+                    fail -> {
+                        val reason = raw.substringAfter("· ", "").trim()
+                        if (reason.isNotEmpty()) reason.take(28) else raw.substringBefore(' ').take(16)
+                    }
+                    raw == "Waiting" -> "…"
+                    notObserved && raw.contains("BLOCKED_BY_EARLIER_STAGE") -> "—"
+                    waiting -> "—"
                     else -> raw.take(28)
                 }
                 subs.add(DiagSub(s["chk_$idx"], value, ok, fail))
             }
             val count = subs.size
-            if (count == 0) continue
             val status = when {
                 passed == count -> "pass"
                 running && observed < count -> "scan"

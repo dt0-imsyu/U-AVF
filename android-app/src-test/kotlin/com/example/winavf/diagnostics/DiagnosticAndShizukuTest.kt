@@ -224,4 +224,39 @@ class DiagnosticAndShizukuTest {
         assertEquals("none:multicore_boot:multicore_timeout:vcpu8", snap.errorSignature())
         assertTrue(snap.logBytes() <= DiagnosticReportBuilder.MAX_SNAPSHOT_LOG_BYTES)
     }
+
+    @Test
+    fun diagnosticsChecksDropH264UseMaliBridgeAndIncludeWindows() {
+        assertEquals("MaliBridge", CompatibilityChecks.LABELS[24])
+        assertEquals("Windows", CompatibilityChecks.LABELS[25])
+        val gfx = CompatibilityChecks.Section.GRAPHICS.checks.toList()
+        assertTrue("MaliBridge must be in GRAPHICS", gfx.contains(24))
+        assertTrue("llvmpipe must be in GRAPHICS", gfx.contains(29))
+        assertTrue("softpipe must be in GRAPHICS", gfx.contains(31))
+        assertFalse("Legacy H.264 check must not be in GRAPHICS", gfx.contains(30))
+        val guest = CompatibilityChecks.Section.GUEST.checks.toList()
+        assertTrue("Windows check must be in GUEST", guest.contains(25))
+
+        val checks = Array(32) { "Not checked" }
+        checks[0] = "Passed · Android 16 / ARM64"
+        checks[1] = "Passed · AVF API available"
+        checks[2] = "Passed · granted"
+        checks[3] = "Passed · SHA-256 verified"
+        checks[4] = "Passed"
+        checks[5] = "Passed"
+        checks[6] = "Passed"
+        checks[8] = "Passed"
+        checks[16] = "PASS · CPU_OK"
+        checks[24] = "PASS · MALIBRIDGE_HOST_VULKAN_AHB_READY · Mali-G925"
+        checks[25] = "PASS · WINDOWS_AVF_API_READY · Windows AVF binder API & SMP topology available"
+        checks[26] = "Passed · Required AVF methods"
+        checks[29] = "PASS · LLVMPIPE_PIXEL_READBACK"
+        val rd = ReadinessSummary.fromChecks(checks, 12L shl 30, true)
+        assertEquals("ready_multicore", rd.ubuntuVerdict())
+        assertEquals("likely_ready", rd.windowsVerdict())
+        assertEquals("malibridge_ready", rd.gpuAccelVerdict())
+        assertEquals("llvmpipe_ready", rd.softRenderVerdict())
+        assertTrue(rd.multicoreReady())
+        assertEquals("ok", rd.memoryStatus())
+    }
 }

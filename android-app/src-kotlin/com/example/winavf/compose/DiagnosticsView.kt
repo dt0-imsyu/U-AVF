@@ -96,6 +96,9 @@ fun DiagnosticsView(
                     }
                 }
             }
+            if (state.diagSummary.isNotEmpty()) {
+                ReadinessSummaryCard(state.diagSummary, phone)
+            }
             state.diagItems.forEach { item -> DiagRow(item) }
         }
 
@@ -131,6 +134,48 @@ fun DiagnosticsView(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ReadinessSummaryCard(items: List<ReadinessItem>, phone: Boolean) {
+    val p = LocalPalette.current
+    val s = strings()
+    Card(Modifier.fillMaxWidth()) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(s["diag_summary_title"], color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            if (phone) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items.forEach { item -> ReadinessBadgeRow(item, Modifier.fillMaxWidth()) }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items.forEach { item -> ReadinessBadgeRow(item, Modifier.weight(1f)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadinessBadgeRow(item: ReadinessItem, modifier: Modifier) {
+    val p = LocalPalette.current
+    val (fg, bg) = when (item.status) {
+        "pass" -> p.ok to p.okSoft
+        "warn" -> p.warn to p.warnSoft
+        "fail" -> p.accent to p.accentSoft
+        else -> p.text3 to p.surface2
+    }
+    Column(
+        modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(1.dp, p.border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(item.title, color = p.text2, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(item.value, color = fg, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

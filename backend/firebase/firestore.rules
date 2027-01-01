@@ -404,7 +404,8 @@ service cloud.firestore {
       let fields = ['schemaVersion','consent','owner','snapshotId','createdAt','appVersion','versionCode',
         'guestOs','graphicsProfile','vcpuCount','vmRamMb','avfPassed','status','stage','errorCode',
         'errorSignature','deviceModel','manufacturer','soc','gpuRenderer','androidApi','totalRamGb',
-        'avfModuleVersion','avfSnapshotHash','logTail','logBytes','logTruncated'];
+        'avfModuleVersion','avfSnapshotHash','ubuntuVerdict','windowsVerdict','gpuAccelVerdict',
+        'softRenderVerdict','multicoreReady','logTail','logBytes','logTruncated'];
       return data.keys().hasAll(fields) && data.keys().hasOnly(fields)
         && v4Id(snapshotId) && data.snapshotId == snapshotId
         && v4Common(data)
@@ -412,6 +413,11 @@ service cloud.firestore {
         && data.status in ['COMPATIBLE','NEEDS_WORK','INCOMPATIBLE','INSUFFICIENT_DATA']
         && data.avfModuleVersion is string && data.avfModuleVersion.size() <= 96
         && (data.avfSnapshotHash == '' || sha256(data.avfSnapshotHash))
+        && data.ubuntuVerdict in ['ready_multicore','ready_single_cpu','api_only','unavailable','not_tested']
+        && data.windowsVerdict in ['likely_ready','api_only','limited_single_cpu','unavailable','not_tested']
+        && data.gpuAccelVerdict in ['malibridge_ready','vulkan_only','software_only','unavailable','not_tested']
+        && data.softRenderVerdict in ['llvmpipe_ready','softpipe_only','unavailable','not_tested']
+        && data.multicoreReady is bool
         && data.logTail is string && data.logTail.size() <= 16384
         && numberInRange(data.logBytes, 0, 16384);
     }

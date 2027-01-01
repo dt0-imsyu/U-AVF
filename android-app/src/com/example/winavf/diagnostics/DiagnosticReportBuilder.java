@@ -93,6 +93,11 @@ public final class DiagnosticReportBuilder {
             DeviceInfo device,
             String avfModuleVersion,
             String avfSnapshotHash,
+            String ubuntuVerdict,
+            String windowsVerdict,
+            String gpuAccelVerdict,
+            String softRenderVerdict,
+            boolean multicoreReady,
             String logTail,
             int logBytes,
             boolean logTruncated) {}
@@ -498,6 +503,28 @@ public final class DiagnosticReportBuilder {
             String avfModuleVersion,
             String avfSnapshotHash,
             Map<String, String> summarySections) {
+        return buildAvfSnapshot(snapshotId, appVersion, versionCode, guestOsRaw, graphicsProfileRaw,
+                vcpuCount, vmRamMb, avfPassed, statusRaw, firstFailingStage, firstFailureCode, device,
+                avfModuleVersion, avfSnapshotHash, null, summarySections);
+    }
+
+    public static AvfSnapshotRecord buildAvfSnapshot(
+            String snapshotId,
+            String appVersion,
+            int versionCode,
+            String guestOsRaw,
+            String graphicsProfileRaw,
+            int vcpuCount,
+            int vmRamMb,
+            boolean avfPassed,
+            String statusRaw,
+            String firstFailingStage,
+            String firstFailureCode,
+            DeviceInfo device,
+            String avfModuleVersion,
+            String avfSnapshotHash,
+            ReadinessSummary readiness,
+            Map<String, String> summarySections) {
         String guestOs = normalizeGuestOs(guestOsRaw);
         String graphics = normalizeGraphicsProfile(graphicsProfileRaw);
         int clampedCpu = Math.max(0, Math.min(128, vcpuCount));
@@ -509,6 +536,9 @@ public final class DiagnosticReportBuilder {
         Classification cls = classifyAvfSnapshot(status, firstFailingStage, firstFailureCode, graphics, clampedCpu);
         CompactLog log = compactLogs(summarySections, MAX_SNAPSHOT_LOG_BYTES);
         String hash = (avfSnapshotHash != null && avfSnapshotHash.matches("[a-f0-9]{64}")) ? avfSnapshotHash : "";
+        ReadinessSummary rd = readiness != null ? readiness
+                : new ReadinessSummary(avfPassed ? "ready_single_cpu" : "not_tested", "not_tested",
+                "not_tested", "not_tested", clampedCpu > 1 && avfPassed, "unknown");
         return new AvfSnapshotRecord(
                 boundedClean(snapshotId, 64, "unknown"),
                 boundedClean(appVersion, 64, "unknown"),
@@ -525,6 +555,11 @@ public final class DiagnosticReportBuilder {
                 device,
                 boundedClean(avfModuleVersion, 96, "unavailable"),
                 hash,
+                ReadinessSummary.UBUNTU_VERDICTS.contains(rd.ubuntuVerdict()) ? rd.ubuntuVerdict() : "not_tested",
+                ReadinessSummary.WINDOWS_VERDICTS.contains(rd.windowsVerdict()) ? rd.windowsVerdict() : "not_tested",
+                ReadinessSummary.GPU_VERDICTS.contains(rd.gpuAccelVerdict()) ? rd.gpuAccelVerdict() : "not_tested",
+                ReadinessSummary.SOFT_VERDICTS.contains(rd.softRenderVerdict()) ? rd.softRenderVerdict() : "not_tested",
+                rd.multicoreReady(),
                 log.text(),
                 log.utf8Bytes(),
                 log.truncated());

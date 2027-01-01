@@ -339,6 +339,8 @@ final class CompatibilitySession {
                 (result.guestMemoryBytes() > 0 ? result.guestMemoryBytes() : result.requestedMemoryBytes()) >> 20));
         String snapshotId = CompatibilityReportSchema.testId(result.diagnostics().timestamp());
         String snapHash = snap.text().length() <= 131072 ? CompatibilityReportSchema.sha256(snap.text()) : "";
+        var readiness = com.example.winavf.diagnostics.ReadinessSummary.fromChecks(
+                result.checks(), profile.hostMemoryBytes(), Runtime.getRuntime().availableProcessors() > 1);
         var record = com.example.winavf.diagnostics.DiagnosticReportBuilder.buildAvfSnapshot(
                 snapshotId,
                 bounded(appVersion.get(), 64),
@@ -354,6 +356,7 @@ final class CompatibilitySession {
                 CompatibilityUpload.collectDeviceInfo(activity.getApplicationContext()),
                 bounded(snap.moduleVersion(), 96),
                 snapHash,
+                readiness,
                 sections);
         CompatibilityUpload.sendAvfSnapshot(activity.getApplicationContext(), record);
     }

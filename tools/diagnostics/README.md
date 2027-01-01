@@ -44,13 +44,12 @@ Under `scratch/diag_reports/<version>/`:
 ## Deploying Firestore Rules & Composite Indexes
 
 Composite indexes for `diagnostic_reports` and `avf_snapshots` live in the repository root
-[`firestore.indexes.json`](../../firestore.indexes.json) and are wired into
-[`backend/firebase/firebase.json`](../../backend/firebase/firebase.json).
+[`firestore.indexes.json`](../../firestore.indexes.json) and are wired into the root
+[`firebase.json`](../../firebase.json).
 
 Apply rules and indexes to project `u-avf-7481c` (Firebase Spark free tier):
 
 ```powershell
-firebase login
-firebase deploy --only firestore:indexes --config backend/firebase/firebase.json --project u-avf-7481c
-firebase deploy --only firestore:rules   --config backend/firebase/firebase.json --project u-avf-7481c
+firebase.cmd login
+firebase.cmd deploy --only firestore --project u-avf-7481c
 ```
