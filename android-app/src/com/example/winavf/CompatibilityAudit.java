@@ -118,8 +118,8 @@ final class CompatibilityAudit {
         setCheck(checks, progress, CompatibilityChecks.AVF_INTERFACES,
                 api.available() ? "Passed · Required AVF methods and signatures are available."
                         : "Failed · " + api.failures.get(0).getMessage());
-        // Always run host-side Windows AVF API and MaliBridge (Vulkan/AHB) checks once
-        // permissions and AVF manager are present, even if VM probe payloads are absent.
+        // Always run host-side Windows AVF API and MaliBridge (Vulkan/AHB) checks independently
+        // once permissions and AVF manager are present.
         runHostWindowsCheck(checks, progress);
         runHostMaliBridgeCheck(checks, progress);
         if(!api.available()) {
@@ -129,15 +129,33 @@ final class CompatibilityAudit {
                     failure.kind.name(),failure.getMessage());
             return unavailable(api.toString());
         }
-        String platformError = platformError();
-        setCheck(checks, progress, 3, platformError.isEmpty() ? "Passed · SHA-256 verified" : platformError);
-        if (!platformError.isEmpty()) {
-            // Do NOT misattribute missing/invalid APK assets to UEFI firmware failure.
+        String probeError = probeAssetsError();
+        setCheck(checks, progress, 3, probeError.isEmpty() ? "Passed · Probe assets SHA-256 verified" : probeError);
+        if (!probeError.isEmpty()) {
             diagnosticRun.record(DiagnosticRun.Stage.VM_CREATE, DiagnosticRun.Status.FAIL,
-                    "PLATFORM_ASSET_INTEGRITY", platformError);
-            return unavailable(platformError);
+                    "PROBE_ASSET_MISSING", probeError);
+            return unavailable(probeError);
         }
         return runVmProof(checks, progress);
+    }
+
+    private static final String[] PROBE_ASSETS = {
+            AvfCompatibilityProbe.ASSET,
+            "uavf-compat125-v1-wrapper.Image",
+            AvfCompatibilityProbe.MANIFEST
+    };
+
+    private String probeAssetsError() {
+        try {
+            for (String asset : PROBE_ASSETS) {
+                verifyAsset(asset);
+            }
+            return "";
+        } catch (java.io.FileNotFoundException missing) {
+            return "Failed · Diagnostic probe image missing";
+        } catch (Exception error) {
+            return "Failed · " + IoUtil.rootMessage(error);
+        }
     }
 
     private void runHostWindowsCheck(String[] checks, BiConsumer<Integer, String> progress) {
@@ -258,6 +276,8 @@ final class CompatibilityAudit {
         var result = probe.run();
         apiFailure = probe.apiFailure();
         testedRequestedMemory=probe.requestedMemoryBytes();
+        // Record real VM-backed evidence for every guest stage; never erase already-passed
+        // independent host checks (Windows AVF API / MaliBridge) with NOT_TESTED.
         for (var entry : result.diagnostics().results().entrySet()) {
             if (entry.getValue().status() == DiagnosticRun.Status.NOT_TESTED) continue;
             var r = entry.getValue();
@@ -268,6 +288,15 @@ final class CompatibilityAudit {
         checks[6] = proof(result.memory(), result.booted(), "Memory proof absent");
         checks[7] = proof(result.storage(), result.vsock(), "Disk write/read proof absent");
         checks[8] = proof(result.vsock(), result.booted(), "Vsock proof absent");
+        // Refresh Windows readiness with real observed VM/UEFI/RAM/vsock evidence.
+        if (diagnosticRun.passed(DiagnosticRun.Stage.WINDOWS_BOOT)) {
+            boolean vmReady = result.booted() && result.memory() && result.vsock()
+                    && diagnosticRun.passed(DiagnosticRun.Stage.UEFI);
+            if (!vmReady) {
+                diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.FAIL,
+                        "WINDOWS_VM_PREREQ_FAILED", "Windows AVF API present, but VM/UEFI/RAM/vsock probe failed");
+            }
+        }
         writeReport("uavf-avf-compatibility-console.txt", probe.consoleTail());
         return new Evidence(result.status(), result.details(), result.report(), result.guestMemoryBytes());
     }

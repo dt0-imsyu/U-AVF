@@ -554,38 +554,50 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     }
 
     private fun buildReadinessItems(s: OpenAvfStrings): List<ReadinessItem> {
+        val running = activity.composeCompatibilityRunning()
         val results = activity.composeCompatibilityResults()
+        val anyObserved = results.any { it.startsWith("Passed") || it.startsWith("PASS")
+            || it.startsWith("Failed") || it.startsWith("FAIL")
+            || it.startsWith("TIMEOUT") || it.startsWith("UNSUPPORTED") }
+        if (!running && !anyObserved) return emptyList()
+        if (running) {
+            return listOf(
+                ReadinessItem(s["rd_ubuntu"], s["active"] + "…", "scan"),
+                ReadinessItem(s["rd_windows"], s["active"] + "…", "scan"),
+                ReadinessItem(s["rd_gpu"], s["active"] + "…", "scan"),
+                ReadinessItem(s["rd_soft"], s["active"] + "…", "scan"),
+            )
+        }
         val mem = android.app.ActivityManager.MemoryInfo()
         runCatching { activity.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(mem) }
         val rd = com.example.winavf.diagnostics.ReadinessSummary.fromChecks(
             results, mem.totalMem, Runtime.getRuntime().availableProcessors() > 1,
         )
+        // Extract real GPU name if MaliBridge native probe reported gpu=<name> or device=<name>
+        val mbRaw = results.getOrNull(24).orEmpty()
+        val gpuName = Regex("(?:gpu|device)=([^|·\\n]+)").find(mbRaw)?.groupValues?.getOrNull(1)?.trim()?.take(22)
         val ubuntu = when (rd.ubuntuVerdict()) {
             "ready_multicore" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready"], "pass")
             "ready_single_cpu" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready_1cpu"], "warn")
             "api_only" -> ReadinessItem(s["rd_ubuntu"], s["rd_api_only"], "warn")
-            "unavailable" -> ReadinessItem(s["rd_ubuntu"], s["rd_no"], "fail")
-            else -> ReadinessItem(s["rd_ubuntu"], s["rd_wait"], "wait")
+            else -> ReadinessItem(s["rd_ubuntu"], s["rd_no"], "fail")
         }
         val windows = when (rd.windowsVerdict()) {
             "likely_ready" -> ReadinessItem(s["rd_windows"], s["rd_likely"], "pass")
             "api_only" -> ReadinessItem(s["rd_windows"], s["rd_api_only"], "warn")
             "limited_single_cpu" -> ReadinessItem(s["rd_windows"], s["rd_ready_1cpu"], "warn")
-            "unavailable" -> ReadinessItem(s["rd_windows"], s["rd_no"], "fail")
-            else -> ReadinessItem(s["rd_windows"], s["rd_wait"], "wait")
+            else -> ReadinessItem(s["rd_windows"], s["rd_no"], "fail")
         }
         val gpu = when (rd.gpuAccelVerdict()) {
-            "malibridge_ready" -> ReadinessItem(s["rd_gpu"], s["rd_ready"], "pass")
+            "malibridge_ready" -> ReadinessItem(s["rd_gpu"], if (!gpuName.isNullOrEmpty()) gpuName else s["rd_ready"], "pass")
             "vulkan_only" -> ReadinessItem(s["rd_gpu"], s["rd_vulkan_only"], "warn")
             "software_only" -> ReadinessItem(s["rd_gpu"], s["rd_sw_only"], "warn")
-            "unavailable" -> ReadinessItem(s["rd_gpu"], s["rd_no"], "fail")
-            else -> ReadinessItem(s["rd_gpu"], s["rd_wait"], "wait")
+            else -> ReadinessItem(s["rd_gpu"], s["rd_no"], "fail")
         }
         val soft = when (rd.softRenderVerdict()) {
             "llvmpipe_ready" -> ReadinessItem(s["rd_soft"], s["rd_llvmpipe"], "pass")
             "softpipe_only" -> ReadinessItem(s["rd_soft"], s["rd_softpipe"], "warn")
-            "unavailable" -> ReadinessItem(s["rd_soft"], s["rd_no"], "fail")
-            else -> ReadinessItem(s["rd_soft"], s["rd_wait"], "wait")
+            else -> ReadinessItem(s["rd_soft"], s["rd_no"], "fail")
         }
         return listOf(ubuntu, windows, gpu, soft)
     }
@@ -628,21 +640,22 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
                 if (fail) failedAny = true
                 val value = when {
                     ok -> "OK"
+                    running && waiting -> "…"
                     fail -> {
                         val reason = raw.substringAfter("· ", "").trim()
                         if (reason.isNotEmpty()) reason.take(28) else raw.substringBefore(' ').take(16)
                     }
-                    raw == "Waiting" -> "…"
-                    notObserved && raw.contains("BLOCKED_BY_EARLIER_STAGE") -> "—"
+                    notObserved && raw.contains("BLOCKED_BY_EARLIER_STAGE") -> s["rd_blocked"]
                     waiting -> "—"
                     else -> raw.take(28)
                 }
                 subs.add(DiagSub(s["chk_$idx"], value, ok, fail))
             }
             val count = subs.size
+            // Never show a scary "partial / !" warning while diagnostics are still running.
             val status = when {
                 passed == count -> "pass"
-                running && observed < count -> "scan"
+                running -> "scan"
                 observed == 0 -> "wait"
                 failedAny && passed == 0 -> "fail"
                 else -> "partial"

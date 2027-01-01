@@ -114,7 +114,8 @@ public record ReadinessSummary(
 
     private static boolean isUiOnlyAssetFailure(String check3) {
         String lower = safeLower(check3);
-        return lower.contains("ui-only") || lower.contains("not bundled") || lower.contains("filenotfound");
+        return lower.contains("ui-only") || lower.contains("not bundled")
+                || lower.contains("probe image missing") || lower.contains("filenotfound");
     }
 
     private static boolean isPass(String raw) {

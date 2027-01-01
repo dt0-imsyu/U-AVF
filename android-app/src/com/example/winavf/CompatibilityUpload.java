@@ -385,10 +385,10 @@ final class CompatibilityUpload {
     private static String detectGpuRenderer() {
         if (cachedGpuRenderer != null) return cachedGpuRenderer;
         String probe = MavkDisplayService.probeHostMavkReadiness();
-        if (probe != null && probe.contains("device=")) {
+        if (probe != null && (probe.contains("gpu=") || probe.contains("device="))) {
             for (String part : probe.split("\\|")) {
-                if (part.startsWith("device=")) {
-                    String dev = part.substring("device=".length()).trim();
+                if (part.startsWith("gpu=") || part.startsWith("device=")) {
+                    String dev = part.substring(part.indexOf('=') + 1).trim();
                     if (!dev.isEmpty()) {
                         cachedGpuRenderer = dev;
                         return dev;

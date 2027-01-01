@@ -164,6 +164,7 @@ private fun ReadinessBadgeRow(item: ReadinessItem, modifier: Modifier) {
         "pass" -> p.ok to p.okSoft
         "warn" -> p.warn to p.warnSoft
         "fail" -> p.accent to p.accentSoft
+        "scan" -> p.text to p.surface2
         else -> p.text3 to p.surface2
     }
     Column(
@@ -196,21 +197,21 @@ private fun DiagRow(item: DiagItem) {
     val progress by animateFloatAsState(target, spring(Spring.DampingRatioNoBouncy, Spring.StiffnessLow), label = "diag-progress")
     val chev by animateFloatAsState(if (open) 180f else 0f, spring(0.7f, 500f), label = "diag-chev")
     val badgeColor = when {
-        live -> p.warn
+        live -> p.text
         passed -> p.ok
         failed -> p.accent
         waiting -> p.text3
         else -> p.warn
     }
     val badgeBg = when {
-        live -> p.warnSoft
+        live -> p.surface2
         passed -> p.okSoft
         failed -> p.accentSoft
         waiting -> p.surface2
         else -> p.warnSoft
     }
     val barColor = when {
-        live -> p.warn
+        live -> p.text2
         passed -> p.pillBg
         failed -> p.accent
         waiting -> p.border
@@ -223,7 +224,7 @@ private fun DiagRow(item: DiagItem) {
         else -> "warn"
     }
     val statusText = when {
-        live -> "${s["active"]}… ${item.passed}/${item.total}"
+        live -> "${s["active"]}…"
         passed -> "${s["passed"]} ${item.passed}/${item.total}"
         waiting -> s["diag_not_checked"]
         else -> "${s["partial"]} ${item.passed}/${item.total}"
