@@ -342,6 +342,11 @@ final class CompatibilityUpload {
                 .put("gpuAccelVerdict", value(s.gpuAccelVerdict()))
                 .put("softRenderVerdict", value(s.softRenderVerdict()))
                 .put("multicoreReady", new JSONObject().put("booleanValue", s.multicoreReady()))
+                .put("gpuVendor", value(s.gpuVendor()))
+                .put("gpuDriverVersion", value(s.gpuDriverVersion()))
+                .put("gpuFailStage", value(s.gpuFailStage()))
+                .put("windowsSmpCpus", integer(s.windowsSmpCpus()))
+                .put("windowsAcpiTables", value(s.windowsAcpiTables()))
                 .put("logTail", value(s.logTail()))
                 .put("logBytes", integer(s.logBytes()))
                 .put("logTruncated", new JSONObject().put("booleanValue", s.logTruncated()));
@@ -384,17 +389,10 @@ final class CompatibilityUpload {
 
     private static String detectGpuRenderer() {
         if (cachedGpuRenderer != null) return cachedGpuRenderer;
-        String probe = MavkDisplayService.probeHostMavkReadiness();
-        if (probe != null && (probe.contains("gpu=") || probe.contains("device="))) {
-            for (String part : probe.split("\\|")) {
-                if (part.startsWith("gpu=") || part.startsWith("device=")) {
-                    String dev = part.substring(part.indexOf('=') + 1).trim();
-                    if (!dev.isEmpty()) {
-                        cachedGpuRenderer = dev;
-                        return dev;
-                    }
-                }
-            }
+        var report = GpuAccelerationProbe.run();
+        if (report.gpuName() != null && !report.gpuName().isEmpty() && !"unknown".equalsIgnoreCase(report.gpuName())) {
+            cachedGpuRenderer = report.gpuName();
+            return cachedGpuRenderer;
         }
         return "unknown";
     }

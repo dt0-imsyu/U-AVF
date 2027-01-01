@@ -118,15 +118,14 @@ final class CompatibilityAudit {
         setCheck(checks, progress, CompatibilityChecks.AVF_INTERFACES,
                 api.available() ? "Passed · Required AVF methods and signatures are available."
                         : "Failed · " + api.failures.get(0).getMessage());
-        // Always run host-side Windows AVF API and MaliBridge (Vulkan/AHB) checks independently
-        // once permissions and AVF manager are present.
-        runHostWindowsCheck(checks, progress);
+        // Run the 4-stage host GPU acceleration probe independently right away.
         runHostMaliBridgeCheck(checks, progress);
         if(!api.available()) {
             var failure=api.failures.get(0);
             apiFailure = failure;
             diagnosticRun.record(DiagnosticRun.Stage.ANDROID_AVF,DiagnosticRun.Status.UNSUPPORTED,
                     failure.kind.name(),failure.getMessage());
+            runHostWindowsPreflightOnly(checks, progress, false);
             return unavailable(api.toString());
         }
         String probeError = probeAssetsError();
@@ -134,7 +133,12 @@ final class CompatibilityAudit {
         if (!probeError.isEmpty()) {
             diagnosticRun.record(DiagnosticRun.Stage.VM_CREATE, DiagnosticRun.Status.FAIL,
                     "PROBE_ASSET_MISSING", probeError);
+            runHostWindowsPreflightOnly(checks, progress, false);
             return unavailable(probeError);
+        }
+        // Host preflight only; real Windows verdict waits for the SMP + ACPI VM proof inside runVmProof().
+        if (!runHostWindowsPreflightOnly(checks, progress, true)) {
+            return runVmProof(checks, progress);
         }
         return runVmProof(checks, progress);
     }
@@ -158,67 +162,65 @@ final class CompatibilityAudit {
         }
     }
 
-    private void runHostWindowsCheck(String[] checks, BiConsumer<Integer, String> progress) {
+    /**
+     * Checks host Windows AVF Binder preflight. Never claims Windows works without the real
+     * SMP + ACPI VM proof — when probe assets are present, waits for AvfCompatibilityProbe.
+     */
+    private boolean runHostWindowsPreflightOnly(String[] checks, BiConsumer<Integer, String> progress, boolean vmProofWillRun) {
         try {
             var win = AvfCapabilities.windowsPreflight(context);
             var start = AvfCapabilities.transportPreflight(AvfCapabilities.class.getClassLoader(), true, "START");
             var vsock = AvfCapabilities.transportPreflight(AvfCapabilities.class.getClassLoader(), true, "VSOCK");
             if (win.available() && start.available() && vsock.available()) {
-                var opt = AvfCapabilities.transportPreflight(AvfCapabilities.class.getClassLoader(), true, "OPTIONAL");
-                boolean matchHost = opt.facts.stream().anyMatch(f -> f.contains("CPU_TOPOLOGY_MATCH_HOST=AVAILABLE_OPTIONAL"));
-                String detail = matchHost
-                        ? "Windows AVF binder API & SMP topology available"
-                        : "Windows AVF binder API available (single-CPU fallback)";
-                diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.PASS,
-                        "WINDOWS_AVF_API_READY", detail);
-                setCheck(checks, progress, 25, "Passed · " + detail);
-            } else {
-                String reason = !win.available() ? win.failures.get(0).getMessage()
-                        : !start.available() ? start.failures.get(0).getMessage()
-                        : vsock.failures.get(0).getMessage();
-                diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.UNSUPPORTED,
-                        "WINDOWS_AVF_API_UNAVAILABLE", reason);
-                setCheck(checks, progress, 25, "Failed · " + reason);
+                if (!vmProofWillRun) {
+                    String detail = "Windows AVF Binder API present, but SMP/ACPI VM probe image is missing";
+                    diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.UNSUPPORTED,
+                            "WINDOWS_PROBE_IMAGE_MISSING", detail);
+                    setCheck(checks, progress, 25, "Failed · " + detail);
+                }
+                return true;
             }
+            String reason = !win.available() ? win.failures.get(0).getMessage()
+                    : !start.available() ? start.failures.get(0).getMessage()
+                    : vsock.failures.get(0).getMessage();
+            diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.UNSUPPORTED,
+                    "WINDOWS_AVF_API_UNAVAILABLE", reason);
+            setCheck(checks, progress, 25, "Failed · " + reason);
+            return false;
         } catch (Throwable error) {
             String reason = IoUtil.rootMessage(error);
             diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.FAIL,
                     "WINDOWS_CHECK_ERROR", reason);
             setCheck(checks, progress, 25, "Failed · " + reason);
+            return false;
         }
     }
 
     private void runHostMaliBridgeCheck(String[] checks, BiConsumer<Integer, String> progress) {
-        String probe = MavkDisplayService.probeHostMavkReadiness();
-        if (probe.startsWith("PASS|")) {
-            String detail = probe.substring(5);
-            diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.PASS,
-                    "MALIBRIDGE_HOST_VULKAN_AHB_READY", detail);
-            setCheck(checks, progress, 24, "Passed · " + detail);
-            return;
-        }
-        // Fallback when libmavk_runtime_probe.so is not bundled in a UI-only Compose APK:
-        // inspect Android Vulkan hardware feature version so the user sees an honest status.
-        boolean missingLib = probe.contains("UnsatisfiedLinkError");
-        if (missingLib) {
-            boolean vulkan11 = context.getPackageManager()
-                    .hasSystemFeature(android.content.pm.PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000);
-            if (vulkan11) {
-                String detail = "Host Vulkan 1.1+ present (native bridge lib not bundled in UI-only APK)";
+        String raw = GpuAccelerationProbe.runRaw();
+        var report = com.example.winavf.diagnostics.GpuProbeReport.parse(raw);
+        switch (report.verdict()) {
+            case "ready" -> {
                 diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.PASS,
-                        "MALIBRIDGE_HOST_VULKAN_FEATURE", detail);
-                setCheck(checks, progress, 24, "Passed · " + detail);
-            } else {
-                String detail = "Host Vulkan 1.1+ feature unavailable";
-                diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.UNSUPPORTED,
-                        "MALIBRIDGE_VULKAN_UNAVAILABLE", detail);
-                setCheck(checks, progress, 24, "Failed · " + detail);
+                        "GPU_4STAGE_MALI_READY", raw);
+                setCheck(checks, progress, 24, "Passed · " + raw);
             }
-            return;
+            case "experimental" -> {
+                diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.PASS,
+                        "GPU_4STAGE_EXPERIMENTAL", raw);
+                setCheck(checks, progress, 24, "Passed · " + raw);
+            }
+            case "limited" -> {
+                diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.UNSUPPORTED,
+                        "GPU_4STAGE_LIMITED", raw);
+                setCheck(checks, progress, 24, "Failed · " + raw);
+            }
+            default -> {
+                diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.UNSUPPORTED,
+                        "GPU_4STAGE_UNSUPPORTED", raw);
+                setCheck(checks, progress, 24, "Failed · " + raw);
+            }
         }
-        diagnosticRun.record(DiagnosticRun.Stage.MAVK, DiagnosticRun.Status.UNSUPPORTED,
-                "MALIBRIDGE_HOST_VULKAN_UNSUPPORTED", probe);
-        setCheck(checks, progress, 24, "Failed · " + probe);
     }
 
     private String managerError() {
@@ -288,14 +290,14 @@ final class CompatibilityAudit {
         checks[6] = proof(result.memory(), result.booted(), "Memory proof absent");
         checks[7] = proof(result.storage(), result.vsock(), "Disk write/read proof absent");
         checks[8] = proof(result.vsock(), result.booted(), "Vsock proof absent");
-        // Refresh Windows readiness with real observed VM/UEFI/RAM/vsock evidence.
-        if (diagnosticRun.passed(DiagnosticRun.Stage.WINDOWS_BOOT)) {
-            boolean vmReady = result.booted() && result.memory() && result.vsock()
-                    && diagnosticRun.passed(DiagnosticRun.Stage.UEFI);
-            if (!vmReady) {
-                diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.FAIL,
-                        "WINDOWS_VM_PREREQ_FAILED", "Windows AVF API present, but VM/UEFI/RAM/vsock probe failed");
-            }
+        // Ensure check[25] reflects the actual Windows SMP+ACPI probe result from diagnosticRun.
+        var winObs = diagnosticRun.result(DiagnosticRun.Stage.WINDOWS_BOOT);
+        if (winObs.status() != DiagnosticRun.Status.NOT_TESTED) {
+            setCheck(checks, progress, 25, describe(winObs));
+        } else {
+            diagnosticRun.record(DiagnosticRun.Stage.WINDOWS_BOOT, DiagnosticRun.Status.FAIL,
+                    "WINDOWS_SMP_NOT_REACHED", "Core VM probe did not pass, so Windows SMP/ACPI boot could not run");
+            setCheck(checks, progress, 25, describe(diagnosticRun.result(DiagnosticRun.Stage.WINDOWS_BOOT)));
         }
         writeReport("uavf-avf-compatibility-console.txt", probe.consoleTail());
         return new Evidence(result.status(), result.details(), result.report(), result.guestMemoryBytes());

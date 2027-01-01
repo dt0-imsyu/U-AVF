@@ -33,7 +33,7 @@ import kotlin.math.min
 import kotlin.math.sin
 
 enum class LedShape { WINDOWS, UBUNTU, OPENAVF }
-enum class LedMode { IDLE, BOOTING, RUNNING, INSTALLER, ERROR }
+enum class LedMode { IDLE, BOOTING, RUNNING, INSTALLER, ERROR, AMBIENT }
 
 /** Flat logo masks from the design's StaticLedMatrix.sampleShapeMask. */
 internal fun sampleShapeMask(shape: LedShape, nx: Float, ny: Float): Float {
@@ -100,6 +100,7 @@ private class LedDot {
 private class LedState {
     var width = 0f
     var height = 0f
+    var scaleFactor = 0.44f
     var shape = LedShape.WINDOWS
     var prevShape = LedShape.WINDOWS
     var transition = 1f
@@ -134,20 +135,21 @@ private class LedState {
     val counts = IntArray(48)
     var points = emptyArray<FloatArray>()
 
-    fun ensure(widthPx: Float, heightPx: Float, shape: LedShape, stepPx: Float) {
-        if (width == widthPx && height == heightPx && cols > 0 && this.shape == shape) return
+    fun ensure(widthPx: Float, heightPx: Float, shape: LedShape, stepPx: Float, logoScale: Float = 0.44f) {
+        if (width == widthPx && height == heightPx && cols > 0 && this.shape == shape && this.scaleFactor == logoScale) return
         if (this.shape != shape && cols > 0) {
             prevShape = this.shape
             transition = 0f
         }
         this.shape = shape
+        this.scaleFactor = logoScale
         width = widthPx
         height = heightPx
         cols = (width / stepPx).toInt()
         rows = (height / stepPx).toInt()
         val ox = (width - (cols - 1) * stepPx) / 2f
         val oy = (height - (rows - 1) * stepPx) / 2f
-        val scale = min(width, height) * 0.44f
+        val scale = min(width, height) * logoScale
         val cx = width / 2f
         val cy = height / 2f
         val dots = ArrayList<LedDot>(rows * cols)
@@ -180,6 +182,7 @@ fun LedMatrix(
     progress: Float,
     modifier: Modifier = Modifier,
     interactive: Boolean = true,
+    logoScale: Float = 0.44f,
     onTap: (() -> Unit)? = null,
 ) {
     val palette = LocalPalette.current
@@ -227,7 +230,7 @@ fun LedMatrix(
 
             val step = 10.dp.toPx()
             val dotR = 2.15.dp.toPx()
-            state.ensure(w.toFloat(), h.toFloat(), shape, step)
+            state.ensure(w.toFloat(), h.toFloat(), shape, step, logoScale)
 
             if (state.transition < 1f) state.transition = min(1f, state.transition + dt * 1.9f)
             val trail = state.trail
@@ -328,6 +331,35 @@ fun LedMatrix(
                         if (wave > 0.18f) {
                             target = max(target, wave * 0.95f)
                             redMix = 1f
+                        }
+                    }
+                    LedMode.AMBIENT -> {
+                        // Bright Home-style logo + subtle Nothing-inspired animated geometric waves
+                        // around the perimeter so Create & Temporary Session backdrops feel alive.
+                        if (baseLit > 0f) {
+                            target = max(target, baseLit * (0.88f + 0.12f * sin(tSec * 2.0f - p.nx * 2.6f - p.ny * 1.8f)))
+                        } else {
+                            // 1. Slow diagonal light sweep across the matrix
+                            val diag = (p.nx * 0.65f + p.ny * 0.75f)
+                            val sweepPos = ((tSec * 0.42f) % 3.4f) - 1.7f
+                            val sd = (diag - sweepPos) * 4.2f
+                            val diagWave = exp(-(sd * sd)) * 0.24f
+                            // 2. Expanding concentric radar rings framing the logo
+                            val ringWave = if (p.dist > 0.72f) {
+                                val rPhase = 0.5f + 0.5f * sin(p.dist * 5.2f - tSec * 1.75f)
+                                val env = exp(-((p.dist - 1.25f) * 1.35f).let { it * it })
+                                rPhase * rPhase * env * 0.26f
+                            } else 0f
+                            // 3. Subtle corner dot shimmer
+                            val cornerShimmer = if (p.dist > 1.05f) {
+                                val g = 0.5f + 0.5f * sin(p.nx * 4.0f + tSec * 1.1f) * cos(p.ny * 4.0f - tSec * 0.9f)
+                                g * 0.10f
+                            } else 0f
+                            val ambient = max(diagWave, ringWave) + cornerShimmer
+                            target = max(target, offAlpha + ambient)
+                            if (diagWave > 0.19f && p.dist > 0.95f) {
+                                redMix = (diagWave - 0.19f) * 4.5f
+                            }
                         }
                     }
                     LedMode.IDLE -> Unit

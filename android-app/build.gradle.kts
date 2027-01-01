@@ -19,6 +19,16 @@ android {
         // The Android 16 AppOps attribution tag for AAudio must stay empty; the
         // placeholder keeps the manifest merger from dropping the attribute.
         manifestPlaceholders["openavfAttributionTag"] = "__OPENAVF_EMPTY_ATTRIBUTION__"
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("native/gpu-probe/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {

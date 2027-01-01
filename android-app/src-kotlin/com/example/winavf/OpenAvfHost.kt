@@ -15,6 +15,7 @@ import com.example.winavf.compose.AppUiState
 import com.example.winavf.compose.AppView
 import com.example.winavf.compose.DiagItem
 import com.example.winavf.compose.DiagSub
+import com.example.winavf.compose.DiagTechDetail
 import com.example.winavf.compose.DialogState
 import com.example.winavf.compose.OpenAvfActions
 import com.example.winavf.compose.OpenAvfApp
@@ -61,6 +62,9 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     private var liveRam: Int? = null
     private var liveOneCpu: Boolean? = null
     private var liveGfx: Int? = null
+    private var onboardingActive: Boolean = false
+    private var onboardingStep: Int = 0
+    private var onboardingChecked: Boolean = false
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -115,6 +119,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     fun handleBack(): Boolean {
         if (dialog != null) { dismissDialog(); return true }
         if (state.drawerOpen) { setDrawerOpen(false); return true }
+        if (onboardingActive) {
+            if (onboardingStep > 0) { onboardingBack(); return true }
+            return false
+        }
         if (overrideView != null && state.view == overrideView) { overrideView = null; refresh(); return true }
         if (state.view != AppView.HOME && state.view != AppView.SESSION && state.view != AppView.INSTALLER) {
             back()
@@ -290,9 +298,58 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         val booting = transitionVisible && !errorMode && (mode == "BOOT" || mode == "REBOOT" || mode == "DISPLAY_RECONNECT")
         val shuttingDown = transitionVisible && !errorMode && operation == "SHUTDOWN" && mode != "BOOT" && mode != "REBOOT"
         val desktop = frameVisible && !productVisible && !transitionVisible
+        val hasPerms = activity.composeHasAvfPermissions()
+        val isDebugRemote = (activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            && activity.packageName.endsWith(".remote")
+        if (!onboardingChecked) {
+            onboardingChecked = true
+            val legacyAwaiting = prefs.getBoolean("openavf_onboarding_awaiting_perms", false)
+            val savedStage = prefs.getInt("openavf_onboarding_stage", if (legacyAwaiting) 1 else -1)
+            val forceTestOnboarding = isDebugRemote && activity.intent?.getBooleanExtra("test_onboarding", false) == true
+            if (forceTestOnboarding) {
+                activity.intent?.removeExtra("test_onboarding")
+            }
+            when {
+                savedStage >= 0 -> {
+                    // Process was killed/restarted during onboarding (e.g. Android GID-change restart
+                    // after MANAGE_VIRTUAL_MACHINE grant, or background kill while installing Shizuku).
+                    onboardingActive = true
+                    onboardingStep = when {
+                        savedStage >= 1 && hasPerms -> 2
+                        savedStage == 2 && !hasPerms -> 1
+                        else -> savedStage.coerceIn(0, 2)
+                    }
+                    setPersistedOnboardingStage(onboardingStep)
+                }
+                forceTestOnboarding -> {
+                    onboardingActive = true
+                    onboardingStep = 0
+                    setPersistedOnboardingStage(0)
+                }
+                !prefs.getBoolean("openavf_onboarding_done", false) -> {
+                    if (!hasPerms) {
+                        onboardingActive = true
+                        onboardingStep = 0
+                        setPersistedOnboardingStage(0)
+                    } else {
+                        prefs.edit().putBoolean("openavf_onboarding_done", true).apply()
+                    }
+                }
+            }
+        }
+        if (onboardingActive && onboardingStep == 1 && hasPerms) {
+            onboardingStep = 2
+            // Keep persisted stage = 2 until Step 2 is explicitly finished so a delayed
+            // Android GID-change process restart still resumes on Step 2.
+            setPersistedOnboardingStage(2)
+        }
+        val previewDrawer = isDebugRemote
+            && activity.intent?.getBooleanExtra("preview_session_drawer", false) == true
         val view = when {
+            previewDrawer -> AppView.SESSION
             desktop -> AppView.SESSION
             errorMode || booting || shuttingDown -> AppView.HOME
+            onboardingActive -> AppView.ONBOARDING
             else -> overrideView ?: mappedView
         }
 
@@ -394,7 +451,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             androidCursor = if (selectedOs == OsKind.WINDOWS) winToggleChecked("androidCursor", true) else true,
             vmCursor = if (selectedOs == OsKind.WINDOWS) winToggleChecked("vmCursor", p.getBoolean("openavf_vm_cursor", true)) else p.getBoolean("openavf_vm_cursor", true),
             captureHotkeys = activity.composeHotkeys(),
-            drawerOpen = desktop && state.drawerOpen,
+            drawerOpen = (desktop && state.drawerOpen) || previewDrawer,
             fpsLabel = activity.composeFps(desktop && p.getBoolean("openavf_show_fps", true))
                 .takeIf { it >= 0 }?.let { "$it FPS" }.orEmpty(),
             liveIso = if (hasUbuntuIso) UbuntuIsoImport.NAME else "",
@@ -410,20 +467,36 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             diagTotal = diag.total,
             diagStatus = diagStatus,
             diagSummary = buildReadinessItems(s),
+            diagTechDetails = buildTechDetails(s),
             diagItems = diag.items,
-            permissionsGranted = activity.composeHasAvfPermissions(),
+            permissionsGranted = hasPerms,
             shizukuStatus = ShizukuAvfGranter.status(activity).name,
+            onboardingStep = onboardingStep,
+            adbGrantCommands = ShizukuAvfGranter.adbGrantCommands(activity.packageName),
             createOs = buildOs,
             createName = createName,
             createRamGiB = ram,
             createIso = createIso,
             createIsoPresent = createIsoPresent,
+            ubuntuIsoLoading = activity.composeUbuntuIsoLoading()
+                || (isDebugRemote && activity.intent?.getBooleanExtra("preview_iso_loading", false) == true),
+            ubuntuIsoProgress = if (activity.composeUbuntuIsoLoading()) {
+                activity.composeUbuntuIsoProgress()
+            } else if (isDebugRemote && activity.intent?.getBooleanExtra("preview_iso_loading", false) == true) {
+                activity.intent?.getFloatExtra("preview_iso_progress", 0.62f) ?: 0.62f
+            } else {
+                -1f
+            },
+            windowsIsoLoading = activity.composeWindowsIsoLoading()
+                || (isDebugRemote && activity.intent?.getBooleanExtra("preview_iso_loading", false) == true),
             installActive = running && screen == "INSTALL_STATUS",
             installProgress = if (screen == "INSTALL_STATUS") bootProgress(events, if (booting) mode else "BOOT", false) else 100,
             message = message,
             dialog = dialog,
             recentLabel = buildRecentLabel(),
             versionLabel = activity.composeVersionLabel(),
+            buildCode = CompatibilityUpload.appVersionCode(activity.applicationContext),
+            deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
             storageLabel = storageLabel,
             diskCapacity = if (view == AppView.WS_SETTINGS) {
                 val disk = if (selectedOs == OsKind.WINDOWS) activity.composeWindowsDiskFile() else activity.composeUbuntuDiskFile()
@@ -573,33 +646,125 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         val rd = com.example.winavf.diagnostics.ReadinessSummary.fromChecks(
             results, mem.totalMem, Runtime.getRuntime().availableProcessors() > 1,
         )
-        // Extract real GPU name if MaliBridge native probe reported gpu=<name> or device=<name>
-        val mbRaw = results.getOrNull(24).orEmpty()
-        val gpuName = Regex("(?:gpu|device)=([^|·\\n]+)").find(mbRaw)?.groupValues?.getOrNull(1)?.trim()
+        // Clean, uniform human-readable statuses without jargon or chip names in the summary row.
         val ubuntu = when (rd.ubuntuVerdict()) {
             "ready_multicore" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready"], "pass")
             "ready_single_cpu" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready_1cpu"], "warn")
-            "api_only" -> ReadinessItem(s["rd_ubuntu"], s["rd_api_only"], "warn")
             else -> ReadinessItem(s["rd_ubuntu"], s["rd_no"], "fail")
         }
         val windows = when (rd.windowsVerdict()) {
-            "likely_ready" -> ReadinessItem(s["rd_windows"], s["rd_likely"], "pass")
-            "api_only" -> ReadinessItem(s["rd_windows"], s["rd_api_only"], "warn")
+            "ready_smp_acpi", "likely_ready" -> ReadinessItem(s["rd_windows"], s["rd_ready"], "pass")
             "limited_single_cpu" -> ReadinessItem(s["rd_windows"], s["rd_ready_1cpu"], "warn")
             else -> ReadinessItem(s["rd_windows"], s["rd_no"], "fail")
         }
         val gpu = when (rd.gpuAccelVerdict()) {
-            "malibridge_ready" -> ReadinessItem(s["rd_gpu"], if (!gpuName.isNullOrEmpty()) gpuName else s["rd_ready"], "pass")
-            "vulkan_only" -> ReadinessItem(s["rd_gpu"], s["rd_vulkan_only"], "warn")
-            "software_only" -> ReadinessItem(s["rd_gpu"], s["rd_sw_only"], "warn")
+            "malibridge_ready" -> ReadinessItem(s["rd_gpu"], s["rd_ready"], "pass")
+            "experimental_non_mali" -> ReadinessItem(s["rd_gpu"], s["rd_experimental"], "warn")
+            "limited", "vulkan_only" -> ReadinessItem(s["rd_gpu"], s["rd_limited"], "warn")
             else -> ReadinessItem(s["rd_gpu"], s["rd_no"], "fail")
         }
         val soft = when (rd.softRenderVerdict()) {
-            "llvmpipe_ready" -> ReadinessItem(s["rd_soft"], s["rd_llvmpipe"], "pass")
-            "softpipe_only" -> ReadinessItem(s["rd_soft"], s["rd_softpipe"], "warn")
+            "llvmpipe_ready" -> ReadinessItem(s["rd_soft"], s["rd_ready"], "pass")
+            "softpipe_only" -> ReadinessItem(s["rd_soft"], s["rd_limited"], "warn")
             else -> ReadinessItem(s["rd_soft"], s["rd_no"], "fail")
         }
         return listOf(ubuntu, windows, gpu, soft)
+    }
+
+    private fun buildTechDetails(s: OpenAvfStrings): List<DiagTechDetail> {
+        val running = activity.composeCompatibilityRunning()
+        val results = activity.composeCompatibilityResults()
+        if (running) return emptyList()
+        val anyObserved = results.any { it.startsWith("Passed") || it.startsWith("PASS")
+            || it.startsWith("Failed") || it.startsWith("FAIL")
+            || it.startsWith("TIMEOUT") || it.startsWith("UNSUPPORTED") }
+        if (!anyObserved) return emptyList()
+
+        val out = ArrayList<DiagTechDetail>()
+        val gpu = com.example.winavf.diagnostics.GpuProbeReport.parse(results.getOrNull(24).orEmpty())
+        val isRu = langCode == "ru"
+        if (gpu.gpuName().isNotEmpty() && gpu.gpuName() != "unknown") {
+            out.add(DiagTechDetail(
+                label = if (isRu) "Видеочип" else "GPU",
+                value = "${gpu.gpuName()} (${gpu.vendorDisplayName()})",
+                status = if (gpu.vendor() == "mali") "pass" else "warn",
+            ))
+        }
+        if (gpu.vulkanApi().isNotEmpty() && gpu.vulkanApi() != "0.0.0") {
+            out.add(DiagTechDetail(
+                label = if (isRu) "Vulkan и драйвер" else "Vulkan & driver",
+                value = "Vulkan ${gpu.vulkanApi()} · ${gpu.driverVersion()}",
+                status = if (gpu.stage1() == "PASS") "pass" else "fail",
+            ))
+        }
+        if (gpu.verdict() != "not_tested") {
+            val s4Label = when (gpu.verdict()) {
+                "ready" -> "S4:PASS"
+                "experimental" -> "S4:EXP"
+                "limited" -> "S4:LIM"
+                else -> "S4:FAIL"
+            }
+            val stagesSummary = "S1:${gpu.stage1()} · S2:${gpu.stage2()} · S3:${gpu.stage3()} · $s4Label" +
+                if (gpu.failStage() != "none" && gpu.failStage() != "not_tested") " (${gpu.failStage()})" else ""
+            out.add(DiagTechDetail(
+                label = if (isRu) "Стадии GPU (1–4)" else "GPU stages (1–4)",
+                value = stagesSummary,
+                status = when (gpu.verdict()) {
+                    "ready" -> "pass"
+                    "experimental", "limited" -> "warn"
+                    else -> "fail"
+                },
+            ))
+            if (gpu.missingCore() != "none" && gpu.missingCore().isNotEmpty()) {
+                out.add(DiagTechDetail(
+                    label = if (isRu) "Нет расширений" else "Missing extensions",
+                    value = gpu.missingCore(),
+                    status = "fail",
+                ))
+            } else if (gpu.missingOpt() != "none" && gpu.missingOpt().isNotEmpty()) {
+                out.add(DiagTechDetail(
+                    label = if (isRu) "Опц. расширения" else "Optional ext.",
+                    value = gpu.missingOpt(),
+                    status = "warn",
+                ))
+            }
+        }
+
+        val winRaw = results.getOrNull(25).orEmpty()
+        val smpCpus = com.example.winavf.diagnostics.WindowsProbeEvidence.parseSmpCpus(winRaw)
+        val acpi = com.example.winavf.diagnostics.WindowsProbeEvidence.parseAcpiTables(winRaw)
+        val acpiOptMissing = Regex("acpi_opt_missing=([^|\\s]+)").find(winRaw)?.groupValues?.getOrNull(1)
+        if (smpCpus > 0) {
+            out.add(DiagTechDetail(
+                label = if (isRu) "Windows SMP" else "Windows SMP",
+                value = "$smpCpus vCPU · 4 ${s["gb"]} RAM · vsock",
+                status = if (smpCpus >= 2) "pass" else "warn",
+            ))
+        }
+        if (acpi.isNotEmpty() && acpi != "none") {
+            val optNote = if (!acpiOptMissing.isNullOrEmpty() && acpiOptMissing != "none") {
+                if (isRu) " (нет: $acpiOptMissing)" else " (absent: $acpiOptMissing)"
+            } else ""
+            out.add(DiagTechDetail(
+                label = if (isRu) "Таблицы ACPI" else "ACPI tables",
+                value = acpi + optNote,
+                status = "pass",
+            ))
+        }
+        val llvmOk = results.getOrNull(29)?.let { it.startsWith("Passed") || it.startsWith("PASS") } == true
+        val softOk = results.getOrNull(31)?.let { it.startsWith("Passed") || it.startsWith("PASS") } == true
+        if (llvmOk || softOk) {
+            val swText = listOfNotNull(
+                if (llvmOk) "llvmpipe OK" else null,
+                if (softOk) "softpipe OK" else null,
+            ).joinToString(" · ")
+            out.add(DiagTechDetail(
+                label = if (isRu) "Софт-рендер" else "Software render",
+                value = swText,
+                status = "pass",
+            ))
+        }
+        return out
     }
 
     private class DiagResult(val items: List<DiagItem>, val passed: Int, val total: Int, val observed: Int)
@@ -614,10 +779,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             Triple("diag_perm", "shield", intArrayOf(2, 1)),
             Triple("diag_avf", "cpu", intArrayOf(0, 26, 4, 3)),
             Triple("diag_uefi", "display", intArrayOf(9, 10, 11, 12, 14, 15)),
-            Triple("diag_guest", "live", intArrayOf(5, 16, 6, 13, 7, 8, 17, 25)),
-            Triple("diag_gpu", "mouse", intArrayOf(24, 29, 31)),
+            Triple("diag_guest", "disk", intArrayOf(5, 16, 6, 13, 7, 8, 17, 25)),
+            Triple("diag_gpu", "gpu", intArrayOf(24, 29, 31)),
             Triple("diag_audio", "sound", intArrayOf(27, 28)),
-            Triple("diag_lifecycle", "clock", intArrayOf(18, 19)),
+            Triple("diag_lifecycle", "restart", intArrayOf(18, 19)),
         )
         val running = activity.composeCompatibilityRunning()
         var totalPassed = 0
@@ -678,9 +843,11 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
                 overrideView = null; activity.composeNavigate("VM_SETTINGS")
             }
             AppView.APP_SETTINGS -> { overrideView = null; activity.composeNavigate("APP_SETTINGS") }
+            AppView.ABOUT -> { overrideView = AppView.ABOUT }
             AppView.DIAGNOSTICS -> { overrideView = null; activity.composeNavigate("DIAGNOSTICS") }
             AppView.CREATE -> { overrideView = null; activity.composeNavigate("CREATE_OS") }
             AppView.INSTALLER -> { overrideView = null; activity.composeNavigate("INSTALL_STATUS") }
+            AppView.ONBOARDING -> { onboardingActive = true; onboardingStep = 0 }
             AppView.LIVE -> { overrideView = AppView.LIVE }
             AppView.COMPONENTS -> { overrideView = AppView.COMPONENTS }
             AppView.SESSION -> openSession()
@@ -916,13 +1083,35 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         }
     }
 
+    private fun setPersistedOnboardingStage(stage: Int) {
+        // Synchronous commit() is required because granting MANAGE_VIRTUAL_MACHINE changes the
+        // UID's GIDs and causes ActivityManager to SIGKILL and restart this process immediately.
+        prefs.edit()
+            .putInt("openavf_onboarding_stage", stage)
+            .putBoolean("openavf_onboarding_awaiting_perms", false)
+            .commit()
+    }
+
     override fun grantAvfViaShizuku() {
+        val status = ShizukuAvfGranter.status(activity)
+        if (status == ShizukuAvfGranter.Status.NOT_INSTALLED || status == ShizukuAvfGranter.Status.NOT_RUNNING) {
+            openOrInstallShizuku()
+            return
+        }
+        if (onboardingActive) {
+            setPersistedOnboardingStage(1)
+        }
         ShizukuAvfGranter.requestOrGrant(activity) { granted, err ->
             if (granted) {
                 dialog = null
                 onDialogConfirm = null
                 showMessage(strings["shizuku_grant_ok"])
-                activity.composeStartCompatibility()
+                if (onboardingActive) {
+                    onboardingStep = 2
+                    setPersistedOnboardingStage(2)
+                } else {
+                    activity.composeStartCompatibility()
+                }
                 refresh()
             } else {
                 val base = strings["shizuku_grant_fail"]
@@ -930,6 +1119,87 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
                 refresh()
             }
         }
+    }
+
+    override fun openOrInstallShizuku() {
+        if (onboardingActive) {
+            setPersistedOnboardingStage(onboardingStep)
+        }
+        val shizukuPkg = "moe.shizuku.privileged.api"
+        if (ShizukuAvfGranter.isShizukuInstalled(activity)) {
+            val launch = activity.packageManager.getLaunchIntentForPackage(shizukuPkg)
+            if (launch != null) {
+                runCatching { activity.startActivity(launch) }
+                return
+            }
+        }
+        val market = android.content.Intent(
+            android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse("market://details?id=$shizukuPkg"),
+        )
+        runCatching { activity.startActivity(market) }.onFailure {
+            openUrl("https://play.google.com/store/apps/details?id=$shizukuPkg")
+        }
+    }
+
+    override fun onboardingNext() {
+        if (onboardingStep == 0) {
+            if (activity.composeHasAvfPermissions()) {
+                onboardingStep = 2
+                setPersistedOnboardingStage(2)
+            } else {
+                onboardingStep = 1
+                setPersistedOnboardingStage(1)
+            }
+        } else if (onboardingStep == 1 && activity.composeHasAvfPermissions()) {
+            onboardingStep = 2
+            setPersistedOnboardingStage(2)
+        }
+        refresh()
+    }
+
+    override fun onboardingBack() {
+        if (onboardingStep > 0) {
+            onboardingStep--
+            setPersistedOnboardingStage(onboardingStep)
+            refresh()
+        }
+    }
+
+    override fun onboardingRecheckPermissions() {
+        if (activity.composeHasAvfPermissions()) {
+            onboardingStep = 2
+            setPersistedOnboardingStage(2)
+            showMessage(strings["onb_perm_granted_note"])
+        } else {
+            showMessage(strings["onb_still_missing"])
+        }
+        refresh()
+    }
+
+    override fun onboardingRunDiagnostics() {
+        onboardingActive = false
+        prefs.edit()
+            .putInt("openavf_onboarding_stage", -1)
+            .putBoolean("openavf_onboarding_awaiting_perms", false)
+            .putBoolean("openavf_onboarding_done", true)
+            .commit()
+        overrideView = null
+        activity.composeNavigate("DIAGNOSTICS")
+        activity.composeStartCompatibility()
+        refresh()
+    }
+
+    override fun onboardingSkip() {
+        onboardingActive = false
+        prefs.edit()
+            .putInt("openavf_onboarding_stage", -1)
+            .putBoolean("openavf_onboarding_awaiting_perms", false)
+            .putBoolean("openavf_onboarding_done", true)
+            .commit()
+        overrideView = null
+        activity.composeNavigate("MODE_SELECTION")
+        refresh()
     }
 
     override fun copyAdbPermissions() {
@@ -944,13 +1214,29 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     }
 
     override fun showAbout() {
-        val s = strings
-        dialog = DialogState.Message(
-            title = s["dlg_about_title"],
-            body = "OpenAVF ${activity.composeVersionLabel()}\n" + s["dlg_about_body"],
-        )
-        onDialogConfirm = null
-        refresh()
+        navigate(AppView.ABOUT)
+    }
+
+    override fun copyBuildInfo() {
+        val info = buildString {
+            appendLine("OpenAVF ${activity.composeVersionLabel()} (build ${CompatibilityUpload.appVersionCode(activity.applicationContext)})")
+            appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (API ${android.os.Build.VERSION.SDK_INT}, Android ${android.os.Build.VERSION.RELEASE})")
+            appendLine("SoC: ${android.os.Build.SOC_MANUFACTURER} ${android.os.Build.SOC_MODEL}".trim())
+            appendLine("Package: ${activity.packageName}")
+        }.trim()
+        try {
+            val cm = activity.getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newPlainText("OpenAVF build info", info))
+            showMessage(if (langCode == "ru") "Информация о сборке скопирована" else "Build info copied")
+        } catch (t: Throwable) {
+            showMessage("Clipboard unavailable")
+        }
+    }
+
+    override fun openUrl(url: String) {
+        runCatching {
+            activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+        }
     }
 
     override fun showPrivacy() {

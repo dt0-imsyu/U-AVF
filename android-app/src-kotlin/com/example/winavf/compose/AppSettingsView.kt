@@ -19,6 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,10 +83,13 @@ fun AppSettingsView(
             }
 
             Card(Modifier.fillMaxWidth()) {
+                var verifyTick by remember { mutableIntStateOf(0) }
+                var langTick by remember { mutableIntStateOf(0) }
                 SettingRow(
                     title = s["set_verify"],
                     icon = "shield",
-                    trailing = { SpringSwitch(state.verifyIso, { actions.setVerifyIso(it) }) },
+                    animateTrigger = verifyTick,
+                    trailing = { SpringSwitch(state.verifyIso, { verifyTick++; actions.setVerifyIso(it) }) },
                 )
                 SettingRow(
                     title = s["set_privacy"],
@@ -92,13 +99,14 @@ fun AppSettingsView(
                 )
                 SettingRow(
                     title = s["set_lang"],
-                    icon = "gear",
+                    icon = "globe",
+                    animateTrigger = langTick,
                     showDivider = false,
                     trailing = {
                         Dropdown(
                             options = langNames,
                             selected = langIndex,
-                            onSelect = { actions.setLanguage(StringsData.LANGS[it]) },
+                            onSelect = { langTick++; actions.setLanguage(StringsData.LANGS[it]) },
                             modifier = Modifier.width(180.dp),
                         )
                     },

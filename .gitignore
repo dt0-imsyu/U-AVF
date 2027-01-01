@@ -28,6 +28,7 @@ firestore-debug.log
 
 android-app/build/
 android-app/.gradle/
+android-app/.cxx/
 android-app/compose-assets/
 android-app/local.properties
 diagnostics/*.png

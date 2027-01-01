@@ -27,6 +27,10 @@ class DiagnosticAndShizukuTest {
         val cmds = ShizukuAvfGranter.adbGrantCommands("com.example.winavf")
         assertTrue(cmds.contains("adb shell pm grant com.example.winavf android.permission.MANAGE_VIRTUAL_MACHINE"))
         assertTrue(cmds.contains("adb shell pm grant com.example.winavf android.permission.USE_CUSTOM_VIRTUAL_MACHINE"))
+        // USE_CUSTOM_VIRTUAL_MACHINE (gids=[]) MUST be granted before MANAGE_VIRTUAL_MACHINE (gids=[3013])
+        // so Android's GID-change process kill only happens after both permissions are granted.
+        assertEquals("android.permission.USE_CUSTOM_VIRTUAL_MACHINE", ShizukuAvfGranter.PERMS[0])
+        assertEquals("android.permission.MANAGE_VIRTUAL_MACHINE", ShizukuAvfGranter.PERMS[1])
 
         assertEquals(ShizukuAvfGranter.Status.GRANTED, ShizukuAvfGranter.resolveStatus(true, false, false, false))
         assertEquals(ShizukuAvfGranter.Status.READY, ShizukuAvfGranter.resolveStatus(false, true, true, true))
@@ -247,16 +251,74 @@ class DiagnosticAndShizukuTest {
         checks[6] = "Passed"
         checks[8] = "Passed"
         checks[16] = "PASS · CPU_OK"
-        checks[24] = "PASS · MALIBRIDGE_HOST_VULKAN_AHB_READY · Mali-G925"
-        checks[25] = "PASS · WINDOWS_AVF_API_READY · Windows AVF binder API & SMP topology available"
+        checks[24] = "PASS · GPU_4STAGE_MALI_READY · verdict=ready|fail_stage=none|s1=PASS|s2=PASS|s3=PASS|vendor=mali|gpu=Mali-G925-Immortalis MC12|vk=1.3.278|driver=0xc401000"
+        checks[25] = "PASS · WINDOWS_SMP_ACPI_VERIFIED · smp=8/8|gicc=8|acpi=FADT,MADT,GTDT,SPCR,DBG2|acpi_opt_missing=PPTT,MCFG|ram_mib=3895|disk=1|vsock=1|binder=1"
         checks[26] = "Passed · Required AVF methods"
         checks[29] = "PASS · LLVMPIPE_PIXEL_READBACK"
         val rd = ReadinessSummary.fromChecks(checks, 12L shl 30, true)
         assertEquals("ready_multicore", rd.ubuntuVerdict())
-        assertEquals("likely_ready", rd.windowsVerdict())
+        assertEquals("ready_smp_acpi", rd.windowsVerdict())
         assertEquals("malibridge_ready", rd.gpuAccelVerdict())
         assertEquals("llvmpipe_ready", rd.softRenderVerdict())
+        assertEquals("mali", rd.gpuVendor())
+        assertEquals("none", rd.gpuFailStage())
+        assertEquals(8, rd.windowsSmpCpus())
+        assertEquals("FADT,MADT,GTDT,SPCR,DBG2", rd.windowsAcpiTables())
         assertTrue(rd.multicoreReady())
         assertEquals("ok", rd.memoryStatus())
+    }
+
+    @Test
+    fun parsesFourStageGpuProbeAcrossVendorsAndFailures() {
+        val mali = GpuProbeReport.parse("verdict=ready|fail_stage=none|s1=PASS|s2=PASS|s3=PASS|vendor=mali|gpu=Mali-G925-Immortalis MC12|vk=1.3.278|driver=0xc401000")
+        assertEquals("ready", mali.verdict())
+        assertEquals("malibridge_ready", mali.firebaseVerdict())
+        assertEquals("mali", mali.vendor())
+
+        val adreno = GpuProbeReport.parse("verdict=experimental|fail_stage=none|s1=PASS|s2=PASS|s3=PASS|vendor=adreno|gpu=Adreno 750|vk=1.3.260|driver=0x100")
+        assertEquals("experimental", adreno.verdict())
+        assertEquals("experimental_non_mali", adreno.firebaseVerdict())
+        assertEquals("adreno", adreno.vendor())
+
+        val powervr = GpuProbeReport.parse("verdict=limited|fail_stage=stage2_optional_ext|s1=PASS|s2=WARN|s3=PASS|vendor=powervr|gpu=PowerVR DXT|vk=1.1.0|driver=0x22|missing_opt=dynamic_rendering")
+        assertEquals("limited", powervr.verdict())
+        assertEquals("limited", powervr.firebaseVerdict())
+        assertEquals("stage2_optional_ext", powervr.failStage())
+
+        val brokenAhb = GpuProbeReport.parse("verdict=unsupported|fail_stage=stage3_ahb_path|s1=PASS|s2=PASS|s3=FAIL|vendor=xclipse|gpu=Samsung Xclipse 940|vk=1.3.250|driver=0x9|detail=readback_mismatch")
+        assertEquals("unsupported", brokenAhb.verdict())
+        assertEquals("unavailable", brokenAhb.firebaseVerdict())
+        assertEquals("stage3_ahb_path", brokenAhb.failStage())
+    }
+
+    @Test
+    fun parsesWindowsSmpAndAcpiAuditEvidence() {
+        val serial = """
+            UEFI firmware (version  built at 00:00:00 on Jan  1 2024)
+            ACPI_AUDIT FADT=17EBE8B18 flags=00300000 armboot=0003 sum=1
+            ACPI_AUDIT MADT=17EBE8D98 len=166 sum=1 GTDT=17EBE8C98 len=104 sum=1
+            ACPI_AUDIT RSDP=17EBE8018 rev=2 sum=1 extsum=1 XSDT=17EBE8F18 len=100 sum=1
+            ACPI_AUDIT XSDT[0]=17EBE8B18 sig=50434146 sum=1
+            ACPI_AUDIT XSDT[1]=17EBE8C98 sig=54445447 sum=1
+            ACPI_AUDIT XSDT[2]=17EBE8D98 sig=43495041 sum=1
+            ACPI_AUDIT XSDT[3]=17EBE8E98 sig=52435053 sum=1
+            ACPI_AUDIT XSDT[6]=17EBE8898 sig=32474244 sum=1
+            ACPI_AUDIT GICC[0] uid=0 mpidr=0 flags=00000001 gicr=0
+            ACPI_AUDIT GICC[1] uid=1 mpidr=1 flags=00000001 gicr=0
+            UAVF_COMPAT_CPU online=8
+            UAVF_COMPAT_MEMORY flags=1 bytes=4084658176
+            UAVF_COMPAT_DISK proof=PASS offset=133173248 bytes=32
+        """.trimIndent()
+        val ok = WindowsProbeEvidence.parse(serial, true, true, 8, "")
+        assertTrue(ok.passed())
+        assertEquals(8, ok.onlineCpus())
+        assertEquals(2, ok.giccCount())
+        assertTrue(ok.acpiTables().containsAll(listOf("FADT", "MADT", "GTDT", "SPCR", "DBG2")))
+        assertEquals(listOf("PPTT", "MCFG"), ok.missingOptionalAcpi())
+
+        val singleCpu = WindowsProbeEvidence.parse(serial.replace("online=8", "online=1"), true, true, 8, "")
+        assertFalse(singleCpu.passed())
+        assertTrue(singleCpu.passedSingleCpuOnly())
+        assertEquals("WINDOWS_SMP_BOOT_FAILED", singleCpu.failureCode())
     }
 }

@@ -98,6 +98,11 @@ public final class DiagnosticReportBuilder {
             String gpuAccelVerdict,
             String softRenderVerdict,
             boolean multicoreReady,
+            String gpuVendor,
+            String gpuDriverVersion,
+            String gpuFailStage,
+            int windowsSmpCpus,
+            String windowsAcpiTables,
             String logTail,
             int logBytes,
             boolean logTruncated) {}
@@ -560,6 +565,11 @@ public final class DiagnosticReportBuilder {
                 ReadinessSummary.GPU_VERDICTS.contains(rd.gpuAccelVerdict()) ? rd.gpuAccelVerdict() : "not_tested",
                 ReadinessSummary.SOFT_VERDICTS.contains(rd.softRenderVerdict()) ? rd.softRenderVerdict() : "not_tested",
                 rd.multicoreReady(),
+                boundedClean(rd.gpuVendor(), 32, "unknown"),
+                boundedClean(rd.gpuDriverVersion(), 64, "unknown"),
+                boundedClean(rd.gpuFailStage(), 48, "not_tested"),
+                Math.max(0, Math.min(128, rd.windowsSmpCpus())),
+                boundedClean(rd.windowsAcpiTables(), 128, "none"),
                 log.text(),
                 log.utf8Bytes(),
                 log.truncated());

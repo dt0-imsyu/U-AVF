@@ -21,6 +21,17 @@ final class GuestIsoPicker {
         }
     }
 
+    private static volatile boolean importingUbuntu = false;
+    private static volatile float ubuntuImportProgress = -1f;
+
+    static boolean isImportingUbuntu() { return importingUbuntu; }
+    static float ubuntuImportProgress() { return ubuntuImportProgress; }
+
+    private static void notifyCompose() {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) host.onJavaStateChanged();
+    }
+
     private final Activity activity;
     private final Consumer<Uri> windowsIso;
     private final Consumer<Target> ubuntuReady;
@@ -63,16 +74,28 @@ final class GuestIsoPicker {
     }
 
     private void importUbuntu(Uri source, Target target) {
+        importingUbuntu = true;
+        ubuntuImportProgress = 0.02f;
+        notifyCompose();
         try {
             status.accept("Checking the selected official Ubuntu image…");
             boolean alreadyStaged = UbuntuIsoImport.stage(activity.getContentResolver(), source,
                     activity.getExternalFilesDir(null),
-                    bytes -> status.accept("Importing Ubuntu image: " + (bytes >> 20) + " MiB"));
+                    bytes -> status.accept("Importing Ubuntu image: " + (bytes >> 20) + " MiB"),
+                    frac -> {
+                        ubuntuImportProgress = (float) Math.max(0.02, Math.min(1.0, frac));
+                        notifyCompose();
+                    });
+            ubuntuImportProgress = 1.0f;
             ubuntuReady.accept(target);
             status.accept(alreadyStaged ? "The selected Ubuntu image matches the copy already staged in U-AVF."
                     : "Official Ubuntu 24.04.5 ARM64 image verified and ready.");
         } catch (Exception error) {
             status.accept("Ubuntu image was not accepted: " + IoUtil.rootMessage(error));
+        } finally {
+            importingUbuntu = false;
+            ubuntuImportProgress = -1f;
+            notifyCompose();
         }
     }
 }

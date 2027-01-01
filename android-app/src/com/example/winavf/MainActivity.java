@@ -1889,6 +1889,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       try { return this.windowsSetup.isoSelected(); } catch (RuntimeException error) { return false; }
    }
    public boolean composeHasUbuntuIso() { return isoPresent(); }
+   public boolean composeUbuntuIsoLoading() { return GuestIsoPicker.isImportingUbuntu(); }
+   public float composeUbuntuIsoProgress() { return GuestIsoPicker.ubuntuImportProgress(); }
+   public boolean composeWindowsIsoLoading() {
+      try { return this.windowsSetup.checkingIso(); } catch (RuntimeException error) { return false; }
+   }
    public boolean composeHasAvfPermissions() { return hasAvfPermissions(); }
    public boolean composeTransitionVisible() { return transition.visible(); }
    public String composeTransitionMode() { return transition.mode().name(); }

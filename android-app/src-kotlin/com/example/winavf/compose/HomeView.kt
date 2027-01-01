@@ -135,23 +135,16 @@ fun HomeView(
             .padding(horizontal = if (phone) 14.dp else 28.dp, vertical = if (phone) 12.dp else 22.dp)
     ) {
         // ---------- top bar ----------
-        Row(
-            Modifier.fillMaxWidth().padding(bottom = if (phone) 10.dp else 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            PillChip(
-                text = s["chip_storage"] + (if (state.storageLabel.isNotEmpty()) " · " + state.storageLabel else ""),
-                icon = "disk",
-                onClick = { if (ws != null) actions.navigate(AppView.WS_SETTINGS) else actions.navigate(AppView.CREATE) },
-            )
-            if (!phone) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    state.recentLabel?.let { recent ->
-                        PillChip(text = recent, icon = "clock", onClick = { actions.navigate(AppView.DIAGNOSTICS) })
-                    }
-                    DiagChip(state) { actions.navigate(AppView.DIAGNOSTICS) }
+        if (!phone) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                state.recentLabel?.let { recent ->
+                    PillChip(text = recent, icon = "clock", onClick = { actions.navigate(AppView.DIAGNOSTICS) })
                 }
+                DiagChip(state) { actions.navigate(AppView.DIAGNOSTICS) }
             }
         }
 
@@ -321,6 +314,7 @@ fun HomeView(
                         PrimaryButton(
                             text = if (shuttingDown) s["tr_force_stop"] else s["btn_stop"],
                             onClick = { if (shuttingDown) actions.forceStopVm() else actions.stopVm() },
+                            icon = if (shuttingDown) "stop" else "power",
                             accent = true,
                             modifier = Modifier.weight(1f),
                         )
@@ -354,6 +348,7 @@ fun HomeView(
                         PrimaryButton(
                             text = if (shuttingDown) s["tr_force_stop"] else s["btn_stop"],
                             onClick = { if (shuttingDown) actions.forceStopVm() else actions.stopVm() },
+                            icon = if (shuttingDown) "stop" else "power",
                             accent = true,
                         )
                     } else {

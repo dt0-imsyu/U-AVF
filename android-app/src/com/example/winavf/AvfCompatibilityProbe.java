@@ -408,6 +408,17 @@ final class AvfCompatibilityProbe {
                 Stage stage = incomplete.get();
                 details = stage + " did not pass: " + diagnostics.result(stage).code();
             }
+            // Free the 1-vCPU VM before running the real Windows-profile SMP + ACPI proof
+            // so we never allocate two 4 GiB VMs at once.
+            if (!directKernel && status == CompatibilityStatus.COMPATIBLE && vm != null) {
+                if (!exited(vm)) invoke(vm, "stop");
+                if (awaitExited(vm, 5000)) {
+                    invoke(manager, "delete", String.class, VM_NAME);
+                    vm = null;
+                    creationAttempted = false;
+                    runWindowsProfileProof(wrapper, boot, nonce);
+                }
+            }
         } catch (Exception error) {
             if (error instanceof InterruptedException)
                 Thread.currentThread().interrupt();
@@ -673,11 +684,161 @@ final class AvfCompatibilityProbe {
     }
 
     private void verifyHostMavk() {
-        String probe = MavkDisplayService.probeHostMavkReadiness();
-        if (probe.startsWith("PASS|")) {
-            diagnostics.record(Stage.MAVK, Status.PASS, "MAVK_HOST_VULKAN_AHB_READY", probe.substring(5));
+        String raw = GpuAccelerationProbe.runRaw();
+        var report = com.example.winavf.diagnostics.GpuProbeReport.parse(raw);
+        if ("ready".equals(report.verdict())) {
+            diagnostics.record(Stage.MAVK, Status.PASS, "GPU_4STAGE_MALI_READY", raw);
+        } else if ("experimental".equals(report.verdict())) {
+            diagnostics.record(Stage.MAVK, Status.PASS, "GPU_4STAGE_EXPERIMENTAL", raw);
+        } else if ("limited".equals(report.verdict())) {
+            diagnostics.record(Stage.MAVK, Status.UNSUPPORTED, "GPU_4STAGE_LIMITED", raw);
         } else {
-            diagnostics.record(Stage.MAVK, Status.UNSUPPORTED, "MAVK_HOST_VULKAN_UNSUPPORTED", probe);
+            diagnostics.record(Stage.MAVK, Status.UNSUPPORTED, "GPU_4STAGE_UNSUPPORTED", raw);
+        }
+    }
+
+    /**
+     * Real Windows-profile VM boot proof using the exact WindowsAvfOwner Binder path:
+     * CPU_TOPOLOGY_MATCH_HOST (SMP vCPU > 1) + EDK2 UEFI + ACPI table checksum audit
+     * (RSDP/XSDT/FADT/MADT/GTDT/PPTT/MCFG) + 4 GiB RAM + virtio-blk disk + vsock.
+     */
+    private void runWindowsProfileProof(File wrapper, File boot, byte[] nonce) {
+        int hostCpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+        var winApi = AvfCapabilities.windowsPreflight(context);
+        var startApi = AvfCapabilities.transportPreflight(AvfCapabilities.class.getClassLoader(), true, "START");
+        var vsockApi = AvfCapabilities.transportPreflight(AvfCapabilities.class.getClassLoader(), true, "VSOCK");
+        if (!winApi.available() || !startApi.available() || !vsockApi.available()) {
+            String reason = !winApi.available() ? winApi.failures.get(0).getMessage()
+                    : !startApi.available() ? startApi.failures.get(0).getMessage()
+                    : vsockApi.failures.get(0).getMessage();
+            diagnostics.record(Stage.WINDOWS_BOOT, Status.UNSUPPORTED, "WINDOWS_AVF_API_UNAVAILABLE", reason);
+            return;
+        }
+        StringBuilder winConsole = new StringBuilder();
+        ParcelFileDescriptor[] outPipe = null;
+        ParcelFileDescriptor[] inPipe = null;
+        ParcelFileDescriptor[] logPipe = null;
+        Thread readerThread = null;
+        WindowsAvfOwner owner = null;
+        Object winVm = null;
+        boolean binderOk = false;
+        boolean vsockOk = false;
+        String explicitError = "";
+        final boolean[] stopReader = {false};
+        try {
+            boolean matchHost = hostCpus > 1;
+            Object raw = WindowsAvfOwner.rawConfig(context, wrapper, boot, requestedMemory, matchHost, false, null, true);
+            owner = new WindowsAvfOwner(raw);
+            outPipe = ParcelFileDescriptor.createPipe();
+            inPipe = ParcelFileDescriptor.createPipe();
+            logPipe = ParcelFileDescriptor.createPipe();
+            winVm = owner.create(outPipe[1], inPipe[0], logPipe[1]);
+            // Close VM-side ends in host so EOF propagates on VM exit
+            closeQuietly(outPipe[1]); outPipe[1] = null;
+            closeQuietly(inPipe[0]); inPipe[0] = null;
+            closeQuietly(logPipe[1]); logPipe[1] = null;
+            closeQuietly(logPipe[0]); logPipe[0] = null;
+            binderOk = true;
+
+            final FileInputStream serialIn = new FileInputStream(outPipe[0].getFileDescriptor());
+            readerThread = new Thread(() -> {
+                byte[] buf = new byte[2048];
+                try {
+                    while (!stopReader[0]) {
+                        StructPollfd pfd = new StructPollfd();
+                        pfd.fd = serialIn.getFD();
+                        pfd.events = (short) OsConstants.POLLIN;
+                        if (Os.poll(new StructPollfd[]{pfd}, 100) == 0) continue;
+                        if (stopReader[0]) break;
+                        if ((pfd.revents & (OsConstants.POLLIN | OsConstants.POLLHUP)) == 0) break;
+                        int n = serialIn.read(buf);
+                        if (n < 0) break;
+                        synchronized (winConsole) {
+                            winConsole.append(new String(buf, 0, n, java.nio.charset.StandardCharsets.US_ASCII));
+                            if (winConsole.length() > CONSOLE_LIMIT) {
+                                winConsole.delete(0, winConsole.length() - CONSOLE_LIMIT);
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    try { serialIn.close(); } catch (IOException ignored) {}
+                }
+            }, "UAVF-win-probe-console");
+            readerThread.setDaemon(true);
+            readerThread.start();
+
+            owner.start(winVm);
+            long deadline = SystemClock.elapsedRealtime() + 45_000;
+            while (SystemClock.elapsedRealtime() < deadline && !owner.hasExited(winVm)) {
+                boolean ready;
+                synchronized (winConsole) {
+                    ready = winConsole.indexOf("UAVF_COMPAT_VSOCK_READY") >= 0
+                            || winConsole.indexOf("UAVF_COMPAT_VSOCK_ERROR") >= 0;
+                }
+                if (ready) break;
+                Thread.sleep(100);
+            }
+            boolean guestReady;
+            synchronized (winConsole) {
+                guestReady = winConsole.indexOf("UAVF_COMPAT_VSOCK_READY") >= 0;
+            }
+            if (guestReady) {
+                try (ParcelFileDescriptor sock = owner.connectVsock(winVm, (int) PORT)) {
+                    var fd = sock.getFileDescriptor();
+                    long vsockDeadline = SystemClock.elapsedRealtime() + 5000;
+                    waitForSocket(fd, OsConstants.POLLOUT, vsockDeadline);
+                    FileOutputStream out = new FileOutputStream(fd);
+                    out.write(nonce);
+                    FileInputStream in = new FileInputStream(fd);
+                    byte[] reply = readProof(fd, in, 48, vsockDeadline);
+                    ByteBuffer bb = ByteBuffer.wrap(reply).order(ByteOrder.LITTLE_ENDIAN);
+                    vsockOk = bb.getInt() == 0x31434155
+                            && (bb.getInt() & 3) == 3
+                            && MessageDigest.isEqual(nonce, Arrays.copyOfRange(reply, 16, 48));
+                    requestProbePoweroff(fd, out);
+                }
+            } else {
+                explicitError = "windows_smp_guest_not_ready";
+            }
+            long stopDeadline = SystemClock.elapsedRealtime() + 6000;
+            while (!owner.hasExited(winVm) && SystemClock.elapsedRealtime() < stopDeadline) {
+                Thread.sleep(50);
+            }
+            if (!owner.hasExited(winVm)) {
+                owner.stop(winVm);
+                long forceDeadline = SystemClock.elapsedRealtime() + 4000;
+                while (!owner.hasExited(winVm) && SystemClock.elapsedRealtime() < forceDeadline) {
+                    Thread.sleep(50);
+                }
+            }
+        } catch (Throwable error) {
+            explicitError = description(error);
+        } finally {
+            stopReader[0] = true;
+            if (outPipe != null) { closeQuietly(outPipe[0]); closeQuietly(outPipe[1]); }
+            if (inPipe != null) { closeQuietly(inPipe[0]); closeQuietly(inPipe[1]); }
+            if (logPipe != null) { closeQuietly(logPipe[0]); closeQuietly(logPipe[1]); }
+            if (readerThread != null) {
+                try { readerThread.join(600); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
+        }
+        String serialSnapshot;
+        synchronized (winConsole) { serialSnapshot = winConsole.toString(); }
+        var evidence = com.example.winavf.diagnostics.WindowsProbeEvidence.parse(
+                serialSnapshot, binderOk, vsockOk, hostCpus, explicitError);
+        if (evidence.passed()) {
+            diagnostics.record(Stage.WINDOWS_BOOT, Status.PASS, "WINDOWS_SMP_ACPI_VERIFIED", evidence.formatDetail());
+        } else if (evidence.passedSingleCpuOnly()) {
+            diagnostics.record(Stage.WINDOWS_BOOT, Status.UNSUPPORTED, "WINDOWS_SMP_SINGLE_CPU_ONLY", evidence.formatDetail());
+        } else {
+            diagnostics.record(Stage.WINDOWS_BOOT, Status.FAIL, evidence.failureCode(), evidence.formatDetail());
+        }
+    }
+
+    private static void closeQuietly(ParcelFileDescriptor pfd) {
+        if (pfd != null) {
+            try { pfd.close(); } catch (IOException ignored) {}
         }
     }
 

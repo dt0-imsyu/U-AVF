@@ -2,14 +2,23 @@ package com.example.winavf.compose
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -93,8 +102,129 @@ fun PixelIcon(
     }
 }
 
+/**
+ * Event-driven pixel icon animation (250-360 ms, 0% CPU when idle or in VM).
+ * Every icon animates semantically whenever `trigger` increments.
+ */
+@Composable
+fun AnimatedPixelIcon(
+    name: String,
+    trigger: Int,
+    modifier: Modifier = Modifier,
+    tint: Color = LocalPalette.current.text,
+    size: Dp = 16.dp,
+) {
+    val anim = remember { Animatable(0f) }
+    LaunchedEffect(trigger) {
+        if (trigger > 0) {
+            val duration = when (name) {
+                "restart", "refresh" -> 350
+                "live", "sound", "net" -> 340
+                "gear", "globe" -> 320
+                "shield", "lock" -> 300
+                else -> 260
+            }
+            anim.snapTo(0f)
+            anim.animateTo(1f, tween(duration, easing = FastOutSlowInEasing))
+            anim.snapTo(0f)
+        }
+    }
+    val t = anim.value
+    val wave = kotlin.math.sin(t * Math.PI).toFloat()
+    val showPulseRing = (name == "live" || name == "sound" || name == "net") && t > 0.02f && t < 0.98f
+
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (showPulseRing) {
+            Box(
+                Modifier
+                    .size(size)
+                    .graphicsLayer {
+                        val s = 1f + t * 0.9f
+                        scaleX = s
+                        scaleY = s
+                        alpha = (1f - t) * 0.55f
+                    }
+                    .border(1.dp, tint, CircleShape)
+            )
+        }
+        PixelIcon(
+            name = name,
+            tint = tint,
+            size = size,
+            modifier = Modifier.graphicsLayer {
+                if (t <= 0f) return@graphicsLayer
+                when (name) {
+                    "gear" -> rotationZ = t * 90f
+                    "plus" -> {
+                        rotationZ = t * 90f
+                        val s = 1f + 0.14f * wave
+                        scaleX = s; scaleY = s
+                    }
+                    "restart", "refresh" -> rotationZ = t * 360f
+                    "back" -> translationX = -4.dp.toPx() * wave
+                    "play" -> {
+                        translationX = 3.dp.toPx() * wave
+                        val s = 1f + 0.16f * wave
+                        scaleX = s; scaleY = s
+                    }
+                    "power", "stop" -> {
+                        val s = 1f + 0.22f * wave
+                        scaleX = s; scaleY = s
+                    }
+                    "globe" -> {
+                        scaleX = 1f - 0.55f * wave
+                        scaleY = 1f + 0.08f * wave
+                    }
+                    "shield", "lock" -> {
+                        rotationZ = kotlin.math.sin(t * 2.0 * Math.PI).toFloat() * 11f
+                        val s = 1f + 0.12f * wave
+                        scaleX = s; scaleY = s
+                    }
+                    "check" -> {
+                        val s = 1f + 0.25f * wave
+                        scaleX = s; scaleY = s
+                    }
+                    "live", "sound", "net" -> {
+                        val s = 1f + 0.18f * wave
+                        scaleX = s; scaleY = s
+                    }
+                    else -> {
+                        val s = 1f + 0.18f * wave
+                        scaleX = s; scaleY = s
+                        translationY = -1.5.dp.toPx() * wave
+                        rotationZ = kotlin.math.sin(t * 2.0 * Math.PI).toFloat() * 7f
+                    }
+                }
+            },
+        )
+    }
+}
+
 @Composable
 private fun PixelGlyph(name: String, tint: Color, size: Dp) {
+    if (name == "ubuntu") {
+        // High-resolution 21x21 fine dot-matrix Ubuntu Circle of Friends so it stays razor-sharp at small icon sizes.
+        Canvas(Modifier.size(size)) {
+            val grid = 21
+            val step = this.size.minDimension / grid.toFloat()
+            val radius = step * 0.44f
+            val half = (grid - 1) / 2f
+            for (r in 0 until grid) {
+                val ny = ((r - half) / half) * 0.78f
+                for (c in 0 until grid) {
+                    val nx = ((c - half) / half) * 0.78f
+                    if (sampleShapeMask(LedShape.UBUNTU, nx, ny) > 0f) {
+                        drawCircle(
+                            color = tint,
+                            radius = radius,
+                            center = Offset((c + 0.5f) * step, (r + 0.5f) * step),
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     val rects = PixelIconData.RECTS[name] ?: emptyList()
     Canvas(Modifier.size(size)) {
         val s = this.size.minDimension / 16f
@@ -206,13 +336,14 @@ fun PillChip(
 ) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(50)
+    var tick by remember { mutableIntStateOf(0) }
     val row = Modifier
         .background(p.surface, shape)
         .border(1.dp, p.border, shape)
-        .then(if (onClick != null) Modifier.pressClick(onClick) else Modifier)
+        .then(if (onClick != null) Modifier.pressClick({ tick++; onClick() }) else Modifier)
         .padding(horizontal = 14.dp, vertical = 7.dp)
     Row(row, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (icon != null) PixelIcon(icon, tint = p.text2, size = 14.dp)
+        if (icon != null) AnimatedPixelIcon(icon, trigger = tick, tint = p.text2, size = 14.dp)
         if (dotColor != null) StatusDot(dotColor, size = 7.dp, glow = true)
         Text(
             text = text,
@@ -228,16 +359,17 @@ fun PillChip(
 fun BackButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(50)
+    var tick by remember { mutableIntStateOf(0) }
     Row(
         modifier
             .background(p.surface, shape)
             .border(1.dp, p.border, shape)
-            .pressClick(onClick)
+            .pressClick({ tick++; onClick() })
             .padding(horizontal = 14.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        PixelIcon("back", tint = p.text2, size = 14.dp)
+        AnimatedPixelIcon("back", trigger = tick, tint = p.text2, size = 14.dp)
         Text(text, style = OpenAvfType.mono.copy(fontSize = 12.sp), color = p.text2)
     }
 }
@@ -256,16 +388,17 @@ fun PrimaryButton(
     val shape = RoundedCornerShape(50)
     val bg = if (accent) p.accent else p.pillBg
     val fg = if (accent) Color.White else p.pillText
+    var tick by remember { mutableIntStateOf(0) }
     Row(
         modifier
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
             .background(bg, shape)
-            .pressClick(onClick, enabled = enabled, pressScale = 0.95f)
+            .pressClick({ tick++; onClick() }, enabled = enabled, pressScale = 0.95f)
             .padding(horizontal = if (small) 16.dp else 24.dp, vertical = if (small) 8.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        if (icon != null) PixelIcon(icon, tint = fg, size = if (small) 14.dp else 16.dp)
+        if (icon != null) AnimatedPixelIcon(icon, trigger = tick, tint = fg, size = if (small) 14.dp else 16.dp)
         if (icon != null) Spacer(Modifier.width(9.dp))
         Text(text, color = fg, fontWeight = FontWeight.SemiBold, fontSize = if (small) 12.sp else 14.sp)
     }
@@ -282,17 +415,18 @@ fun SecondaryButton(
 ) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(50)
+    var tick by remember { mutableIntStateOf(0) }
     Row(
         modifier
             .graphicsLayer { alpha = if (enabled) 1f else 0.55f }
             .background(p.surface, shape)
             .border(1.dp, p.borderStrong, shape)
-            .pressClick(onClick, enabled = enabled, pressScale = 0.96f)
+            .pressClick({ tick++; onClick() }, enabled = enabled, pressScale = 0.96f)
             .padding(horizontal = if (small) 16.dp else 20.dp, vertical = if (small) 8.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        if (icon != null) PixelIcon(icon, tint = p.text, size = 14.dp)
+        if (icon != null) AnimatedPixelIcon(icon, trigger = tick, tint = p.text, size = 14.dp)
         if (icon != null) Spacer(Modifier.width(8.dp))
         Text(text, color = p.text, fontWeight = FontWeight.Medium, fontSize = if (small) 12.sp else 14.sp)
     }
@@ -307,14 +441,15 @@ fun IconButton(
 ) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(50)
+    var tick by remember { mutableIntStateOf(0) }
     Box(
         modifier
             .background(p.surface, shape)
             .border(1.dp, p.border, shape)
-            .pressClick(onClick)
+            .pressClick({ tick++; onClick() })
             .padding(10.dp),
         contentAlignment = Alignment.Center,
-    ) { PixelIcon(icon, tint = tint, size = 16.dp) }
+    ) { AnimatedPixelIcon(icon, trigger = tick, tint = tint, size = 16.dp) }
 }
 
 /** Sliding-thumb segmented control (spring thumb, animated label colours). */
@@ -496,20 +631,22 @@ fun SettingRow(
     description: String? = null,
     icon: String? = null,
     showDivider: Boolean = true,
+    animateTrigger: Int = 0,
     onClick: (() -> Unit)? = null,
     trailing: @Composable () -> Unit = {},
 ) {
     val p = LocalPalette.current
+    var clickTick by remember { mutableIntStateOf(0) }
     Column {
         Row(
             Modifier
                 .fillMaxWidth()
-                .then(if (onClick != null) Modifier.pressClick(onClick, pressScale = 0.99f) else Modifier)
+                .then(if (onClick != null) Modifier.pressClick({ clickTick++; onClick() }, pressScale = 0.99f) else Modifier)
                 .padding(vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (icon != null) PixelIcon(icon, tint = p.text2, size = 16.dp)
+            if (icon != null) AnimatedPixelIcon(icon, trigger = clickTick + animateTrigger, tint = p.text2, size = 16.dp)
             Column(Modifier.weight(1f)) {
                 Text(title, color = p.text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                 if (!description.isNullOrEmpty()) {
@@ -545,6 +682,112 @@ internal fun PixelProgress(fraction: Float, active: Color, track: Color) {
         for (i in 0 until dots) {
             val color = androidx.compose.ui.graphics.lerp(track, active, (fill - i).coerceIn(0f, 1f))
             drawRect(color, Offset(i * step, 0f), androidx.compose.ui.geometry.Size(step * .68f, size.height))
+        }
+    }
+}
+
+/**
+ * Animated 2-row dot-matrix pixel progress strip with no percentages.
+ * - Determinate (`progress in 0f..1f`): smoothly fills pixel columns up to `progress`
+ *   with a gentle scanning highlight and a pulsing active frontier pixel.
+ * - Indeterminate (`progress < 0f`): smoothly sweeps a glowing pixel wave across the track.
+ * Should only be composed while loading so idle screens incur 0% animation overhead.
+ */
+@Composable
+fun AnimatedPixelProgressBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalette.current
+    val determinate = progress >= 0f
+    val smoothProgress by animateFloatAsState(
+        targetValue = if (determinate) progress.coerceIn(0.02f, 1f) else 0f,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "iso-pixel-progress",
+    )
+    val transition = rememberInfiniteTransition(label = "iso-pixel-wave")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "iso-wave-phase",
+    )
+    val pulse by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 625, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "iso-frontier-pulse",
+    )
+
+    val trackColor = p.borderStrong.copy(alpha = if (p.isLight) 0.55f else 0.48f)
+    val filledBase = p.text.copy(alpha = 0.78f)
+    val brightHead = p.text
+
+    Canvas(modifier.fillMaxWidth().height(10.dp)) {
+        val cell = 3.5.dp.toPx()
+        val gap = 2.5.dp.toPx()
+        val pitch = cell + gap
+        val cols = ((size.width + gap) / pitch).toInt().coerceAtLeast(8)
+        val totalW = cols * pitch - gap
+        val startX = (size.width - totalW) * 0.5f
+        val rows = 2
+        val totalH = rows * cell + (rows - 1) * gap
+        val startY = (size.height - totalH) * 0.5f
+        val radius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+
+        if (determinate) {
+            val fillCols = smoothProgress * cols
+            val headIdx = fillCols.toInt().coerceIn(0, cols - 1)
+            val scanPos = phase * (fillCols + 6f) - 3f
+            for (c in 0 until cols) {
+                val fillAmt = (fillCols - c).coerceIn(0f, 1f)
+                val distScan = kotlin.math.abs(c - scanPos)
+                val shimmer = if (fillAmt > 0.1f) (1f - (distScan / 4.5f)).coerceIn(0f, 1f) else 0f
+                for (r in 0 until rows) {
+                    val colColor = when {
+                        c == headIdx && smoothProgress < 0.995f -> {
+                            val stagger = if (r == 0) pulse else (1.45f - pulse).coerceIn(0.45f, 1f)
+                            androidx.compose.ui.graphics.lerp(trackColor, brightHead, stagger)
+                        }
+                        fillAmt > 0f -> {
+                            val base = androidx.compose.ui.graphics.lerp(trackColor, filledBase, fillAmt)
+                            androidx.compose.ui.graphics.lerp(base, brightHead, shimmer * 0.75f)
+                        }
+                        else -> trackColor
+                    }
+                    drawRoundRect(
+                        color = colColor,
+                        topLeft = Offset(startX + c * pitch, startY + r * (cell + gap)),
+                        size = Size(cell, cell),
+                        cornerRadius = radius,
+                    )
+                }
+            }
+        } else {
+            // Indeterminate glowing pixel comet wave sweeping across both rows
+            val cometSpan = (cols * 0.28f).coerceAtLeast(5f)
+            val center = -cometSpan + phase * (cols + cometSpan * 2f)
+            for (c in 0 until cols) {
+                for (r in 0 until rows) {
+                    val rowShift = if (r == 1) 0.9f else 0f
+                    val d = kotlin.math.abs((c - rowShift) - center)
+                    val glow = (1f - (d / (cometSpan * 0.55f))).coerceIn(0f, 1f)
+                    val intensity = glow * glow
+                    val colColor = androidx.compose.ui.graphics.lerp(trackColor, brightHead, intensity)
+                    drawRoundRect(
+                        color = colColor,
+                        topLeft = Offset(startX + c * pitch, startY + r * (cell + gap)),
+                        size = Size(cell, cell),
+                        cornerRadius = radius,
+                    )
+                }
+            }
         }
     }
 }

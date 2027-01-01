@@ -1,12 +1,18 @@
 package com.example.winavf.compose
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -226,8 +232,18 @@ private fun ControlDrawer(
         }
 
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PowerButton("cpu", s["btn_restart"], Modifier.weight(1f), danger = false) { actions.restartSession() }
-            PowerButton("warn", s["btn_poweroff"], Modifier.weight(1f), danger = true) { actions.stopVm() }
+            PowerButton(
+                icon = "restart",
+                label = s["btn_restart"],
+                modifier = Modifier.weight(1f),
+                danger = false,
+            ) { actions.restartSession() }
+            PowerButton(
+                icon = "power",
+                label = s["btn_poweroff"],
+                modifier = Modifier.weight(1f),
+                danger = true,
+            ) { actions.stopVm() }
         }
     }
 }
@@ -251,6 +267,7 @@ private fun DrawerSection(label: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun DrawerToggle(icon: String, label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    var tick by remember { mutableIntStateOf(0) }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -262,26 +279,27 @@ private fun DrawerToggle(icon: String, label: String, checked: Boolean, onChange
                 .background(if (checked) Color(0xFF242430) else Color(0xFF191922))
                 .padding(6.dp),
         ) {
-            PixelIcon(icon, tint = if (checked) Color.White else Color(0xFF7D7D8C), size = 13.dp)
+            AnimatedPixelIcon(icon, trigger = tick, tint = if (checked) Color.White else Color(0xFF7D7D8C), size = 13.dp)
         }
         Text(label, color = Color(0xFFE8E8EE), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        SpringSwitch(checked = checked, onChange = onChange)
+        SpringSwitch(checked = checked, onChange = { tick++; onChange(it) })
     }
 }
 
 @Composable
 private fun QuickKey(icon: String, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    var tick by remember { mutableIntStateOf(0) }
     Row(
         modifier
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xFF1B1B24))
             .border(1.dp, Color(0xFF32323F), RoundedCornerShape(12.dp))
-            .pressClick(onClick)
+            .pressClick({ tick++; onClick() })
             .padding(horizontal = 11.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        PixelIcon(icon, tint = Color(0xFFB8B8C8), size = 12.dp)
+        AnimatedPixelIcon(icon, trigger = tick, tint = Color(0xFFB8B8C8), size = 12.dp)
         Spacer(Modifier.width(7.dp))
         Text(
             text = label,
@@ -294,19 +312,31 @@ private fun QuickKey(icon: String, label: String, modifier: Modifier = Modifier,
 }
 
 @Composable
-private fun PowerButton(icon: String, label: String, modifier: Modifier, danger: Boolean, onClick: () -> Unit) {
+private fun PowerButton(
+    icon: String,
+    label: String,
+    modifier: Modifier,
+    danger: Boolean,
+    onClick: () -> Unit,
+) {
     val shape = RoundedCornerShape(14.dp)
+    var tick by remember { mutableIntStateOf(0) }
     Row(
         modifier
             .clip(shape)
             .background(if (danger) Color(0x2AD71921) else Color(0xFF1B1B24))
             .border(1.dp, if (danger) Color(0x73D71921) else Color(0xFF32323F), shape)
-            .pressClick(onClick)
+            .pressClick({ tick++; onClick() })
             .padding(horizontal = 10.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        PixelIcon(icon, tint = if (danger) Color(0xFFFF6B70) else Color(0xFFD0D0DC), size = 13.dp)
+        AnimatedPixelIcon(
+            icon,
+            trigger = tick,
+            tint = if (danger) Color(0xFFFF6B70) else Color(0xFFD0D0DC),
+            size = 14.dp,
+        )
         Spacer(Modifier.width(7.dp))
         Text(
             label,

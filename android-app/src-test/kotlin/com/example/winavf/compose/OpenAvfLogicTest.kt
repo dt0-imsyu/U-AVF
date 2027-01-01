@@ -95,7 +95,10 @@ class OpenAvfLogicTest {
     }
 
     @Test fun pixelIconsAreWellFormed16pxGrids() {
-        assertEquals(26, PixelIconData.RECTS.size)
+        assertTrue(PixelIconData.RECTS.size >= 36)
+        for (req in listOf("power", "restart", "stop", "gear", "iso", "ram", "gpu", "globe", "copy", "link", "edit")) {
+            assertTrue("missing icon $req", PixelIconData.RECTS.containsKey(req))
+        }
         for ((name, rects) in PixelIconData.RECTS) {
             assertTrue("$name has no rectangles", rects.isNotEmpty())
             for (r in rects) {
@@ -107,7 +110,10 @@ class OpenAvfLogicTest {
     }
 
     @Test fun dotFontGlyphsAre7x5() {
-        assertEquals(59, DotFontData.GLYPHS.size)
+        assertTrue(DotFontData.GLYPHS.size >= 71)
+        for (ch in listOf('Ж', 'Ф', 'Х', 'Ц', 'Ш', 'Щ', 'Э', 'Ю', 'J', 'Q', 'Z', '-')) {
+            assertTrue("missing glyph $ch", DotFontData.GLYPHS.containsKey(ch))
+        }
         for ((ch, rows) in DotFontData.GLYPHS) {
             assertEquals("glyph $ch rows", 7, rows.size)
             for (row in rows) {

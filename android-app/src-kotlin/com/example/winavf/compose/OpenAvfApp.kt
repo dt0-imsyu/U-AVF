@@ -6,6 +6,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.runtime.LaunchedEffect as SideEffect
 import androidx.compose.animation.core.animateDpAsState
@@ -15,8 +17,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -106,6 +109,8 @@ private fun OpenAvfShell(state: AppUiState, actions: OpenAvfActions, phone: Bool
             SessionView(state, actions, phone)
         } else if (displayView == AppView.INSTALLER) {
             InstallerView(state, actions, phone)
+        } else if (displayView == AppView.ONBOARDING) {
+            OnboardingView(state, actions, phone)
         } else if (phone) {
             Column(Modifier.fillMaxSize().background(p.bg)) {
                 PhoneTopBar(state, actions)
@@ -187,8 +192,9 @@ private fun ViewContent(view: AppView, state: AppUiState, actions: OpenAvfAction
         AppView.COMPONENTS -> HomeView(state, actions, phone)
         AppView.DIAGNOSTICS -> DiagnosticsView(state, actions, phone)
         AppView.APP_SETTINGS -> AppSettingsView(state, actions, phone)
+        AppView.ABOUT -> AboutView(state, actions, phone)
         AppView.CREATE -> CreateView(state, actions, phone)
-        AppView.SESSION, AppView.INSTALLER -> Box(Modifier.fillMaxSize())
+        AppView.SESSION, AppView.INSTALLER, AppView.ONBOARDING -> Box(Modifier.fillMaxSize())
     }
 }
 
@@ -205,21 +211,12 @@ private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
                 .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 16.dp),
         ) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 18.dp),
+            Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
         ) {
-            BrandMark(size = 30.dp)
-            Text("OpenAVF", color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, letterSpacing = (-0.2).sp, modifier = Modifier.weight(1f))
-            Text(
-                state.versionLabel.take(3),
-                color = p.text3,
-                style = OpenAvfType.mono.copy(fontSize = 10.sp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .border(1.dp, p.border, RoundedCornerShape(50))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-            )
+            BrandMark(size = 32.dp)
+            DotHeading(text = "OPENAVF", step = 2.9.dp, radius = 1.1.dp, color = p.text)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.border))
         Spacer(Modifier.height(14.dp))
@@ -239,19 +236,20 @@ private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
             }
         }
 
-        // Create workspace (dashed pill)
+        // Create workspace (pill with one-shot +90 deg event animation on tap)
+        var plusTick by remember { mutableIntStateOf(0) }
         Row(
             Modifier
                 .fillMaxWidth()
                 .padding(top = 12.dp)
                 .clip(RoundedCornerShape(50))
                 .border(1.dp, p.borderStrong, RoundedCornerShape(50))
-                .pressClick({ actions.navigate(AppView.CREATE) }, pressScale = 0.97f)
+                .pressClick({ plusTick++; actions.navigate(AppView.CREATE) }, pressScale = 0.97f)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
-            PixelIcon("plus", tint = p.text2, size = 14.dp)
+            AnimatedPixelIcon("plus", trigger = plusTick, tint = p.text2, size = 14.dp)
             Spacer(Modifier.width(8.dp))
             Text(s["btn_create_ws"], color = p.text2, fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
@@ -260,21 +258,44 @@ private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.border))
         Spacer(Modifier.height(10.dp))
 
-        SidebarNavButton(s["nav_live"], "live", state.view == AppView.LIVE) { actions.navigate(AppView.LIVE) }
+        val settingsActive = state.view == AppView.APP_SETTINGS || state.view == AppView.DIAGNOSTICS || state.view == AppView.ABOUT
+        val liveActive = state.view == AppView.LIVE
+        var liveTick by remember { mutableIntStateOf(0) }
+        var gearTick by remember { mutableIntStateOf(0) }
+        LaunchedEffect(liveActive) { if (liveActive) liveTick++ }
+        LaunchedEffect(settingsActive) { if (settingsActive) gearTick++ }
+
+        SidebarNavButton(
+            label = s["nav_live"],
+            icon = "live",
+            active = liveActive,
+            trigger = liveTick,
+        ) { liveTick++; actions.navigate(AppView.LIVE) }
         SidebarNavButton(s["nav_components"], "lock", false, enabled = false) {}
-        SidebarNavButton(s["nav_settings"], "gear", state.view == AppView.APP_SETTINGS || state.view == AppView.DIAGNOSTICS) {
-            actions.navigate(AppView.APP_SETTINGS)
-        }
+        SidebarNavButton(
+            label = s["nav_settings"],
+            icon = "gear",
+            active = settingsActive,
+            trigger = gearTick,
+        ) { gearTick++; actions.navigate(AppView.APP_SETTINGS) }
         }
         Box(Modifier.width(1.dp).fillMaxHeight().background(p.border))
     }
 }
 
 @Composable
-private fun SidebarNavButton(label: String, icon: String, active: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+private fun SidebarNavButton(
+    label: String,
+    icon: String,
+    active: Boolean,
+    enabled: Boolean = true,
+    trigger: Int = 0,
+    onClick: () -> Unit,
+) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(12.dp)
     val bg by animateColorAsState(if (active) p.surface else Color.Transparent, tween(220), label = "nav-bg")
+    var tapTick by remember { mutableIntStateOf(0) }
     Row(
         Modifier
             .fillMaxWidth()
@@ -282,12 +303,17 @@ private fun SidebarNavButton(label: String, icon: String, active: Boolean, enabl
             .clip(shape)
             .background(bg)
             .alpha(if (enabled) 1f else .42f)
-            .pressClick(onClick, enabled = enabled, pressScale = 0.97f)
+            .pressClick({ tapTick++; onClick() }, enabled = enabled, pressScale = 0.97f)
             .padding(horizontal = 10.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        PixelIcon(icon, tint = if (active) p.text else p.text2, size = 15.dp)
+        AnimatedPixelIcon(
+            name = icon,
+            trigger = trigger + tapTick,
+            tint = if (active) p.text else p.text2,
+            size = 15.dp,
+        )
         Text(
             label,
             color = if (active) p.text else p.text2,
@@ -467,7 +493,7 @@ private fun PhoneBottomNav(state: AppUiState, actions: OpenAvfActions) {
         AppView.WS_SETTINGS, AppView.CREATE -> "home"
         AppView.LIVE -> "live"
         AppView.COMPONENTS -> "components"
-        AppView.APP_SETTINGS, AppView.DIAGNOSTICS -> "settings"
+        AppView.APP_SETTINGS, AppView.DIAGNOSTICS, AppView.ABOUT -> "settings"
         else -> "home"
     }
     val activeIndex = items.indexOfFirst { it.key == mapped }.coerceAtLeast(0)
@@ -488,16 +514,17 @@ private fun PhoneBottomNav(state: AppUiState, actions: OpenAvfActions) {
         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             items.forEachIndexed { index, item ->
                 val active = index == activeIndex
+                var itemTick by remember { mutableIntStateOf(0) }
                 Column(
                     Modifier
                         .weight(1f)
                         .height(52.dp)
                         .alpha(if (item.view == AppView.COMPONENTS) .42f else 1f)
-                        .pressClick({ actions.navigate(item.view) }, enabled = item.view != AppView.COMPONENTS, pressScale = 0.95f),
+                        .pressClick({ itemTick++; actions.navigate(item.view) }, enabled = item.view != AppView.COMPONENTS, pressScale = 0.95f),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    PixelIcon(item.icon, tint = if (active) p.text else p.text3, size = 16.dp)
+                    AnimatedPixelIcon(item.icon, trigger = itemTick, tint = if (active) p.text else p.text3, size = 16.dp)
                     Spacer(Modifier.height(3.dp))
                     Text(
                         item.label,

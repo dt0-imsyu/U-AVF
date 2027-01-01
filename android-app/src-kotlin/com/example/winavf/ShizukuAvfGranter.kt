@@ -42,8 +42,12 @@ object ShizukuAvfGranter {
     internal const val SHELL_GRANT_TIMEOUT_MS = 6_000L
 
     val PERMS = arrayOf(
-        "android.permission.MANAGE_VIRTUAL_MACHINE",
+        // Grant USE_CUSTOM_VIRTUAL_MACHINE (gids=[]) BEFORE MANAGE_VIRTUAL_MACHINE (gids=[3013]).
+        // Granting MANAGE_VIRTUAL_MACHINE changes the UID's GIDs and causes ActivityManager to
+        // kill and restart the process immediately; granting it last ensures both permissions
+        // are committed before the GID-change restart happens.
         "android.permission.USE_CUSTOM_VIRTUAL_MACHINE",
+        "android.permission.MANAGE_VIRTUAL_MACHINE",
     )
 
     enum class Status { GRANTED, READY, NEEDS_AUTH, NOT_RUNNING, NOT_INSTALLED }
@@ -244,7 +248,9 @@ object ShizukuAvfGranter {
                     Int::class.javaPrimitiveType,
                 )
                 for (perm in PERMS) {
-                    grantMethod.invoke(pm, pkg, perm, userId)
+                    if (context.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+                        grantMethod.invoke(pm, pkg, perm, userId)
+                    }
                 }
             })
             runCatching {

@@ -406,7 +406,8 @@ service cloud.firestore {
         'errorSignature','deviceModel','manufacturer','soc','gpuRenderer','androidApi','totalRamGb',
         'avfModuleVersion','avfSnapshotHash','ubuntuVerdict','windowsVerdict','gpuAccelVerdict',
         'softRenderVerdict','multicoreReady','logTail','logBytes','logTruncated'];
-      return data.keys().hasAll(fields) && data.keys().hasOnly(fields)
+      let optional = ['gpuVendor','gpuDriverVersion','gpuFailStage','windowsSmpCpus','windowsAcpiTables'];
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields.concat(optional))
         && v4Id(snapshotId) && data.snapshotId == snapshotId
         && v4Common(data)
         && data.avfPassed is bool
@@ -414,10 +415,15 @@ service cloud.firestore {
         && data.avfModuleVersion is string && data.avfModuleVersion.size() <= 96
         && (data.avfSnapshotHash == '' || sha256(data.avfSnapshotHash))
         && data.ubuntuVerdict in ['ready_multicore','ready_single_cpu','api_only','unavailable','not_tested']
-        && data.windowsVerdict in ['likely_ready','api_only','limited_single_cpu','unavailable','not_tested']
-        && data.gpuAccelVerdict in ['malibridge_ready','vulkan_only','software_only','unavailable','not_tested']
+        && data.windowsVerdict in ['ready_smp_acpi','likely_ready','api_only','limited_single_cpu','unavailable','not_tested']
+        && data.gpuAccelVerdict in ['malibridge_ready','experimental_non_mali','limited','vulkan_only','software_only','unavailable','not_tested']
         && data.softRenderVerdict in ['llvmpipe_ready','softpipe_only','unavailable','not_tested']
         && data.multicoreReady is bool
+        && (!('gpuVendor' in data) || data.gpuVendor in ['mali','adreno','powervr','xclipse','other','unknown'])
+        && (!('gpuDriverVersion' in data) || (data.gpuDriverVersion is string && data.gpuDriverVersion.size() <= 64))
+        && (!('gpuFailStage' in data) || data.gpuFailStage in ['none','stage1_gpu','stage2_vulkan_contract','stage2_optional_ext','stage3_ahb_path','not_tested'])
+        && (!('windowsSmpCpus' in data) || numberInRange(data.windowsSmpCpus, 0, 128))
+        && (!('windowsAcpiTables' in data) || (data.windowsAcpiTables is string && data.windowsAcpiTables.size() <= 128))
         && data.logTail is string && data.logTail.size() <= 16384
         && numberInRange(data.logBytes, 0, 16384);
     }

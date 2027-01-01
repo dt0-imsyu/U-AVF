@@ -26,6 +26,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -118,18 +122,19 @@ fun WorkspaceSettingsView(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     UBUNTU_TABS.forEach { (key, icon, index) ->
                         val active = state.wsTab == index
+                        var tabTick by remember { mutableIntStateOf(0) }
                         Column(
                             Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (active) p.pillBg else p.surface)
                                 .border(1.dp, if (active) p.pillBg else p.border, RoundedCornerShape(14.dp))
-                                .pressClick({ actions.setWsTab(index) })
+                                .pressClick({ tabTick++; actions.setWsTab(index) })
                                 .padding(vertical = 10.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            PixelIcon(icon, tint = if (active) p.pillText else p.text2, size = 14.dp)
+                            AnimatedPixelIcon(icon, trigger = tabTick, tint = if (active) p.pillText else p.text2, size = 14.dp)
                             Text(
                                 s[key],
                                 color = if (active) p.pillText else p.text2,
@@ -171,17 +176,18 @@ fun WorkspaceSettingsView(
                     ) {
                         UBUNTU_TABS.forEach { (key, icon, index) ->
                             val active = state.wsTab == index
+                            var tabTick by remember { mutableIntStateOf(0) }
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(if (active) p.pillBg else p.surface)
-                                    .pressClick({ actions.setWsTab(index) }, pressScale = 0.97f)
+                                    .pressClick({ tabTick++; actions.setWsTab(index) }, pressScale = 0.97f)
                                     .padding(horizontal = 12.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                PixelIcon(icon, tint = if (active) p.pillText else p.text2, size = 14.dp)
+                                AnimatedPixelIcon(icon, trigger = tabTick, tint = if (active) p.pillText else p.text2, size = 14.dp)
                                 Text(
                                     s[key],
                                     color = if (active) p.pillText else p.text2,

@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -97,7 +98,7 @@ fun DiagnosticsView(
                 }
             }
             if (state.diagSummary.isNotEmpty()) {
-                ReadinessSummaryCard(state.diagSummary, phone)
+                ReadinessSummaryCard(state.diagSummary, state.diagTechDetails, phone)
             }
             state.diagItems.forEach { item -> DiagRow(item) }
         }
@@ -138,9 +139,15 @@ fun DiagnosticsView(
 }
 
 @Composable
-private fun ReadinessSummaryCard(items: List<ReadinessItem>, phone: Boolean) {
+private fun ReadinessSummaryCard(
+    items: List<ReadinessItem>,
+    techDetails: List<DiagTechDetail>,
+    phone: Boolean,
+) {
     val p = LocalPalette.current
     val s = strings()
+    var detailsOpen by remember { mutableStateOf(false) }
+    val chev by animateFloatAsState(if (detailsOpen) 180f else 0f, spring(0.7f, 500f), label = "tech-chev")
     Card(Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(s["diag_summary_title"], color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -151,6 +158,70 @@ private fun ReadinessSummaryCard(items: List<ReadinessItem>, phone: Boolean) {
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items.forEach { item -> ReadinessBadgeRow(item, Modifier.weight(1f)) }
+                }
+            }
+            if (techDetails.isNotEmpty()) {
+                var techTick by remember { mutableIntStateOf(0) }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(p.border))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .pressClick({ techTick++; detailsOpen = !detailsOpen }, pressScale = 0.99f)
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AnimatedPixelIcon("info", trigger = techTick, tint = p.text3, size = 13.dp)
+                        Text(s["diag_tech_details"], color = p.text2, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                    PixelIcon("chev", tint = p.text3, size = 12.dp, modifier = Modifier.rotate(chev))
+                }
+                AnimatedVisibility(
+                    visible = detailsOpen,
+                    enter = expandVertically(spring(0.85f, 450f)) + fadeIn(tween(180)),
+                    exit = shrinkVertically(spring(0.9f, 600f)) + fadeOut(tween(120)),
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p.bg)
+                            .border(1.dp, p.border, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        techDetails.forEach { row ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    row.label,
+                                    color = p.text2,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(0.45f),
+                                )
+                                Spacer(Modifier.size(8.dp))
+                                Text(
+                                    row.value,
+                                    color = when (row.status) {
+                                        "pass" -> p.ok
+                                        "warn" -> p.warn
+                                        "fail" -> p.accent
+                                        else -> p.text
+                                    },
+                                    style = OpenAvfType.mono.copy(fontSize = 11.sp),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -85,6 +85,15 @@ final class WindowsSetupFlow {
 
     Progress progress() { return progress; }
 
+    boolean checkingIso() {
+        return progress.phase() == WindowsSetupDisk.Phase.CHECKING_ISO;
+    }
+
+    private static void notifyCompose() {
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) host.onJavaStateChanged();
+    }
+
     boolean diskReady() {
         var disk = WindowsSetupDisk.workspace(activity).toFile();
         return disk.isFile() && disk.length() == WindowsSetupDisk.TARGET_BYTES;
@@ -236,6 +245,7 @@ final class WindowsSetupFlow {
             return;
         }
         progress = new Progress(WindowsSetupDisk.Phase.CHECKING_ISO, "");
+        notifyCompose();
         if (screenActive.getAsBoolean()) refresh.run();
         new Thread(() -> inspectIso(source), "U-AVF-windows-iso").start();
     }
@@ -244,6 +254,7 @@ final class WindowsSetupFlow {
         try {
             var result = media.selectIso(source);
             progress = new Progress(null, "");
+            notifyCompose();
             Log.i("UAVF-Windows-ISO", "ARM64_EFI=PASS BOOT_WIM_BYTES=" + result.bootWimBytes()
                     + " INSTALL_IMAGE=" + (result.esd() ? "ESD" : "WIM") + " INSTALL_BYTES=" + result.installBytes());
             activity.runOnUiThread(() -> {
@@ -255,6 +266,7 @@ final class WindowsSetupFlow {
         } catch (IOException | RuntimeException | LinkageError error) {
             String detail = IoUtil.rootMessage(error);
             progress = new Progress(null, detail);
+            notifyCompose();
             Log.w("UAVF-Windows-ISO", "ISO check failed: " + error.getClass().getSimpleName() + ": " + detail, error);
             activity.runOnUiThread(() -> {
                 if (!screenActive.getAsBoolean()) return;

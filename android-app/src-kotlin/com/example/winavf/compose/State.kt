@@ -2,7 +2,7 @@ package com.example.winavf.compose
 
 enum class OsKind { WINDOWS, UBUNTU }
 
-enum class AppView { HOME, SESSION, WS_SETTINGS, LIVE, COMPONENTS, DIAGNOSTICS, APP_SETTINGS, CREATE, INSTALLER }
+enum class AppView { HOME, SESSION, WS_SETTINGS, LIVE, COMPONENTS, DIAGNOSTICS, APP_SETTINGS, ABOUT, CREATE, INSTALLER, ONBOARDING }
 
 data class Stage(val nameRu: String, val nameEn: String, val titleRu: String, val titleEn: String, val detailRu: String, val detailEn: String, val end: Int)
 
@@ -47,7 +47,13 @@ data class DiagSub(val label: String, val value: String, val passed: Boolean, va
 data class ReadinessItem(
     val title: String,
     val value: String,
-    val status: String, // pass | warn | fail | wait
+    val status: String, // pass | warn | fail | wait | scan
+)
+
+data class DiagTechDetail(
+    val label: String,
+    val value: String,
+    val status: String = "neutral", // pass | warn | fail | neutral
 )
 
 data class DiagItem(
@@ -148,15 +154,21 @@ data class AppUiState(
     val diagTotal: Int = 32,
     val diagStatus: String = "wait",
     val diagSummary: List<ReadinessItem> = emptyList(),
+    val diagTechDetails: List<DiagTechDetail> = emptyList(),
     val diagItems: List<DiagItem> = emptyList(),
     val permissionsGranted: Boolean = true,
     val shizukuStatus: String = "NOT_INSTALLED",
+    val onboardingStep: Int = 0,
+    val adbGrantCommands: String = "",
     // create draft
     val createOs: OsKind = OsKind.WINDOWS,
     val createName: String = "",
     val createRamGiB: Int = 6,
     val createIso: String = "",
     val createIsoPresent: Boolean = false,
+    val ubuntuIsoLoading: Boolean = false,
+    val ubuntuIsoProgress: Float = -1f,
+    val windowsIsoLoading: Boolean = false,
     // installer
     val installActive: Boolean = false,
     val installProgress: Int = 0,
@@ -165,6 +177,8 @@ data class AppUiState(
     val dialog: DialogState? = null,
     val recentLabel: String? = null,
     val versionLabel: String = "",
+    val buildCode: Int = 200,
+    val deviceModel: String = "",
     val storageLabel: String = "",
     val diskCapacity: String = "",
     val availableSpace: String = "",
@@ -211,8 +225,16 @@ interface OpenAvfActions {
     fun rerunDiagnostics()
     fun exportDiagnostics()
     fun grantAvfViaShizuku()
+    fun openOrInstallShizuku()
     fun copyAdbPermissions()
+    fun onboardingNext()
+    fun onboardingBack()
+    fun onboardingRecheckPermissions()
+    fun onboardingRunDiagnostics()
+    fun onboardingSkip()
     fun showAbout()
+    fun copyBuildInfo()
+    fun openUrl(url: String)
     fun showPrivacy()
     fun showContact()
     fun openWorkspaceMenu()

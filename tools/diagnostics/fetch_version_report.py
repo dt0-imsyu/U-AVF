@@ -237,6 +237,11 @@ def normalize_doc(doc: dict[str, Any], kind: str) -> dict[str, Any]:
         out["windowsVerdict"] = str(out.get("windowsVerdict") or "not_tested")
         out["gpuAccelVerdict"] = str(out.get("gpuAccelVerdict") or "not_tested")
         out["softRenderVerdict"] = str(out.get("softRenderVerdict") or "not_tested")
+        out["gpuVendor"] = str(out.get("gpuVendor") or "unknown")
+        out["gpuDriverVersion"] = str(out.get("gpuDriverVersion") or "")
+        out["gpuFailStage"] = str(out.get("gpuFailStage") or "not_tested")
+        out["windowsSmpCpus"] = int(out.get("windowsSmpCpus") or 0)
+        out["windowsAcpiTables"] = str(out.get("windowsAcpiTables") or "")
         out["multicoreReady"] = bool(out.get("multicoreReady", out["vcpuCount"] > 1 and out["avfPassed"]))
         out["logTail"] = str(out.get("logTail") or out.get("failureCodes") or "")
         out["docId"] = str(out.get("snapshotId") or out.get("testId") or out.get("_docId") or "unknown")
@@ -569,6 +574,11 @@ def build_summary(
         entry = snap_by_device.setdefault(dk, {
             "device": dk,
             "gpuRenderer": s["gpuRenderer"],
+            "gpuVendor": s.get("gpuVendor", "unknown"),
+            "gpuDriverVersion": s.get("gpuDriverVersion", ""),
+            "gpuFailStage": s.get("gpuFailStage", "not_tested"),
+            "windowsSmpCpus": s.get("windowsSmpCpus", 0),
+            "windowsAcpiTables": s.get("windowsAcpiTables", ""),
             "total": 0,
             "passed": 0,
             "failed": 0,
@@ -581,9 +591,19 @@ def build_summary(
         })
         if entry["gpuRenderer"] in ("unknown", "NOT_TESTED") and s["gpuRenderer"] not in ("unknown", "NOT_TESTED"):
             entry["gpuRenderer"] = s["gpuRenderer"]
+        if entry["gpuVendor"] == "unknown" and s.get("gpuVendor", "unknown") != "unknown":
+            entry["gpuVendor"] = s["gpuVendor"]
+        if not entry["gpuDriverVersion"] and s.get("gpuDriverVersion"):
+            entry["gpuDriverVersion"] = s["gpuDriverVersion"]
+        if entry["gpuFailStage"] in ("not_tested", "") and s.get("gpuFailStage", "not_tested") != "not_tested":
+            entry["gpuFailStage"] = s["gpuFailStage"]
+        if s.get("windowsSmpCpus", 0) > entry["windowsSmpCpus"]:
+            entry["windowsSmpCpus"] = s["windowsSmpCpus"]
+        if not entry["windowsAcpiTables"] and s.get("windowsAcpiTables") not in ("", "none"):
+            entry["windowsAcpiTables"] = s["windowsAcpiTables"]
         if entry["ubuntuVerdict"] == "not_tested" and s["ubuntuVerdict"] != "not_tested":
             entry["ubuntuVerdict"] = s["ubuntuVerdict"]
-        if entry["windowsVerdict"] == "not_tested" and s["windowsVerdict"] != "not_tested":
+        if s["windowsVerdict"] == "ready_smp_acpi" or (entry["windowsVerdict"] == "not_tested" and s["windowsVerdict"] != "not_tested"):
             entry["windowsVerdict"] = s["windowsVerdict"]
         if entry["gpuAccelVerdict"] == "not_tested" and s["gpuAccelVerdict"] != "not_tested":
             entry["gpuAccelVerdict"] = s["gpuAccelVerdict"]
@@ -606,6 +626,11 @@ def build_summary(
         avf_devices_list.append({
             "device": entry["device"],
             "gpuRenderer": entry["gpuRenderer"],
+            "gpuVendor": entry["gpuVendor"],
+            "gpuDriverVersion": entry["gpuDriverVersion"],
+            "gpuFailStage": entry["gpuFailStage"],
+            "windowsSmpCpus": entry["windowsSmpCpus"],
+            "windowsAcpiTables": entry["windowsAcpiTables"],
             "total": entry["total"],
             "passed": entry["passed"],
             "failed": entry["failed"],
@@ -720,16 +745,23 @@ def render_markdown(data: dict[str, Any]) -> str:
     ])
     if avf["devices"]:
         lines.extend([
-            "| Device / SoC / API | GPU | Ubuntu | Windows | GPU Accel | Multicore | Pass/Fail | Fail Stages |",
-            "| --- | --- | --- | --- | --- | --- | ---: | --- |",
+            "| Device / SoC / API | GPU (Vendor / Driver) | Ubuntu | Windows (SMP/ACPI) | GPU Accel (Fail Stage) | Pass/Fail | Fail Stages |",
+            "| --- | --- | --- | --- | --- | ---: | --- |",
         ])
         for d in avf["devices"]:
             fs = ", ".join(f"{k}:{v}" for k, v in d["failStages"].items()) or "-"
-            mc = "yes" if d.get("multicoreReady") else "no"
+            gpu_info = d["gpuRenderer"]
+            if d.get("gpuVendor", "unknown") != "unknown":
+                gpu_info += f" ({d['gpuVendor']}" + (f", {d['gpuDriverVersion']}" if d.get("gpuDriverVersion") else "") + ")"
+            win_info = f"`{d.get('windowsVerdict', 'not_tested')}`"
+            if d.get("windowsSmpCpus", 0) > 0:
+                win_info += f" ({d['windowsSmpCpus']}vCPU" + (f", {d['windowsAcpiTables']}" if d.get("windowsAcpiTables") else "") + ")"
+            gpu_verdict = f"`{d.get('gpuAccelVerdict', 'not_tested')}`"
+            if d.get("gpuFailStage") not in (None, "", "none", "not_tested"):
+                gpu_verdict += f" ({d['gpuFailStage']})"
             lines.append(
-                f"| {d['device']} | {d['gpuRenderer']} | `{d.get('ubuntuVerdict', 'not_tested')}` | "
-                f"`{d.get('windowsVerdict', 'not_tested')}` | `{d.get('gpuAccelVerdict', 'not_tested')}` | "
-                f"`{mc}` | {d['passed']}/{d['failed']} | `{fs}` |"
+                f"| {d['device']} | {gpu_info} | `{d.get('ubuntuVerdict', 'not_tested')}` | "
+                f"{win_info} | {gpu_verdict} | {d['passed']}/{d['failed']} | `{fs}` |"
             )
         lines.append("")
     else:
