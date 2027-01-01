@@ -16,7 +16,7 @@ final class AvfCapabilities {
     private static final String AVF = "android.system.virtualmachine.";
     private static final String BINDER = "android.system.virtualizationservice.";
 
-    enum Kind { MISSING_CLASS, MISSING_METHOD, SIGNATURE_MISMATCH, DENIED, INVOCATION, LINKAGE }
+    enum Kind { MISSING_CLASS, MISSING_METHOD, SIGNATURE_MISMATCH, HIDDEN_API_BLOCKED, DENIED, INVOCATION, LINKAGE }
 
     static final class Failure extends ReflectiveOperationException {
         final Kind kind;
@@ -78,7 +78,11 @@ final class AvfCapabilities {
         }
     }
 
-    /** No boxing, widening, overload guessing or hidden-API fallback. */
+    /**
+     * Exact method resolution without boxing/widening/overload guessing.
+     * Distinguishes true signature mismatches (another visible overload exists) from
+     * Android hidden-API reflection blocks (method exists in framework-virtualization.jar DEX).
+     */
     static Method method(Class<?> owner, String name, Class<?>... parameters)
             throws ReflectiveOperationException {
         try {
@@ -89,6 +93,9 @@ final class AvfCapabilities {
                     if (candidate.getName().equals(name)) {
                         throw methodFailure(Kind.SIGNATURE_MISMATCH, owner, name, parameters, absent);
                     }
+                }
+                if (AvfApiSnapshot.isDeclaredInFrameworkDex(owner, name)) {
+                    throw methodFailure(Kind.HIDDEN_API_BLOCKED, owner, name, parameters, absent);
                 }
                 throw absent;
             }
@@ -112,6 +119,10 @@ final class AvfCapabilities {
                         throw new Failure(Kind.SIGNATURE_MISMATCH, owner.getName() + "." + name, absent);
                     }
                 }
+                if (AvfApiSnapshot.isDeclaredInFrameworkDex(owner, name)) {
+                    throw new Failure(Kind.HIDDEN_API_BLOCKED,
+                            owner.getName() + "." + name + " blocked by Android hidden_api_policy", absent);
+                }
                 throw absent;
             }
         } catch (RuntimeException denied) {
@@ -125,7 +136,14 @@ final class AvfCapabilities {
         try {
             return owner.getConstructor(parameters);
         } catch (NoSuchMethodException error) {
-            throw new Failure(Kind.SIGNATURE_MISMATCH, owner.getName() + " constructor", error);
+            if (owner.getConstructors().length > 0) {
+                throw new Failure(Kind.SIGNATURE_MISMATCH, owner.getName() + " constructor", error);
+            }
+            if (AvfApiSnapshot.isDeclaredInFrameworkDex(owner, "<init>")) {
+                throw new Failure(Kind.HIDDEN_API_BLOCKED,
+                        owner.getName() + " constructor blocked by Android hidden_api_policy", error);
+            }
+            throw new Failure(Kind.MISSING_METHOD, owner.getName() + " constructor", error);
         } catch (SecurityException error) {
             throw new Failure(Kind.DENIED, owner.getName() + " constructor", error);
         } catch (LinkageError error) {
@@ -156,8 +174,8 @@ final class AvfCapabilities {
             // Only resolution's exact absence is optional. Never swallow a target exception.
             return false;
         } catch (Failure unavailable) {
-            if (unavailable.kind == Kind.SIGNATURE_MISMATCH || unavailable.kind == Kind.DENIED
-                    || unavailable.kind == Kind.LINKAGE) return false;
+            if (unavailable.kind == Kind.SIGNATURE_MISMATCH || unavailable.kind == Kind.HIDDEN_API_BLOCKED
+                    || unavailable.kind == Kind.DENIED || unavailable.kind == Kind.LINKAGE) return false;
             throw unavailable;
         }
         try {

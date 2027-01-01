@@ -60,9 +60,13 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
     }
 
     WindowsKdSession(InputStream input, OutputStream output, boolean matchHostCpus) {
+        this(input, output, matchHostCpus, Runtime.getRuntime().availableProcessors());
+    }
+
+    WindowsKdSession(InputStream input, OutputStream output, boolean matchHostCpus, int targetCpus) {
         this.reader = new Reader(input);
         this.output = output;
-        this.smp = matchHostCpus ? new WindowsKdSmpBootstrap(this) : null;
+        this.smp = matchHostCpus ? new WindowsKdSmpBootstrap(this, targetCpus) : null;
     }
 
     /**
@@ -110,7 +114,7 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
                         + " lastBootModule=" + lastBootModuleName
                         + " lastBootModuleBase=0x" + Long.toUnsignedString(lastBootModuleBase, 16)
                         + " lastBootModuleSize=0x" + Long.toUnsignedString(lastBootModuleSize, 16));
-            if (processor != 0 && !(patched && smp != null && smp.online() && processor < 8))
+            if (processor != 0 && !(patched && smp != null && smp.online() && processor < smp.targetCpus()))
                 throw new IOException("Unexpected Windows KD stopped processor " + processor);
             boolean kernelStop = (pc >>> 48) == 0xffff;
             if (!patched && !kernelStop && state.get(64) == 0) {

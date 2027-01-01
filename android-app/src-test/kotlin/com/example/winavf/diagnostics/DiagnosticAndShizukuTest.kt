@@ -27,6 +27,7 @@ class DiagnosticAndShizukuTest {
         val cmds = ShizukuAvfGranter.adbGrantCommands("com.example.winavf")
         assertTrue(cmds.contains("adb shell pm grant com.example.winavf android.permission.MANAGE_VIRTUAL_MACHINE"))
         assertTrue(cmds.contains("adb shell pm grant com.example.winavf android.permission.USE_CUSTOM_VIRTUAL_MACHINE"))
+        assertTrue(cmds.contains("adb shell settings put global hidden_api_policy 1"))
         // USE_CUSTOM_VIRTUAL_MACHINE (gids=[]) MUST be granted before MANAGE_VIRTUAL_MACHINE (gids=[3013])
         // so Android's GID-change process kill only happens after both permissions are granted.
         assertEquals("android.permission.USE_CUSTOM_VIRTUAL_MACHINE", ShizukuAvfGranter.PERMS[0])

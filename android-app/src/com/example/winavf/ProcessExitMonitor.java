@@ -123,7 +123,10 @@ final class ProcessExitMonitor {
             try {
                 String reportId = CompatibilityReportSchema.testId(Instant.now());
                 var device = CompatibilityUpload.collectDeviceInfo(app);
+                boolean isWin = lastGuestOs != null && lastGuestOs.toLowerCase(Locale.ROOT).contains("win");
                 String mavkTail = CompatibilityUpload.readMavkReportTail(app);
+                String crosvmTail = CompatibilityUpload.readCrosvmLogTail(app, isWin);
+                String displayTail = CompatibilityUpload.readDisplayLogTail(app, isWin);
                 var report = DiagnosticReportBuilder.buildRuntimeReport(
                         reportId,
                         CompatibilityAudit.appVersion(app),
@@ -137,8 +140,8 @@ final class ProcessExitMonitor {
                         summary.detailLog(),
                         "",
                         mavkTail,
-                        "",
-                        "",
+                        crosvmTail,
+                        displayTail,
                         Set.of(summary.isLmkd() ? "LMKD kill detected" : "Mavk crash detected"),
                         device);
                 CompatibilityUpload.sendDiagnosticReport(app, report);

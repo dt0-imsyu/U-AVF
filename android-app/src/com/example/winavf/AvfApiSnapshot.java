@@ -29,6 +29,54 @@ record AvfApiSnapshot(String moduleVersion, String jarSha256, String dexStatus,
             PUBLIC + "VirtualMachineCustomImageConfig$Disk", PUBLIC + "VirtualizationService",
             BINDER + "IVirtualizationService", BINDER + "IVirtualMachine", BINDER + "VirtualMachineRawConfig");
 
+    private static volatile Set<String> cachedDexOwnerMethods;
+
+    /**
+     * Returns true when `owner.methodName` is declared in `/apex/com.android.virt/javalib/framework-virtualization.jar`.
+     * Used to distinguish Android hidden-API reflection blocks from true API signature mismatches.
+     */
+    static boolean isDeclaredInFrameworkDex(Class<?> owner, String methodName) {
+        if (owner == null || methodName == null) return false;
+        String name = owner.getName();
+        if (!name.startsWith(PUBLIC) && !name.startsWith(BINDER)) return false;
+        Set<String> declared = dexOwnerMethods();
+        String key = owner.descriptorString() + "->" + methodName;
+        return declared.contains(key);
+    }
+
+    private static Set<String> dexOwnerMethods() {
+        Set<String> existing = cachedDexOwnerMethods;
+        if (existing != null) return existing;
+        var methods = new TreeSet<String>();
+        try {
+            if (Files.isReadable(JAR)) {
+                var signatures = new TreeSet<String>();
+                try (var jar = new ZipFile(JAR.toFile())) {
+                    var entries = jar.entries();
+                    int count = 0;
+                    while (entries.hasMoreElements()) {
+                        var entry = entries.nextElement();
+                        if (!entry.getName().matches("classes(?:[2-9]|[1-9][0-9]+)?\\.dex")) continue;
+                        if (++count > 8) break;
+                        try (var in = jar.getInputStream(entry)) {
+                            byte[] bytes = in.readNBytes(MAX_DEX + 1);
+                            if (bytes.length <= MAX_DEX) collectDex(bytes, signatures);
+                        }
+                    }
+                }
+                for (String sig : signatures) {
+                    int paren = sig.indexOf('(');
+                    if (paren > 0) methods.add(sig.substring(0, paren));
+                }
+            }
+        } catch (Exception ignored) {
+            // Host JVM unit tests or devices without the APEX JAR simply return an empty set.
+        }
+        Set<String> frozen = Set.copyOf(methods);
+        cachedDexOwnerMethods = frozen;
+        return frozen;
+    }
+
     static AvfApiSnapshot collect(Context context) {
         String version = "unavailable";
         try {

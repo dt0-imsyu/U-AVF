@@ -246,8 +246,9 @@ private fun WorkspacePanel(state: AppUiState, actions: OpenAvfActions) {
                 Card {
                     Text(s["lbl_cpu"], color = p.text2, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     Spacer(Modifier.height(14.dp))
+                    val hostCpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
                     Segmented(
-                        options = listOf("${s["cpu_all"]} (8)", "1 vCPU"),
+                        options = listOf("${s["cpu_all"]} ($hostCpus)", "1 vCPU"),
                         selected = if (state.oneCpu) 1 else 0,
                         onSelect = { actions.setOneCpu(it == 1) },
                         modifier = Modifier.fillMaxWidth(),

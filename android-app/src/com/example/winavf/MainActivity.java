@@ -252,19 +252,62 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
    }
 
    private static String readLatestGuestConsoleTail(Context app, boolean windows) {
-      File dir = app.getExternalFilesDir(null);
-      if (dir == null) dir = app.getFilesDir();
-      String[] candidates = windows
-            ? new String[]{"windows-setup-uart.log", "windows-installed-uart.log", "serial.log"}
-            : new String[]{"ubuntu-persistent-console.log", "ubuntu-live-console.log", "serial.log"};
+      return readLatestGuestConsoleTailFromDirs(app.getExternalFilesDir(null), app.getFilesDir(), windows);
+   }
+
+   static String readLatestGuestConsoleTailFromDirs(File extDir, File intDir, boolean windows) {
+      if (windows) {
+         StringBuilder out = new StringBuilder();
+         File winRuntime = new File(intDir, "windows-setup-runtime");
+         File serialBin = new File(winRuntime, "serial.bin");
+         if (serialBin.isFile() && serialBin.length() > 0) {
+            out.append("UART_EVIDENCE: ").append(WindowsKdUart.bootEvidence(winRuntime)).append('\n');
+            String asciiTail = CompatibilityUpload.readSanitizedBinaryTail(serialBin, 16384);
+            if (!asciiTail.isEmpty()) out.append(asciiTail);
+         }
+         if (out.length() == 0) {
+            File fallback = newestFile(new File[]{extDir, intDir},
+                  new String[]{"windows-setup-uart.log", "windows-installed-uart.log", "serial.log"});
+            String tail = CompatibilityUpload.readFileTail(fallback, 16384);
+            if (!tail.isEmpty()) out.append(tail);
+         }
+         return out.toString().trim();
+      }
+      StringBuilder out = new StringBuilder();
+      File serial = newestFile(new File[]{extDir, intDir}, new String[]{
+            "ubuntu-persistent-serial.log",
+            "frame-bridge-test-serial.log",
+            "ubuntu-gnome-serial.log",
+            "ubuntu-gnome-q1-serial.log",
+            "generic-ubuntu-serial.log",
+            "ubuntu-persistent-console.log",
+            "ubuntu-live-console.log",
+            "serial.log",
+      });
+      String serialTail = CompatibilityUpload.readFileTail(serial, 20480);
+      if (!serialTail.isEmpty()) {
+         out.append("# ").append(serial.getName()).append('\n').append(serialTail).append('\n');
+      }
+      File launchDiag = newestFile(new File[]{extDir, intDir}, new String[]{"ubuntu-vm-launch-diagnostics.txt"});
+      String diagTail = CompatibilityUpload.readFileTail(launchDiag, 4096);
+      if (!diagTail.isEmpty()) {
+         out.append("# ubuntu-vm-launch-diagnostics.txt\n").append(diagTail);
+      }
+      return out.toString().trim();
+   }
+
+   private static File newestFile(File[] dirs, String[] names) {
       File newest = null;
-      for (String name : candidates) {
-         File f = new File(dir, name);
-         if (f.isFile() && f.length() > 0 && (newest == null || f.lastModified() > newest.lastModified())) {
-            newest = f;
+      for (File dir : dirs) {
+         if (dir == null) continue;
+         for (String name : names) {
+            File f = new File(dir, name);
+            if (f.isFile() && f.length() > 0 && (newest == null || f.lastModified() > newest.lastModified())) {
+               newest = f;
+            }
          }
       }
-      return CompatibilityUpload.readFileTail(newest, 24576);
+      return newest;
    }
    private UbuntuGuestServices createUbuntuGuestServices() {
       return new UbuntuGuestServices(this, lifecycle, transition, new UbuntuGuestServices.Host() {

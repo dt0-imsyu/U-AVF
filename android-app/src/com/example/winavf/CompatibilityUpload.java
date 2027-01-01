@@ -225,8 +225,11 @@ final class CompatibilityUpload {
 
         // Also publish the flat indexed diagnostic_reports/{reportId} document (schemaVersion 4).
         try {
+            boolean isWindows = guest != null && guest.toUpperCase(Locale.ROOT).contains("WIN");
             ProcessExitMonitor.Summary exitSummary = ProcessExitMonitor.collectRecent(context);
             String mavkTail = readMavkReportTail(context);
+            String crosvmTail = readCrosvmLogTail(context, isWindows);
+            String displayTail = readDisplayLogTail(context, isWindows);
             var indexedReport = com.example.winavf.diagnostics.DiagnosticReportBuilder.buildRuntimeReport(
                     reportId,
                     CompatibilityAudit.appVersion(context),
@@ -240,8 +243,8 @@ final class CompatibilityUpload {
                     exitSummary.detailLog().isEmpty() ? exitSummary.headline() : exitSummary.detailLog(),
                     consoleTail,
                     mavkTail,
-                    "",
-                    "",
+                    crosvmTail,
+                    displayTail,
                     observedEvents,
                     collectDeviceInfo(context));
             sendDiagnosticReportWithAuth(identity, indexedReport);
@@ -403,9 +406,153 @@ final class CompatibilityUpload {
         StringBuilder out = new StringBuilder();
         String exitCode = readFileTail(new File(dir, "mavk-runtime-exit.txt"), 128);
         if (!exitCode.isEmpty()) out.append("MAVK_EXIT=").append(exitCode.trim()).append('\n');
-        String reportTail = readFileTail(new File(dir, "mavk-runtime-report.txt"), 16384);
+        String reportTail = readFileTail(new File(dir, "mavk-runtime-report.txt"), 12288);
         if (!reportTail.isEmpty()) out.append(reportTail);
         return out.toString().trim();
+    }
+
+    /**
+     * Collects real crosvm / AVF host logs for `diagnostic_reports`:
+     * - Windows: `filesDir/windows-setup-runtime/crosvm.log` + filtered process logcat.
+     * - Ubuntu: filtered process logcat (`UAVF-*`, `OpenAVF*`, `crosvm`, `VirtualMachine`, `virtmgr`).
+     */
+    static String readCrosvmLogTail(Context context, boolean windows) {
+        StringBuilder out = new StringBuilder();
+        if (windows) {
+            File crosvmLog = new File(new File(context.getFilesDir(), "windows-setup-runtime"), "crosvm.log");
+            String fileTail = readFileTail(crosvmLog, 12288);
+            if (!fileTail.isEmpty()) {
+                out.append("# windows-setup-runtime/crosvm.log\n").append(fileTail.trim()).append('\n');
+            }
+        }
+        String logcat = readProcessLogcatTail(false, 12288);
+        if (!logcat.isEmpty()) {
+            out.append("# logcat(pid=").append(android.os.Process.myPid()).append(")\n").append(logcat);
+        }
+        return out.toString().trim();
+    }
+
+    /**
+     * Collects display / GPU bridge logs:
+     * - Windows: `filesDir/vkb/vkb-server.log` + display-tagged process logcat.
+     * - Ubuntu: display-tagged process logcat (`UAVF-H264`, `UAVF-Mavk`, `UAVF-Display`, `GDM`, `Xorg`).
+     */
+    static String readDisplayLogTail(Context context, boolean windows) {
+        StringBuilder out = new StringBuilder();
+        if (windows) {
+            File vkbLog = new File(new File(context.getFilesDir(), "vkb"), "vkb-server.log");
+            String vkbTail = readFileTail(vkbLog, 8192);
+            if (!vkbTail.isEmpty()) {
+                out.append("# vkb/vkb-server.log\n").append(vkbTail.trim()).append('\n');
+            }
+        }
+        String dispLogcat = readProcessLogcatTail(true, 6144);
+        if (!dispLogcat.isEmpty()) {
+            out.append("# display-logcat\n").append(dispLogcat);
+        }
+        return out.toString().trim();
+    }
+
+    private static String readProcessLogcatTail(boolean displayOnly, int maxBytes) {
+        Process proc = null;
+        try {
+            int pid = android.os.Process.myPid();
+            proc = new ProcessBuilder("logcat", "-d", "-v", "time", "--pid=" + pid, "-t", "180")
+                    .redirectErrorStream(true)
+                    .start();
+            var sb = new StringBuilder();
+            try (var reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String lower = line.toLowerCase(Locale.ROOT);
+                    boolean match = displayOnly
+                            ? (lower.contains("uavf-h264") || lower.contains("uavf-winmali")
+                               || lower.contains("uavf-display") || lower.contains("uavf-mavk")
+                               || lower.contains("vkb") || lower.contains("gdm")
+                               || lower.contains("wayland") || lower.contains("xorg")
+                               || lower.contains("surface") || lower.contains("vulkan"))
+                            : (lower.contains("uavf-") || lower.contains("openavf")
+                               || lower.contains("u-avf") || lower.contains("crosvm")
+                               || lower.contains("virtualmachine") || lower.contains("virtmgr")
+                               || lower.contains("androidruntime") || lower.contains("fatal")
+                               || lower.contains("sigsegv") || lower.contains("sigabrt")
+                               || lower.contains("exception") || lower.contains("error"));
+                    if (!match) continue;
+                    sb.append(line).append('\n');
+                    if (sb.length() > maxBytes * 2) {
+                        sb.delete(0, sb.length() - maxBytes);
+                    }
+                }
+            }
+            if (!proc.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                proc.destroyForcibly();
+            }
+            String result = sb.toString().trim();
+            if (result.length() > maxBytes) {
+                result = result.substring(result.length() - maxBytes);
+            }
+            return result;
+        } catch (Throwable ignored) {
+            if (proc != null) proc.destroyForcibly();
+            return "";
+        }
+    }
+
+    /** Reads the tail of a binary-mixed UART file (such as `serial.bin`) as clean printable ASCII lines. */
+    static String readSanitizedBinaryTail(File file, int maxBytes) {
+        if (file == null || !file.isFile() || file.length() <= 0) return "";
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long len = raf.length();
+            int toRead = (int) Math.min(len, Math.max(maxBytes * 2L, 32768L));
+            raf.seek(len - toRead);
+            byte[] buf = new byte[toRead];
+            raf.readFully(buf);
+            String cleaned = sanitizePrintableAscii(buf);
+            if (cleaned.length() > maxBytes) {
+                cleaned = cleaned.substring(cleaned.length() - maxBytes);
+            }
+            return cleaned;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /** Filters raw UART/KD bytes down to printable ASCII lines, stripping binary KD packet noise. */
+    static String sanitizePrintableAscii(byte[] raw) {
+        if (raw == null || raw.length == 0) return "";
+        StringBuilder out = new StringBuilder();
+        StringBuilder line = new StringBuilder();
+        for (byte b : raw) {
+            int c = b & 0xff;
+            if (c == '\n') {
+                String trimmed = line.toString().trim();
+                if (trimmed.length() >= 3 && hasReadableToken(trimmed)) {
+                    out.append(trimmed).append('\n');
+                }
+                line.setLength(0);
+            } else if (c == '\r') {
+                // ignore CR
+            } else if (c == '\t' || (c >= 0x20 && c <= 0x7e)) {
+                line.append((char) c);
+            }
+        }
+        String tail = line.toString().trim();
+        if (tail.length() >= 3 && hasReadableToken(tail)) {
+            out.append(tail);
+        }
+        return out.toString().trim();
+    }
+
+    private static boolean hasReadableToken(String s) {
+        int alnum = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+                alnum++;
+            }
+        }
+        return alnum >= 3 && (alnum * 2 >= s.length() || alnum >= 6);
     }
 
     static String readFileTail(File file, int maxBytes) {

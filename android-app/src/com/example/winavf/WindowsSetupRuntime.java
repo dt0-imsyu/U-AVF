@@ -261,8 +261,9 @@ final class WindowsSetupRuntime {
             boolean setupMedia = boot != Boot.INSTALLED && !recovery;
             boolean guided = setupMedia && profile.guided();
             if (setupMedia) WindowsSetupDisk.verifyInstallTools(context, disk.toPath(), false);
-            if (profile.matchHostCpus() && Runtime.getRuntime().availableProcessors() != 8)
-                throw new IOException("The verified Windows SMP profile requires eight host CPUs");
+            int hostCpus = Runtime.getRuntime().availableProcessors();
+            if (profile.matchHostCpus() && (hostCpus < 2 || hostCpus > 16))
+                throw new IOException("The verified Windows SMP profile requires 2..16 host CPUs (found " + hostCpus + ")");
             long available = context.getFilesDir().getUsableSpace();
             if (available <= WindowsSetupDisk.RESERVE_BYTES) {
                 throw new IOException("Windows Setup is at the storage reserve");
@@ -354,7 +355,7 @@ final class WindowsSetupRuntime {
                     synchronized (this) {
                         if (!stopRequested && error.isEmpty()) phase = Phase.WAITING_DISPLAY;
                     }
-                }, profile.matchHostCpus());
+                }, profile.matchHostCpus(), hostCpus);
                 synchronized (this) {
                     if (!stopRequested && !exited && error.isEmpty()) throw new IOException("Windows Setup UART ended");
                 }

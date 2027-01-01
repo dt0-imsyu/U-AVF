@@ -189,8 +189,9 @@ private fun LiveForm(state: AppUiState, actions: OpenAvfActions, modifier: Modif
         Spacer(Modifier.height(16.dp))
         FieldLabel(icon = "cpu", text = s["lbl_cpu"], trigger = cpuTick)
         Spacer(Modifier.height(7.dp))
+        val hostCpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         Segmented(
-            options = listOf("${s["cpu_all"]} (8)", "1 vCPU"),
+            options = listOf("${s["cpu_all"]} ($hostCpus)", "1 vCPU"),
             selected = if (state.liveOneCpu) 1 else 0,
             onSelect = { cpuTick++; actions.setLiveOneCpu(it == 1) },
             modifier = Modifier.fillMaxWidth(),

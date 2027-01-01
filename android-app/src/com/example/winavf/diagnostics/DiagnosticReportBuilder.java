@@ -240,7 +240,10 @@ public final class DiagnosticReportBuilder {
             code = combined.contains("efi_aborted") ? "UEFI_START_IMAGE_ABORTED" : "UEFI_BOOT_FAIL";
         }
         // 10. AVF / crosvm / VM create / disk errors
-        else if (containsAny(detail, "virtualmachinemanager", "avf_api_unavailable",
+        else if (containsAny(detail, "hidden_api_blocked", "hidden_api_policy")) {
+            stage = "avf_init";
+            code = "HIDDEN_API_BLOCKED";
+        } else if (containsAny(detail, "virtualmachinemanager", "avf_api_unavailable",
                 "signature_mismatch", "missing_method", "missing_class")) {
             stage = "avf_init";
             code = "AVF_API_INCOMPATIBLE";

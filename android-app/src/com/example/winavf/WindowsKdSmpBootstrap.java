@@ -10,7 +10,7 @@ import java.util.Map;
 
 import static com.example.winavf.WindowsKdWire.littleEndian;
 
-/** Runtime steps for ARM64 eight-CPU boot (pinned and dynamically resolved kernels). */
+/** Runtime steps for ARM64 dynamic multi-CPU boot (2..16 CPUs, pinned and dynamically resolved kernels). */
 final class WindowsKdSmpBootstrap {
     record Instruction(int rva, String bytes) {}
 
@@ -80,6 +80,7 @@ final class WindowsKdSmpBootstrap {
     private static final byte[] PUBLISH = HexFormat.of().parseHex(
             "307a0bd510820091307a0bd510820091307a0bd510820091307a0bd59f3f03d5df3f03d500003ed4");
     private final WindowsKdSession kd;
+    private final int targetCpus;
     private final Map<Long, Probe> probes = new HashMap<>();
     private Plan plan;
     private long base, physical, runtime;
@@ -91,8 +92,17 @@ final class WindowsKdSmpBootstrap {
 
     private record Probe(int handle, Stop stop, byte[] original) {}
 
-    WindowsKdSmpBootstrap(WindowsKdSession kd) { this.kd = kd; }
+    WindowsKdSmpBootstrap(WindowsKdSession kd) {
+        this(kd, Runtime.getRuntime().availableProcessors());
+    }
 
+    WindowsKdSmpBootstrap(WindowsKdSession kd, int targetCpus) {
+        this.kd = kd;
+        this.targetCpus = Math.max(2, Math.min(16, targetCpus));
+    }
+
+    int targetCpus() { return targetCpus; }
+    private int maxCpu() { return targetCpus - 1; }
     boolean online() { return online; }
 
     void arm(long kernelBase, Plan plan) throws IOException {
@@ -152,7 +162,7 @@ final class WindowsKdSmpBootstrap {
             }
             case CPU_ON -> redirectCpuOn(registers);
             case NEXT_CPU -> {
-                require(x(registers, 0) == lastCpu + 1 && lastCpu < 7, "next CPU_ON");
+                require(x(registers, 0) == lastCpu + 1 && lastCpu < maxCpu(), "next CPU_ON");
                 probe(Stop.CPU_ON);
             }
             case STARTUP_WAIT -> {
@@ -162,10 +172,10 @@ final class WindowsKdSmpBootstrap {
                 // The native startup flag can become visible before our marker.
                 // Recheck a zero after the final handshake, before reporting SMP online.
                 if (marker == 0) pendingEntryMarkers |= 1 << lastCpu;
-                if (lastCpu == 7) probe(Stop.START_HANDSHAKE);
+                if (lastCpu == maxCpu()) probe(Stop.START_HANDSHAKE);
             }
             case START_HANDSHAKE -> {
-                require(lastCpu == 7 && x(registers, 0) == 4, "all secondary CPUs started");
+                require(lastCpu == maxCpu() && x(registers, 0) == 4, "all secondary CPUs started");
                 probe(Stop.HANDSHAKE_DONE);
             }
             case HANDSHAKE_DONE -> {
@@ -175,14 +185,14 @@ final class WindowsKdSmpBootstrap {
             case TIME_IPI -> configureIpi(registers);
             case TIME_IPI_RETURN -> ipiReturned = true;
             case START_RETURN -> {
-                require(ipiReturned && readInt(base + plan.numberProcessors()) == 8
-                        && readInt(base + plan.barrierWait()) == 0, "eight Windows processors online");
+                require(ipiReturned && readInt(base + plan.numberProcessors()) == targetCpus
+                        && readInt(base + plan.barrierWait()) == 0, targetCpus + " Windows processors online");
                 for (int pending = pendingEntryMarkers; pending != 0; pending &= pending - 1) {
                     int cpu = Integer.numberOfTrailingZeros(pending);
                     require(readLong(runtime + cpu * PAGE + 48) == 1, "entry marker for CPU " + cpu);
                 }
                 online = true;
-                android.util.Log.i("UAVF-Windows-Setup", "WINDOWS_SMP_ONLINE=8");
+                android.util.Log.i("UAVF-Windows-Setup", "WINDOWS_SMP_ONLINE=" + targetCpus);
             }
         }
         return true;
@@ -201,10 +211,12 @@ final class WindowsKdSmpBootstrap {
         require(pc == candidate + 308, "EFI runtime callback instruction");
         require(kernelAddress(mapped, PAGE), "EFI runtime callback virtual mapping");
         var header = littleEndian(kd.read(mapped, 64));
+        long efiCpus = header.getLong(24);
         require(header.getLong(0) == 0x4943535046564155L && header.getLong(8) == 2
-                && header.getLong(16) == candidate && header.getLong(24) == 8
+                && header.getLong(16) == candidate && efiCpus >= targetCpus && efiCpus <= 32
                 && header.getLong(32) == PAGE && header.getLong(40) == mapped
-                && header.getLong(56) == 0 && readInt(mapped + 308) == BRK, "EFI runtime header");
+                && header.getLong(56) == 0 && readInt(mapped + 308) == BRK,
+                "EFI runtime header (efiCpus=" + efiCpus + ", targetCpus=" + targetCpus + ")");
         physical = candidate;
         runtime = mapped;
         kd.restoreContext(registers.putLong(PC, pc + 4));
@@ -214,7 +226,7 @@ final class WindowsKdSmpBootstrap {
     private void redirectCpuOn(ByteBuffer registers) throws IOException {
         long entry = x(registers, 2), context = x(registers, 3);
         int cpu = lastCpu + 1;
-        require(runtime != 0 && cpu <= 7 && cpuOnContext == null && x(registers, 0) == 0xc4000003L
+        require(runtime != 0 && cpu <= maxCpu() && cpuOnContext == null && x(registers, 0) == 0xc4000003L
                 && x(registers, 1) == cpu && x(registers, 15) == base + plan.psciHvcHandler()
                 && entry >= 0x80000000L && entry < 0x180000000L && (entry & 3) == 0
                 && context >= 0x80000000L && context < 0x180000000L && (context & 0xfffL) == 0,
@@ -231,7 +243,7 @@ final class WindowsKdSmpBootstrap {
         registers.putLong(24, physical + offset).putLong(32, 0);
         cpuOnContext = littleEndian(registers.array().clone());
         lastCpu = cpu;
-        if (cpu < 7) probe(Stop.NEXT_CPU);
+        if (cpu < maxCpu()) probe(Stop.NEXT_CPU);
         probe(Stop.STARTUP_WAIT);
         kd.restoreContext(registers.putLong(136, runtime + offset).putLong(PC, runtime + 512));
     }
@@ -247,7 +259,7 @@ final class WindowsKdSmpBootstrap {
     }
 
     private void configureIpi(ByteBuffer registers) throws IOException {
-        require(lastCpu == 7 && x(registers, 0) == base + plan.calibrateTime()
+        require(lastCpu == maxCpu() && x(registers, 0) == base + plan.calibrateTime()
                 && x(registers, 1) == registers.getLong(SP), "native time IPI");
         expect(base + plan.ipiCheck(), "09f540b9c9002836");
         expect(base + plan.ipiSetup().rva(), plan.ipiSetup().bytes());
@@ -255,20 +267,52 @@ final class WindowsKdSmpBootstrap {
         long controller = readLong(base + plan.interruptController()), gic = readLong(base + plan.gic());
         require(kernelAddress(controller, 8) && kernelAddress(gic, 8)
                 && readInt(controller + 0xf4) == 0x82b, "GIC capability");
-        var metadata = littleEndian(kd.read(gic, 0x90 + 8 * 0x48));
-        require(metadata.getInt(0x48) == 8 && kernelAddress(metadata.getLong(8), PAGE), "GIC CPU count");
-        int affinities = 0, redistributors = 0;
-        for (int at = 0x90; at < metadata.capacity(); at += 0x48) {
-            long affinity = metadata.getLong(at), address = metadata.getLong(at + 0x18);
-            require(affinity >= 0 && affinity < 8 && address >= 0x3fef0000 && address < 0x3fff0000
-                    && (address - 0x3fef0000) % 0x20000 == 0
-                    && kernelAddress(metadata.getLong(at + 0x20), PAGE), "GIC redistributor");
-            affinities |= 1 << (int) affinity;
-            redistributors |= 1 << (int) ((address - 0x3fef0000) / 0x20000);
+        var metadata = littleEndian(kd.read(gic, 0x90 + targetCpus * 0x48));
+        require(metadata.getInt(0x48) == targetCpus && kernelAddress(metadata.getLong(8), PAGE),
+                "GIC CPU count (expected " + targetCpus + ", got " + metadata.getInt(0x48) + ")");
+        long[] entryAffinities = new long[targetCpus];
+        long[] entryAddresses = new long[targetCpus];
+        for (int i = 0; i < targetCpus; i++) {
+            int at = 0x90 + i * 0x48;
+            entryAffinities[i] = metadata.getLong(at);
+            entryAddresses[i] = metadata.getLong(at + 0x18);
+            require(kernelAddress(metadata.getLong(at + 0x20), PAGE), "GIC redistributor mapping");
         }
-        require(affinities == 255 && redistributors == 255, "unique GIC CPU mappings");
+        require(validateGicMappings(targetCpus, entryAffinities, entryAddresses),
+                "unique GIC CPU mappings (cpus=" + targetCpus + ")");
         writeChecked(controller + 0xf4, littleEndian(new byte[4]).putInt(0x80b).array());
         probe(Stop.TIME_IPI_RETURN);
+    }
+
+    /**
+     * Validates GICv3 redistributor metadata for any dynamic CPU count (e.g. 7-core Pixel 11 Pro XL,
+     * 8-core Tab S11, 10-core Exynos). In crosvm GICv3 redistributors are 0x20000-byte aligned
+     * contiguous slots ending below the distributor at 0x3fff0000.
+     */
+    static boolean validateGicMappings(int targetCpus, long[] entryAffinities, long[] entryAddresses) {
+        if (targetCpus < 2 || targetCpus > 16) return false;
+        if (entryAffinities == null || entryAddresses == null
+                || entryAffinities.length != targetCpus || entryAddresses.length != targetCpus) return false;
+        long minAddress = Long.MAX_VALUE;
+        for (long address : entryAddresses) {
+            // In crosvm GICv3 redistributors end below 0x3fff0000 (64 KiB aligned, 0x20000 stride).
+            if (address < 0x30000000L || address >= 0x40000000L || (address & 0xffffL) != 0) return false;
+            if (address < minAddress) minAddress = address;
+        }
+        int expectedMask = (1 << targetCpus) - 1;
+        int affinities = 0;
+        int redistributors = 0;
+        for (int i = 0; i < targetCpus; i++) {
+            long affinity = entryAffinities[i];
+            long delta = entryAddresses[i] - minAddress;
+            if (delta < 0 || (delta % 0x20000L) != 0) return false;
+            long slot = delta / 0x20000L;
+            if (affinity < 0 || affinity >= targetCpus) return false;
+            if (slot < 0 || slot >= targetCpus) return false;
+            affinities |= 1 << (int) affinity;
+            redistributors |= 1 << (int) slot;
+        }
+        return affinities == expectedMask && redistributors == expectedMask;
     }
 
     private void probe(Stop stop) throws IOException {

@@ -87,9 +87,10 @@ object ShizukuAvfGranter {
         }
     }
 
-    /** Returns the two exact `adb shell pm grant` fallback commands for this package. */
+    /** Returns the exact `adb shell` fallback commands (AVF permissions + hidden_api_policy fallback). */
     fun adbGrantCommands(packageName: String): String =
-        PERMS.joinToString("\n") { perm -> "adb shell pm grant $packageName $perm" }
+        (PERMS.map { perm -> "adb shell pm grant $packageName $perm" }
+            + "adb shell settings put global hidden_api_policy 1").joinToString("\n")
 
     /** Pure helper to detect MediaTek/Dimensity SoCs affected by Shizuku #1198. */
     internal fun isMediaTekDevice(
@@ -231,6 +232,13 @@ object ShizukuAvfGranter {
             val mtk = isMediaTekDevice()
             var lastError: String? = null
 
+            // Ensure hidden AVF APIs are accessible: HiddenApiBypass is primary in-process,
+            // and if it did not unlock them, set `hidden_api_policy 1` via Shizuku as a fallback
+            // BEFORE granting MANAGE_VIRTUAL_MACHINE (which triggers a GID-change process restart).
+            if (!HiddenApiAccess.canSeeHiddenAvfApi() && isShizukuRunning()) {
+                applyHiddenApiPolicyViaShizuku()
+            }
+
             // Primary path: direct IPackageManager.grantRuntimePermission via ShizukuBinderWrapper
             // (avoids Shizuku UserService completely to prevent MediaTek #1198 crashes).
             val binderFuture = worker.submit(Callable<Unit> {
@@ -302,6 +310,35 @@ object ShizukuAvfGranter {
             }
             Log.i(TAG, "Shizuku AVF grant result=$granted mtk=$mtk err=$finalError")
             finish(granted, finalError)
+        }
+    }
+
+    /** Fallback: sets `settings put global hidden_api_policy 1` via bounded Shizuku shell. */
+    private fun applyHiddenApiPolicyViaShizuku() {
+        var proc: java.lang.Process? = null
+        runCatching {
+            val newProc = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java,
+            )
+            newProc.isAccessible = true
+            proc = newProc.invoke(
+                null,
+                arrayOf("sh", "-c", "settings put global hidden_api_policy 1"),
+                null,
+                null,
+            ) as java.lang.Process
+            if (!proc!!.waitFor(SHELL_GRANT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                proc!!.destroyForcibly()
+                Log.w(TAG, "Shizuku hidden_api_policy fallback timed out")
+            } else {
+                Log.i(TAG, "Shizuku hidden_api_policy fallback exit=${proc!!.exitValue()}")
+            }
+        }.onFailure { err ->
+            runCatching { proc?.destroyForcibly() }
+            Log.w(TAG, "Shizuku hidden_api_policy fallback failed: ${err.message}")
         }
     }
 }

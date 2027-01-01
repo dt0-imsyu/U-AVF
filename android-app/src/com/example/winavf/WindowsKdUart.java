@@ -121,6 +121,10 @@ final class WindowsKdUart implements Closeable {
     }
 
     void serve(Runnable kernelResumed, boolean matchHostCpus) throws IOException {
+        serve(kernelResumed, matchHostCpus, Runtime.getRuntime().availableProcessors());
+    }
+
+    void serve(Runnable kernelResumed, boolean matchHostCpus, int targetCpus) throws IOException {
         try (BufferedReader lines = new BufferedReader(new InputStreamReader(
                 tailer.getInputStream(), StandardCharsets.US_ASCII));
              OutputStream uart = ingress.getOutputStream()) {
@@ -163,7 +167,7 @@ final class WindowsKdUart implements Closeable {
                     uart.flush();
                 }
             };
-            new WindowsKdSession(rx, tx, matchHostCpus).serve(kernelResumed);
+            new WindowsKdSession(rx, tx, matchHostCpus, targetCpus).serve(kernelResumed);
         }
     }
 
