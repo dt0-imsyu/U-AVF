@@ -34,14 +34,14 @@ final class MavkLiveMedia {
     private static void writeAsset(Context context,File disk,String name,String expected)throws Exception {
         MessageDigest hash=MessageDigest.getInstance("SHA-256");
         // Validate immutable asset fully before the first write to the Live cache.
-        try(InputStream in=context.getAssets().open(name)){
+        try(InputStream in=com.example.winavf.components.ComponentAssetStore.open(context,name)){
             byte[] buffer=new byte[1024*1024];long bytes=0;int n;
             while((n=in.read(buffer))!=-1){bytes+=n;if(bytes>MavkRuntimeAssets.PREFIX_BYTES)throw new IOException("Prefix exceeds its reserved range");hash.update(buffer,0,n);}
             if(bytes!=MavkRuntimeAssets.PREFIX_BYTES)throw new IOException("Truncated prefix asset");
         }
         StringBuilder sum=new StringBuilder();for(byte b:hash.digest())sum.append(String.format(java.util.Locale.ROOT,"%02X",b));
         if(!expected.equalsIgnoreCase(sum.toString()))throw new SecurityException("Mavk prefix SHA mismatch");
-        try(InputStream in=context.getAssets().open(name);RandomAccessFile out=new RandomAccessFile(disk,"rw")){
+        try(InputStream in=com.example.winavf.components.ComponentAssetStore.open(context,name);RandomAccessFile out=new RandomAccessFile(disk,"rw")){
             byte[] buffer=new byte[1024*1024];long written=0;int n;
             while((n=in.read(buffer))!=-1){if(written+n>MavkRuntimeAssets.PREFIX_BYTES)throw new IOException("Prefix write outside ESP");out.write(buffer,0,n);written+=n;}
             if(written!=MavkRuntimeAssets.PREFIX_BYTES||out.length()!=LIVE_BYTES)throw new IOException("Live media size changed");

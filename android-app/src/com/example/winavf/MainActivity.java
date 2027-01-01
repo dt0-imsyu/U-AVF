@@ -168,7 +168,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       this.guestSession = this.createGuestVmSession();
       this.imagePatches = new WindowsImagePatches(this, this::show);
       this.diagnostics = new RuntimeDiagnostics(this.getPreferences(0));
-      this.guestMediaFiles = new GuestMediaFiles(this.getAssets());
+      this.guestMediaFiles = new GuestMediaFiles(this);
       this.ubuntuStorage = new UbuntuWorkspaceStorage(this, this.getPreferences(0), this.lifecycle,
             () -> this.isManagedVmRunning() || this.guestSession.hasFrameGuest());
       this.ubuntuActions = new UbuntuWorkspaceActions(this, this.ubuntuStorage, this.guestMediaFiles,
@@ -1538,6 +1538,22 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       this.isoPicker.open(GuestIsoPicker.Target.UBUNTU_INSTALL);
    }
 
+   private static final int COMPONENT_IMPORT_REQUEST = 21831;
+   private String pendingComponentImportId = "";
+
+   public void composePickComponentArchive(String componentId) {
+      this.pendingComponentImportId = componentId == null ? "" : componentId;
+      Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      try {
+         startActivityForResult(intent, COMPONENT_IMPORT_REQUEST);
+      } catch (android.content.ActivityNotFoundException | SecurityException error) {
+         show("Could not open archive picker: " + IoUtil.rootMessage(error));
+      }
+   }
+
    @Override
    protected void onActivityResult(int requestCode, int resultCode, Intent result) {
       super.onActivityResult(requestCode, resultCode, result);
@@ -1545,6 +1561,15 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
       if (requestCode == DiagnosticsScreens.EXPORT_REQUEST) {
          this.diagnosticScreens.export(result.getData());
+      } else if (requestCode == COMPONENT_IMPORT_REQUEST) {
+         String targetId = this.pendingComponentImportId;
+         this.pendingComponentImportId = "";
+         if (this.composeHost != null) {
+            this.composeHost.onComponentArchivePicked(result.getData(), targetId);
+         } else {
+            com.example.winavf.components.ComponentManager.get(this).importLocalArchive(
+                  result.getData(), targetId, null, this::show);
+         }
       } else {
          this.isoPicker.accept(requestCode, result.getData());
       }

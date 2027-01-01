@@ -156,8 +156,14 @@ fun AboutView(
                 SettingRow(
                     title = s["about_releases"],
                     icon = "pkg",
-                    showDivider = false,
                     onClick = { actions.openUrl("https://github.com/dt0-imsyu/U-AVF/releases") },
+                    trailing = { Text("›", color = p.text2, fontSize = 15.sp) },
+                )
+                SettingRow(
+                    title = s["about_thanks_title"],
+                    icon = "check",
+                    showDivider = false,
+                    onClick = { actions.showThanks() },
                     trailing = { Text("›", color = p.text2, fontSize = 15.sp) },
                 )
             }

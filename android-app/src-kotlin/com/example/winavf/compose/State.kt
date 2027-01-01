@@ -66,7 +66,61 @@ data class DiagItem(
     val items: List<DiagSub>,
 )
 
-/** Read-only platform payload bundled in the APK (from BundledPlatformAssets). */
+/** One selectable / downloadable / cached version inside a component card's version dropdown. */
+data class ComponentVersionUiItem(
+    val version: String,
+    val active: Boolean,
+    val installed: Boolean,
+    val bundled: Boolean,
+    val remoteAvailable: Boolean,
+    val canDelete: Boolean = false,
+    val archiveBytes: Long = 0L,
+    val diskBytes: Long = 0L,
+)
+
+/** Modular downloadable or built-in runtime component shown in the Components tab. */
+data class ComponentUiItem(
+    val id: String,
+    val name: String,
+    val description: String,
+    val icon: String,
+    val status: String, // bundled | installed | not_installed | update_available | queued | downloading
+    val installedVersion: String = "",
+    val remoteVersion: String = "",
+    val previousVersion: String = "",
+    val archiveBytes: Long = 0L,
+    val unpackedBytes: Long = 0L,
+    val installedBytes: Long = 0L,
+    val partialBytes: Long = 0L,
+    val partialTotalBytes: Long = 0L,
+    val partialPercent: Int = 0,
+    val partialVersion: String = "",
+    val canRollback: Boolean = false,
+    val canRemove: Boolean = false,
+    val bundledInApk: Boolean = false,
+    val inUseByWorkspace: Boolean = false,
+    val versions: List<ComponentVersionUiItem> = emptyList(),
+)
+
+/** Live state for the full DroidDeck-style component download & preparation screen. */
+data class ComponentDownloadState(
+    val componentId: String = "",
+    val componentName: String = "",
+    val componentDescription: String = "",
+    val componentIcon: String = "pkg",
+    val version: String = "",
+    val archiveBytes: Long = 0L,
+    val unpackedBytes: Long = 0L,
+    val availableSpaceBytes: Long = 0L,
+    val stage: String = "idle", // prompt | checking_space | downloading | verifying | extracting | done | error | cancelled
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val percent: Int = 0,
+    val speedBytesPerSec: Long = 0L,
+    val errorMessage: String = "",
+    val hasPendingAction: Boolean = false,
+    val pendingActionLabel: String = "",
+)
 
 /** Dialog rendered by the Compose layer instead of the legacy Java ProductDialog. */
 sealed class DialogState {
@@ -187,6 +241,14 @@ data class AppUiState(
     val windowsRefreshHz: Int = 120,
     val platform: String = "",
     val componentsChecked: Boolean = false,
+    val components: List<ComponentUiItem> = emptyList(),
+    val componentsUsedBytes: Long = 0L,
+    val componentsFreeBytes: Long = 0L,
+    val componentsChecking: Boolean = false,
+    val componentsError: String = "",
+    val hasComponentUpdates: Boolean = false,
+    val componentUpdateCount: Int = 0,
+    val componentDownload: ComponentDownloadState = ComponentDownloadState(),
 )
 
 /** All user intents the Compose layer can raise; implemented by the Java bridge. */
@@ -233,6 +295,7 @@ interface OpenAvfActions {
     fun onboardingRunDiagnostics()
     fun onboardingSkip()
     fun showAbout()
+    fun showThanks()
     fun copyBuildInfo()
     fun openUrl(url: String)
     fun showPrivacy()
@@ -262,4 +325,17 @@ interface OpenAvfActions {
     fun transitionStop()
     fun transitionDismiss()
     fun transitionReport()
+
+    // Modular component manager actions
+    fun checkComponentUpdates()
+    fun downloadComponent(id: String)
+    fun downloadComponentVersion(id: String, version: String)
+    fun selectComponentVersion(id: String, version: String, useBundled: Boolean)
+    fun deleteComponentVersion(id: String, version: String)
+    fun cancelQueuedComponent(id: String)
+    fun discardPartialComponent(id: String)
+    fun cancelComponentDownload()
+    fun rollbackComponent(id: String)
+    fun removeComponent(id: String)
+    fun importComponentArchive(componentId: String)
 }

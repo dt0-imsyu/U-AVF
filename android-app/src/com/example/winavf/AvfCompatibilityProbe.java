@@ -156,7 +156,7 @@ final class AvfCompatibilityProbe {
 
     /** Packaged test inputs, not a host/device-specific RAM guess. */
     private long[] configuredMemoryAttempts() throws Exception {
-        try (InputStream input = context.getAssets().open(MANIFEST)) {
+        try (InputStream input = com.example.winavf.components.ComponentAssetStore.open(context, MANIFEST)) {
             byte[] data = input.readNBytes(65537);
             if (data.length > 65536) throw new IOException("Probe manifest too large.");
             JSONObject manifest = new JSONObject(new String(data,
@@ -220,7 +220,7 @@ final class AvfCompatibilityProbe {
             File wrapper = new File(directory, "wrapper.Image");
             File boot = new File(directory, "boot.img");
             JSONObject manifest;
-            try (InputStream input = context.getAssets().open(MANIFEST)) {
+            try (InputStream input = com.example.winavf.components.ComponentAssetStore.open(context, MANIFEST)) {
                 byte[] data = input.readNBytes(65537);
                 if (data.length > 65536)
                     throw new IOException("Probe manifest too large.");
@@ -508,7 +508,7 @@ final class AvfCompatibilityProbe {
 
     private void copyAsset(String name, File file, long size, String hash) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream input = context.getAssets().open(name); FileOutputStream output = new FileOutputStream(file)) {
+        try (InputStream input = com.example.winavf.components.ComponentAssetStore.open(context, name); FileOutputStream output = new FileOutputStream(file)) {
             byte[] buffer = new byte[64 * 1024];
             long count = 0;
             for (int read; (read = input.read(buffer)) != -1;) {

@@ -553,7 +553,7 @@ final class WindowsSetupRuntime {
 
     private File verifiedWrapper(File directory) throws Exception {
         byte[] bytes;
-        try (var input = context.getAssets().open(WRAPPER)) {
+        try (var input = com.example.winavf.components.ComponentAssetStore.open(context, WRAPPER)) {
             bytes = input.readNBytes(1430913);
         }
         if (bytes.length != 1430912 || !WRAPPER_SHA.equals(HexFormat.of().withUpperCase()

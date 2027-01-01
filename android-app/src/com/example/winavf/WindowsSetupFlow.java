@@ -251,8 +251,13 @@ final class WindowsSetupFlow {
     }
 
     private void inspectIso(Uri source) {
+        long startedNs = System.nanoTime();
         try {
             var result = media.selectIso(source);
+            long elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L;
+            if (elapsedMs < 550L) {
+                try { Thread.sleep(550L - elapsedMs); } catch (InterruptedException ignored) {}
+            }
             progress = new Progress(null, "");
             notifyCompose();
             Log.i("UAVF-Windows-ISO", "ARM64_EFI=PASS BOOT_WIM_BYTES=" + result.bootWimBytes()

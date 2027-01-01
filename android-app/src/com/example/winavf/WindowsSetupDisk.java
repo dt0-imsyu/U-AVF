@@ -58,7 +58,7 @@ final class WindowsSetupDisk {
     private record MediaProfile(String templateSha, String bootWimSha) {}
 
     private static MediaProfile guidedProfile(Context context) throws IOException {
-        try (var input = context.getAssets().open("windows-setup/guided-profile.txt")) {
+        try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/guided-profile.txt")) {
             String profile = new String(input.readNBytes(132), java.nio.charset.StandardCharsets.US_ASCII);
             if (!profile.matches("[0-9A-F]{64}\n[0-9A-F]{64}\n") || input.read() != -1
                     || profile.substring(65, 129).equals(BOOT_WIM_SHA))
@@ -196,7 +196,7 @@ final class WindowsSetupDisk {
         }
         var boot = WindowsIsoBootRuntime.prepareRecovery(context, iso, Files.createDirectory(staging.resolve("boot")));
         Path repair = staging.resolve("RECOVER.CMD");
-        try (var input = context.getAssets().open("windows-setup/RECOVER.CMD")) {
+        try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/RECOVER.CMD")) {
             Files.copy(input, repair);
         }
         Path disk = staging.resolve("recovery.raw");
@@ -342,7 +342,7 @@ final class WindowsSetupDisk {
 
     static boolean installToolsAvailable(Context context) {
         try {
-            String[] names = context.getAssets().list("windows-setup");
+            String[] names = com.example.winavf.components.ComponentAssetStore.list(context, "windows-setup");
             return names != null && Arrays.asList(names).containsAll(Arrays.asList(INSTALL_TOOLS));
         } catch (IOException absent) {
             return false;
@@ -352,7 +352,7 @@ final class WindowsSetupDisk {
     static void verifyInstallTools(Context context, Path disk, boolean stage) throws IOException {
         byte[][] tools = new byte[INSTALL_TOOLS.length + 2][];
         for (int i = 0; i < INSTALL_TOOLS.length; i++) {
-            try (var input = context.getAssets().open("windows-setup/" + INSTALL_TOOLS[i])) {
+            try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/" + INSTALL_TOOLS[i])) {
                 tools[i] = input.readNBytes(MAX_TOOL_BYTES + 1);
             }
             if (tools[i].length == 0 || tools[i].length > MAX_TOOL_BYTES) {
@@ -361,7 +361,7 @@ final class WindowsSetupDisk {
         }
         // Optional for older media. New media can stage the desktop-aware
         // Windows service alongside the existing Setup scripts.
-        try (var input = context.getAssets().open("windows-setup/BROKER.EXE")) {
+        try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/BROKER.EXE")) {
             tools[INSTALL_TOOLS.length] = input.readNBytes(MAX_BROKER_BYTES + 1);
             if (tools[INSTALL_TOOLS.length].length == 0 || tools[INSTALL_TOOLS.length].length > MAX_BROKER_BYTES)
                 throw new IOException("Invalid Windows display broker asset");
@@ -369,7 +369,7 @@ final class WindowsSetupDisk {
             tools = Arrays.copyOf(tools, INSTALL_TOOLS.length);
         }
         if (tools.length > INSTALL_TOOLS.length) {
-            try (var input = context.getAssets().open("windows-setup/OFFLINE.XML")) {
+            try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/OFFLINE.XML")) {
                 byte[] answer = input.readNBytes(MAX_TOOL_BYTES + 1);
                 if (answer.length == 0 || answer.length > MAX_TOOL_BYTES)
                     throw new IOException("Invalid Windows offline OOBE answer file");

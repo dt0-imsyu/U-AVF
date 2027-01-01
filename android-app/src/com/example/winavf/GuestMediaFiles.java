@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-UAVF-1.0
 package com.example.winavf;
 
+import android.content.Context;
 import android.content.res.AssetManager;
+import com.example.winavf.components.ComponentAssetStore;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -13,13 +15,25 @@ import java.util.function.Consumer;
 
 /** Stages boot assets and disk images for the guest launchers. */
 final class GuestMediaFiles {
+    private final Context context;
     private final AssetManager assets;
 
+    GuestMediaFiles(Context context) {
+        this.context = context.getApplicationContext();
+        this.assets = this.context.getAssets();
+    }
+
     GuestMediaFiles(AssetManager assets) {
+        this.context = null;
         this.assets = assets;
     }
 
+    private InputStream openAsset(String asset) throws IOException {
+        return context != null ? ComponentAssetStore.open(context, asset) : assets.open(asset);
+    }
+
     boolean hasAsset(String asset) {
+        if (context != null) return ComponentAssetStore.exists(context, asset);
         try (InputStream input = assets.open(asset)) {
             return input.read() != -1;
         } catch (IOException absent) {
@@ -29,7 +43,7 @@ final class GuestMediaFiles {
 
     File copyAsset(String asset, File target, long expectedBytes) throws IOException {
         if (target.isFile() && (expectedBytes < 0 || target.length() == expectedBytes)) return target;
-        try (InputStream input = assets.open(asset); FileOutputStream output = new FileOutputStream(target)) {
+        try (InputStream input = openAsset(asset); FileOutputStream output = new FileOutputStream(target)) {
             transfer(input, output);
         }
         return target;
@@ -42,7 +56,7 @@ final class GuestMediaFiles {
         File staged = new File(parent, target.getName() + ".verified-tmp");
         Files.deleteIfExists(staged.toPath());
         try {
-            try (InputStream input = assets.open(asset); FileOutputStream output = new FileOutputStream(staged)) {
+            try (InputStream input = openAsset(asset); FileOutputStream output = new FileOutputStream(staged)) {
                 transfer(input, output);
                 output.getFD().sync();
             }

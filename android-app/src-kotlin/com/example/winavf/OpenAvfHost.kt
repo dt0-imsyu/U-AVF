@@ -11,8 +11,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import com.example.winavf.components.ComponentCatalog
+import com.example.winavf.components.ComponentManager
 import com.example.winavf.compose.AppUiState
 import com.example.winavf.compose.AppView
+import com.example.winavf.compose.ComponentDownloadState
+import com.example.winavf.compose.ComponentUiItem
+import com.example.winavf.compose.ComponentVersionUiItem
 import com.example.winavf.compose.DiagItem
 import com.example.winavf.compose.DiagSub
 import com.example.winavf.compose.DiagTechDetail
@@ -65,6 +70,12 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     private var onboardingActive: Boolean = false
     private var onboardingStep: Int = 0
     private var onboardingChecked: Boolean = false
+    private var pendingComponentId: String = ""
+    private var pendingComponentLabel: String = ""
+    private var pendingComponentAction: (() -> Unit)? = null
+    private var componentReturnView: AppView? = null
+    private var componentsInitialRefreshDone: Boolean = false
+    private val componentListener = Runnable { refresh() }
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -102,6 +113,13 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         composeView = view
         instance = this
         ShizukuAvfGranter.registerBinderListeners { refresh() }
+        val cm = ComponentManager.get(activity)
+        cm.addListener(componentListener)
+        // Silent background update monitoring on startup (throttled to avoid spamming GitHub).
+        if (!componentsInitialRefreshDone) {
+            componentsInitialRefreshDone = true
+            cm.checkForUpdatesAsync(null)
+        }
         refresh()
         handler.postDelayed(ticker, 450)
     }
@@ -109,6 +127,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     fun detach() {
         handler.removeCallbacks(ticker)
         ShizukuAvfGranter.unregisterBinderListeners()
+        ComponentManager.get(activity).removeListener(componentListener)
         if (instance === this) instance = null
         composeView = null
     }
@@ -404,6 +423,122 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             if (hasWindowsIso) "Windows ISO" else ""
         } else if (hasUbuntuIso) UbuntuIsoImport.NAME else ""
 
+        val cm = ComponentManager.get(activity)
+        val previewUpdate = isDebugRemote
+            && activity.intent?.getBooleanExtra("preview_component_update", false) == true
+        val compEntries = cm.entries()
+        val compUiItems = compEntries.map { entry ->
+            val sp = entry.spec()
+            var statusStr = when (entry.state()) {
+                ComponentManager.InstallState.BUNDLED -> "bundled"
+                ComponentManager.InstallState.INSTALLED -> "installed"
+                ComponentManager.InstallState.UPDATE_AVAILABLE -> "update_available"
+                ComponentManager.InstallState.QUEUED -> "queued"
+                ComponentManager.InstallState.DOWNLOADING -> "downloading"
+                ComponentManager.InstallState.NOT_INSTALLED -> "not_installed"
+            }
+            var remoteVer = sp.version()
+            val mappedVersions = entry.versions().map { v ->
+                ComponentVersionUiItem(
+                    version = v.version(),
+                    active = v.active(),
+                    installed = v.installed(),
+                    bundled = v.bundled(),
+                    remoteAvailable = v.remoteAvailable(),
+                    canDelete = v.canDelete(),
+                    archiveBytes = v.archiveBytes(),
+                    diskBytes = v.diskBytes(),
+                )
+            }.toMutableList()
+            if (previewUpdate && sp.id() == ComponentCatalog.ID_WINDOWS_RUNTIME && statusStr == "bundled") {
+                statusStr = "update_available"
+                remoteVer = "1.3.1"
+                if (mappedVersions.none { it.version == "1.3.1" }) {
+                    mappedVersions.add(
+                        0,
+                        ComponentVersionUiItem(
+                            version = "1.3.1",
+                            active = false,
+                            installed = false,
+                            bundled = false,
+                            remoteAvailable = true,
+                            canDelete = false,
+                            archiveBytes = sp.archiveBytes().takeIf { it > 0L } ?: 2_450_000L,
+                            diskBytes = 0L,
+                        ),
+                    )
+                }
+            }
+            val inUse = when (sp.id()) {
+                ComponentCatalog.ID_UBUNTU_RUNTIME -> hasUbuntu
+                ComponentCatalog.ID_WINDOWS_RUNTIME, ComponentCatalog.ID_WINDOWS_DRIVERS -> hasWindows
+                else -> false
+            }
+            ComponentUiItem(
+                id = sp.id(),
+                name = sp.localizedName(lang),
+                description = sp.localizedDescription(lang),
+                icon = sp.icon(),
+                status = statusStr,
+                installedVersion = entry.installedVersion(),
+                remoteVersion = remoteVer,
+                previousVersion = entry.previousVersion(),
+                archiveBytes = sp.archiveBytes(),
+                unpackedBytes = sp.unpackedBytes(),
+                installedBytes = entry.installedBytes(),
+                partialBytes = entry.partialBytes(),
+                partialTotalBytes = entry.partialTotalBytes(),
+                partialPercent = entry.partialPercent(),
+                partialVersion = entry.partialVersion(),
+                canRollback = entry.canRollback(),
+                canRemove = entry.canRemove(),
+                bundledInApk = entry.bundledInApk(),
+                inUseByWorkspace = inUse,
+                versions = mappedVersions,
+            )
+        }
+        val updateCount = compUiItems.count { it.status == "update_available" }
+        val activeTransfer = cm.transfer()
+        val dlId = if (activeTransfer.componentId().isNotEmpty() && activeTransfer.stage() != ComponentManager.TransferStage.IDLE) {
+            activeTransfer.componentId()
+        } else {
+            pendingComponentId
+        }
+        val dlEntry = compEntries.firstOrNull { it.spec().id() == dlId }
+        val dlStage = when {
+            activeTransfer.componentId() == dlId && activeTransfer.stage() != ComponentManager.TransferStage.IDLE ->
+                when (activeTransfer.stage()) {
+                    ComponentManager.TransferStage.CHECKING_SPACE -> "checking_space"
+                    ComponentManager.TransferStage.DOWNLOADING -> "downloading"
+                    ComponentManager.TransferStage.VERIFYING_SHA256 -> "verifying"
+                    ComponentManager.TransferStage.EXTRACTING -> "extracting"
+                    ComponentManager.TransferStage.DONE -> "done"
+                    ComponentManager.TransferStage.ERROR -> "error"
+                    ComponentManager.TransferStage.CANCELLED -> if (pendingComponentId == dlId) "prompt" else "cancelled"
+                    else -> "idle"
+                }
+            pendingComponentId.isNotEmpty() -> "prompt"
+            else -> "idle"
+        }
+        val compDownloadState = ComponentDownloadState(
+            componentId = dlId,
+            componentName = dlEntry?.spec()?.localizedName(lang) ?: dlId,
+            componentDescription = dlEntry?.spec()?.localizedDescription(lang).orEmpty(),
+            componentIcon = dlEntry?.spec()?.icon() ?: ComponentCatalog.defaultIconFor(dlId),
+            version = activeTransfer.version().ifEmpty { dlEntry?.spec()?.version().orEmpty() },
+            archiveBytes = dlEntry?.spec()?.archiveBytes() ?: 0L,
+            unpackedBytes = dlEntry?.spec()?.unpackedBytes() ?: 0L,
+            availableSpaceBytes = cm.storage().availableSpaceBytes(),
+            stage = dlStage,
+            downloadedBytes = activeTransfer.downloadedBytes(),
+            totalBytes = if (activeTransfer.totalBytes() > 0L) activeTransfer.totalBytes() else (dlEntry?.spec()?.archiveBytes() ?: 0L),
+            percent = activeTransfer.percent(),
+            speedBytesPerSec = activeTransfer.speedBytesPerSec(),
+            errorMessage = activeTransfer.errorMessage(),
+            hasPendingAction = pendingComponentAction != null,
+            pendingActionLabel = pendingComponentLabel,
+        )
+
         val storageLabel = buildStorageLabel()
 
         if (!booting) {
@@ -510,6 +645,15 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
                     ?.invoke(null, activity) as? Int }.getOrNull() ?: 0 else 0,
             windowsRefreshHz = if (p.getInt("windows_refresh_hz", 120) >= 90) 120 else 60,
             platform = "Android " + android.os.Build.VERSION.RELEASE + " · AVF",
+            componentsChecked = cm.lastCheckedMs() > 0L,
+            components = compUiItems,
+            componentsUsedBytes = cm.storage().totalUsedBytes(),
+            componentsFreeBytes = cm.storage().availableSpaceBytes(),
+            componentsChecking = cm.isCheckingUpdates(),
+            componentsError = cm.lastCheckError(),
+            hasComponentUpdates = updateCount > 0,
+            componentUpdateCount = updateCount,
+            componentDownload = compDownloadState,
         )
     }
 
@@ -849,7 +993,12 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             AppView.INSTALLER -> { overrideView = null; activity.composeNavigate("INSTALL_STATUS") }
             AppView.ONBOARDING -> { onboardingActive = true; onboardingStep = 0 }
             AppView.LIVE -> { overrideView = AppView.LIVE }
-            AppView.COMPONENTS -> { overrideView = AppView.COMPONENTS }
+            AppView.COMPONENTS -> {
+                overrideView = AppView.COMPONENTS
+                if (ComponentManager.get(activity).lastCheckedMs() == 0L) {
+                    ComponentManager.get(activity).checkForUpdatesAsync(null)
+                }
+            }
             AppView.SESSION -> openSession()
         }
         refresh()
@@ -868,15 +1017,20 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
 
     override fun launchSelected() {
         val os = state.selectedOs ?: return
-        dialog = null
-        activity.composeOpenWorkspace(os == OsKind.WINDOWS)
-        refresh()
+        val needed = if (os == OsKind.WINDOWS) ComponentCatalog.ID_WINDOWS_RUNTIME else ComponentCatalog.ID_UBUNTU_RUNTIME
+        requireComponentThen(needed, strings["comp_need_launch"]) {
+            dialog = null
+            activity.composeOpenWorkspace(os == OsKind.WINDOWS)
+            refresh()
+        }
     }
 
     override fun launchLive() {
-        livePrefs()
-        activity.composeStartLive()
-        refresh()
+        requireComponentThen(ComponentCatalog.ID_UBUNTU_RUNTIME, strings["comp_need_live"]) {
+            livePrefs()
+            activity.composeStartLive()
+            refresh()
+        }
     }
 
     override fun stopVm() {
@@ -902,6 +1056,11 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         if (overrideView != null) {
             overrideView = null
             refresh()
+            return
+        }
+        // In-app Back button must NEVER exit the app when already on Home (e.g. double-tap
+        // while an outgoing screen is still animating out).
+        if (state.view == AppView.HOME || mappedView == AppView.HOME) {
             return
         }
         activity.composeBack()
@@ -1060,8 +1219,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     }
 
     override fun rerunDiagnostics() {
-        activity.composeStartCompatibility()
-        refresh()
+        requireComponentThen(ComponentCatalog.ID_DIAGNOSTICS, strings["comp_need_diag"]) {
+            activity.composeStartCompatibility()
+            refresh()
+        }
     }
 
     override fun exportDiagnostics() {
@@ -1217,6 +1378,15 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         navigate(AppView.ABOUT)
     }
 
+    override fun showThanks() {
+        dialog = DialogState.Message(
+            title = strings["about_thanks_title"],
+            body = "DroidDeck (droid-deck.dev)\n${strings["about_thanks_droiddeck"]}",
+        )
+        onDialogConfirm = null
+        refresh()
+    }
+
     override fun copyBuildInfo() {
         val info = buildString {
             appendLine("OpenAVF ${activity.composeVersionLabel()} (build ${CompatibilityUpload.appVersionCode(activity.applicationContext)})")
@@ -1289,17 +1459,20 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
 
     override fun createWorkspace() {
         val os = createOs ?: state.createOs
-        val title = createName.trim().ifEmpty {
-            if (os == OsKind.WINDOWS) strings["create_name_win"] else strings["create_name_ubu"]
+        val needed = if (os == OsKind.WINDOWS) ComponentCatalog.ID_WINDOWS_RUNTIME else ComponentCatalog.ID_UBUNTU_RUNTIME
+        val label = if (os == OsKind.WINDOWS) strings["comp_need_win_create"] else strings["comp_need_ubuntu_create"]
+        requireComponentThen(needed, label) {
+            val title = createName.trim().ifEmpty {
+                if (os == OsKind.WINDOWS) strings["create_name_win"] else strings["create_name_ubu"]
+            }
+            activity.composeSelectWorkspace(os == OsKind.WINDOWS)
+            if (os == OsKind.WINDOWS) {
+                activity.composeCreateWindows(title)
+            } else {
+                activity.composeCreateUbuntu(title)
+            }
+            refresh()
         }
-        activity.composeSelectWorkspace(os == OsKind.WINDOWS)
-        if (os == OsKind.WINDOWS) {
-            // Windows setup handles ISO selection and preparation from its real workspace screen.
-            activity.composeCreateWindows(title)
-        } else {
-            activity.composeCreateUbuntu(title)
-        }
-        refresh()
     }
 
     override fun cancelInstall() { activity.composeStop(); refresh() }
@@ -1364,6 +1537,172 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     }
     override fun transitionDismiss() { activity.composeTransitionDismiss(); refresh() }
     override fun transitionReport() { activity.composeTransitionReport(); refresh() }
+
+    // ------------------------------------------------------------ modular components
+
+    private fun requireComponentThen(componentId: String, promptLabel: String, action: () -> Unit) {
+        val cm = ComponentManager.get(activity)
+        if (cm.isComponentReady(componentId)) {
+            action()
+            return
+        }
+        // Switch straight to the Components tab and start downloading right inside the card
+        // in the background so the user can keep browsing while it installs!
+        componentReturnView = overrideView ?: mappedView
+        pendingComponentId = componentId
+        pendingComponentLabel = promptLabel
+        pendingComponentAction = action
+        overrideView = AppView.COMPONENTS
+        startBackgroundDownload(componentId)
+    }
+
+    override fun checkComponentUpdates() {
+        ComponentManager.get(activity).checkForUpdatesAsync(null)
+        refresh()
+    }
+
+    override fun downloadComponent(id: String) {
+        downloadComponentVersion(id, "")
+    }
+
+    override fun downloadComponentVersion(id: String, version: String) {
+        pendingComponentId = id
+        pendingComponentLabel = ""
+        pendingComponentAction = null
+        startBackgroundDownload(id, version)
+    }
+
+    override fun selectComponentVersion(id: String, version: String, useBundled: Boolean) {
+        if (ComponentManager.get(activity).selectVersion(id, version, useBundled)) {
+            showMessage("${strings["comp_version_switched"]}: v$version")
+        }
+        refresh()
+    }
+
+    override fun deleteComponentVersion(id: String, version: String) {
+        if (ComponentManager.get(activity).deleteVersion(id, version)) {
+            showMessage("${strings["comp_version_deleted"]}: v$version")
+        }
+        refresh()
+    }
+
+    override fun cancelQueuedComponent(id: String) {
+        ComponentManager.get(activity).cancelQueuedDownload(id)
+        refresh()
+    }
+
+    override fun discardPartialComponent(id: String) {
+        ComponentManager.get(activity).discardPartialDownload(id)
+        refresh()
+    }
+
+    private fun startBackgroundDownload(id: String, version: String = "") {
+        if (id.isEmpty()) return
+        val cm = ComponentManager.get(activity)
+        cm.downloadAndInstallVersion(
+            id,
+            version,
+            {
+                handler.post {
+                    val pending = pendingComponentAction
+                    pendingComponentAction = null
+                    pendingComponentLabel = ""
+                    pendingComponentId = ""
+                    cm.clearTransferStatus()
+                    showMessage(strings["comp_install_done"])
+                    if (pending != null && state.view == AppView.COMPONENTS) {
+                        overrideView = componentReturnView
+                        componentReturnView = null
+                        pending.invoke()
+                    } else {
+                        componentReturnView = null
+                        refresh()
+                    }
+                }
+            },
+            { err ->
+                handler.post {
+                    showMessage(err)
+                    refresh()
+                }
+            },
+        )
+        refresh()
+    }
+
+    override fun cancelComponentDownload() {
+        ComponentManager.get(activity).cancelActiveTransfer()
+        pendingComponentAction = null
+        pendingComponentLabel = ""
+        pendingComponentId = ""
+        componentReturnView = null
+        refresh()
+    }
+
+    override fun rollbackComponent(id: String) {
+        if (ComponentManager.get(activity).rollback(id)) {
+            showMessage(strings["comp_rollback_ok"])
+        }
+        refresh()
+    }
+
+    override fun removeComponent(id: String) {
+        val item = state.components.firstOrNull { it.id == id }
+        val body = if (item?.inUseByWorkspace == true) {
+            strings["comp_remove_in_use"]
+        } else {
+            strings["comp_remove_body"]
+        }
+        dialogConfirm(
+            title = strings["comp_remove_title"],
+            body = body,
+            confirmLabel = strings["btn_delete"],
+            destructive = true,
+            onConfirm = Runnable {
+                ComponentManager.get(activity).remove(id)
+                showMessage(strings["comp_remove_ok"])
+                refresh()
+            },
+        )
+    }
+
+    override fun importComponentArchive(componentId: String) {
+        activity.composePickComponentArchive(componentId)
+    }
+
+    fun onComponentArchivePicked(uri: android.net.Uri, fallbackId: String) {
+        pendingComponentId = fallbackId
+        overrideView = AppView.COMPONENTS
+        val cm = ComponentManager.get(activity)
+        cm.importLocalArchive(
+            uri,
+            fallbackId,
+            {
+                handler.post {
+                    val pending = pendingComponentAction
+                    pendingComponentAction = null
+                    pendingComponentLabel = ""
+                    pendingComponentId = ""
+                    cm.clearTransferStatus()
+                    showMessage(strings["comp_install_done"])
+                    if (pending != null) {
+                        overrideView = componentReturnView
+                        componentReturnView = null
+                        pending.invoke()
+                    } else {
+                        refresh()
+                    }
+                }
+            },
+            { err ->
+                handler.post {
+                    showMessage(err)
+                    refresh()
+                }
+            },
+        )
+        refresh()
+    }
 
     private fun showMessage(text: String) {
         message = text

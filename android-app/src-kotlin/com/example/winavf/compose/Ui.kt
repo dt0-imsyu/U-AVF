@@ -203,24 +203,36 @@ fun AnimatedPixelIcon(
 @Composable
 private fun PixelGlyph(name: String, tint: Color, size: Dp) {
     if (name == "ubuntu") {
-        // High-resolution 21x21 fine dot-matrix Ubuntu Circle of Friends so it stays razor-sharp at small icon sizes.
+        // Crisp vector SVG-style Ubuntu Circle of Friends for small UI icons (dot-matrix stays on LedMatrix).
         Canvas(Modifier.size(size)) {
-            val grid = 21
-            val step = this.size.minDimension / grid.toFloat()
-            val radius = step * 0.44f
-            val half = (grid - 1) / 2f
-            for (r in 0 until grid) {
-                val ny = ((r - half) / half) * 0.78f
-                for (c in 0 until grid) {
-                    val nx = ((c - half) / half) * 0.78f
-                    if (sampleShapeMask(LedShape.UBUNTU, nx, ny) > 0f) {
-                        drawCircle(
-                            color = tint,
-                            radius = radius,
-                            center = Offset((c + 0.5f) * step, (r + 0.5f) * step),
-                        )
-                    }
-                }
+            val d = this.size.minDimension
+            val cx = this.size.width * 0.5f
+            val cy = this.size.height * 0.5f
+            val ringR = d * 0.305f
+            val strokeW = d * 0.118f
+            val headR = d * 0.105f
+            val headOrbit = d * 0.395f
+            val arcTopLeft = Offset(cx - ringR, cy - ringR)
+            val arcSize = Size(ringR * 2f, ringR * 2f)
+            // Three clean 82-degree ring arcs separated by the three friends (at 180°, 60°, 300°)
+            val starts = floatArrayOf(19f, 139f, 259f)
+            for (st in starts) {
+                drawArc(
+                    color = tint,
+                    startAngle = st,
+                    sweepAngle = 82f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokeW, cap = StrokeCap.Butt),
+                )
+            }
+            // Three crisp circular heads at 180°, 60°, 300°
+            val headAngles = doubleArrayOf(Math.toRadians(180.0), Math.toRadians(60.0), Math.toRadians(300.0))
+            for (ang in headAngles) {
+                val hx = cx + (headOrbit * kotlin.math.cos(ang)).toFloat()
+                val hy = cy + (headOrbit * kotlin.math.sin(ang)).toFloat()
+                drawCircle(color = tint, radius = headR, center = Offset(hx, hy))
             }
         }
         return
@@ -702,7 +714,7 @@ fun AnimatedPixelProgressBar(
     val determinate = progress >= 0f
     val smoothProgress by animateFloatAsState(
         targetValue = if (determinate) progress.coerceIn(0.02f, 1f) else 0f,
-        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 850, easing = LinearEasing),
         label = "iso-pixel-progress",
     )
     val transition = rememberInfiniteTransition(label = "iso-pixel-wave")

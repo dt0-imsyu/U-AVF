@@ -63,7 +63,7 @@ final class WindowsIsoBootRuntime {
 
     static boolean available(Context context) {
         if (!WindowsWimPayload.available()) return false;
-        try (var asset = context.getAssets().open(ASSET)) {
+        try (var asset = com.example.winavf.components.ComponentAssetStore.open(context, ASSET)) {
             return asset.read() == 'P';
         } catch (IOException error) {
             return false;
@@ -107,8 +107,8 @@ final class WindowsIsoBootRuntime {
             Files.createFile(system.resolve("UAVF-RECOVERY.TAG"));
             if ("com.example.winavf.releaseqa".equals(context.getPackageName()) &&
                     (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                    Set.of(context.getAssets().list("windows-setup")).contains("qa-recovery-relay.exe")) {
-                try (var input = context.getAssets().open("windows-setup/qa-recovery-relay.exe")) {
+                    Set.of(com.example.winavf.components.ComponentAssetStore.list(context, "windows-setup")).contains("qa-recovery-relay.exe")) {
+                try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/qa-recovery-relay.exe")) {
                     Files.copy(input, system.resolve("uavf-vkb-recovery.exe"));
                 }
                 Files.writeString(system.resolve("UAVF-RECOVERY.UTC"), Long.toString(System.currentTimeMillis()),
@@ -152,7 +152,7 @@ final class WindowsIsoBootRuntime {
 
     private static void unpack(Context context, Path staging) throws IOException {
         Set<String> remaining = new HashSet<>(ENTRIES);
-        try (var archive = new ZipInputStream(context.getAssets().open(ASSET))) {
+        try (var archive = new ZipInputStream(com.example.winavf.components.ComponentAssetStore.open(context, ASSET))) {
             for (var entry = archive.getNextEntry(); entry != null; entry = archive.getNextEntry()) {
                 if (entry.isDirectory() || !remaining.remove(entry.getName()))
                     throw new IOException("Unexpected WinPE runtime file: " + entry.getName());

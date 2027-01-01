@@ -38,7 +38,7 @@ final class MavkRuntimeAssets {
 
     private static MavkRuntimeAssets readBundledAssets(Context context)throws Exception {
         String text;
-        try(InputStream in=context.getAssets().open(MANIFEST)){
+        try(InputStream in=com.example.winavf.components.ComponentAssetStore.open(context,MANIFEST)){
             byte[] bytes=in.readNBytes(8193);
             if(bytes.length>8192)throw new java.io.IOException("Mavk manifest bound");
             text=new String(bytes,java.nio.charset.StandardCharsets.UTF_8);

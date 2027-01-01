@@ -249,7 +249,7 @@ final class CompatibilityAudit {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         long bytes = 0;
         byte[] buffer = new byte[1 << 20];
-        try (InputStream input = context.getAssets().open(asset)) {
+        try (InputStream input = com.example.winavf.components.ComponentAssetStore.open(context, asset)) {
             for (int count; (count = input.read(buffer)) != -1;) {
                 bytes += count;
                 digest.update(buffer, 0, count);

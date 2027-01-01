@@ -341,5 +341,20 @@ internal object PixelIconData {
             floatArrayOf(4f, 13f, 8f, 2f),
             floatArrayOf(7f, 11f, 2f, 1f),
         ),
+        "download" to listOf(
+            floatArrayOf(7f, 2f, 2f, 7f),
+            floatArrayOf(4f, 7f, 2f, 2f),
+            floatArrayOf(10f, 7f, 2f, 2f),
+            floatArrayOf(6f, 9f, 4f, 2f),
+            floatArrayOf(2f, 12f, 12f, 2f),
+        ),
+        "trash" to listOf(
+            floatArrayOf(6f, 2f, 4f, 1.5f),
+            floatArrayOf(3f, 4f, 10f, 1.5f),
+            floatArrayOf(4f, 6f, 1.5f, 8f),
+            floatArrayOf(10.5f, 6f, 1.5f, 8f),
+            floatArrayOf(5.5f, 12.5f, 5f, 1.5f),
+            floatArrayOf(7.25f, 7f, 1.5f, 4.5f),
+        ),
     )
 }

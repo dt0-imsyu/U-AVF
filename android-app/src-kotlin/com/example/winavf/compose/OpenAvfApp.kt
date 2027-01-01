@@ -189,7 +189,7 @@ private fun ViewContent(view: AppView, state: AppUiState, actions: OpenAvfAction
         AppView.HOME -> HomeView(state, actions, phone)
         AppView.WS_SETTINGS -> WorkspaceSettingsView(state, actions, phone)
         AppView.LIVE -> LiveView(state, actions, phone)
-        AppView.COMPONENTS -> HomeView(state, actions, phone)
+        AppView.COMPONENTS -> ComponentsView(state, actions, phone)
         AppView.DIAGNOSTICS -> DiagnosticsView(state, actions, phone)
         AppView.APP_SETTINGS -> AppSettingsView(state, actions, phone)
         AppView.ABOUT -> AboutView(state, actions, phone)
@@ -260,9 +260,13 @@ private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
 
         val settingsActive = state.view == AppView.APP_SETTINGS || state.view == AppView.DIAGNOSTICS || state.view == AppView.ABOUT
         val liveActive = state.view == AppView.LIVE
+        val compActive = state.view == AppView.COMPONENTS
+        val compDownloading = state.componentDownload.stage in setOf("checking_space", "downloading", "verifying", "extracting")
         var liveTick by remember { mutableIntStateOf(0) }
+        var compTick by remember { mutableIntStateOf(0) }
         var gearTick by remember { mutableIntStateOf(0) }
         LaunchedEffect(liveActive) { if (liveActive) liveTick++ }
+        LaunchedEffect(compActive) { if (compActive) compTick++ }
         LaunchedEffect(settingsActive) { if (settingsActive) gearTick++ }
 
         SidebarNavButton(
@@ -271,7 +275,14 @@ private fun Sidebar(state: AppUiState, actions: OpenAvfActions) {
             active = liveActive,
             trigger = liveTick,
         ) { liveTick++; actions.navigate(AppView.LIVE) }
-        SidebarNavButton(s["nav_components"], "lock", false, enabled = false) {}
+        SidebarNavButton(
+            label = s["nav_components"],
+            icon = "pkg",
+            active = compActive,
+            trigger = compTick,
+            notificationDot = state.hasComponentUpdates,
+            trailingProgress = if (compDownloading) state.componentDownload.percent else null,
+        ) { compTick++; actions.navigate(AppView.COMPONENTS) }
         SidebarNavButton(
             label = s["nav_settings"],
             icon = "gear",
@@ -290,6 +301,8 @@ private fun SidebarNavButton(
     active: Boolean,
     enabled: Boolean = true,
     trigger: Int = 0,
+    notificationDot: Boolean = false,
+    trailingProgress: Int? = null,
     onClick: () -> Unit,
 ) {
     val p = LocalPalette.current
@@ -308,12 +321,24 @@ private fun SidebarNavButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        AnimatedPixelIcon(
-            name = icon,
-            trigger = trigger + tapTick,
-            tint = if (active) p.text else p.text2,
-            size = 15.dp,
-        )
+        Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
+            AnimatedPixelIcon(
+                name = icon,
+                trigger = trigger + tapTick,
+                tint = if (active) p.text else p.text2,
+                size = 15.dp,
+            )
+            if (notificationDot) {
+                // Crisp red pixel notification dot at top-right of the Components icon
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .size(6.dp)
+                        .clip(RoundedCornerShape(1.5.dp))
+                        .background(p.accent)
+                )
+            }
+        }
         Text(
             label,
             color = if (active) p.text else p.text2,
@@ -323,6 +348,17 @@ private fun SidebarNavButton(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (trailingProgress != null) {
+            Text(
+                text = "$trailingProgress%",
+                style = OpenAvfType.mono.copy(fontSize = 10.sp),
+                color = p.text2,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(p.surface2)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
     }
 }
 
@@ -486,7 +522,7 @@ private fun PhoneBottomNav(state: AppUiState, actions: OpenAvfActions) {
     val items = listOf(
         Item("home", s["pnav_vms"], "display", AppView.HOME),
         Item("live", s["pnav_live"], "live", AppView.LIVE),
-        Item("components", s["pnav_comp"], "lock", AppView.COMPONENTS),
+        Item("components", s["pnav_comp"], "pkg", AppView.COMPONENTS),
         Item("settings", s["pnav_set"], "gear", AppView.APP_SETTINGS),
     )
     val mapped = when (state.view) {
@@ -519,12 +555,22 @@ private fun PhoneBottomNav(state: AppUiState, actions: OpenAvfActions) {
                     Modifier
                         .weight(1f)
                         .height(52.dp)
-                        .alpha(if (item.view == AppView.COMPONENTS) .42f else 1f)
-                        .pressClick({ itemTick++; actions.navigate(item.view) }, enabled = item.view != AppView.COMPONENTS, pressScale = 0.95f),
+                        .pressClick({ itemTick++; actions.navigate(item.view) }, pressScale = 0.95f),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    AnimatedPixelIcon(item.icon, trigger = itemTick, tint = if (active) p.text else p.text3, size = 16.dp)
+                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                        AnimatedPixelIcon(item.icon, trigger = itemTick, tint = if (active) p.text else p.text3, size = 16.dp)
+                        if (item.view == AppView.COMPONENTS && state.hasComponentUpdates) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.dp)
+                                    .clip(RoundedCornerShape(1.5.dp))
+                                    .background(p.accent)
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(3.dp))
                     Text(
                         item.label,

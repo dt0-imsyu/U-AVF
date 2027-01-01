@@ -21,6 +21,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
@@ -32,15 +33,15 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-enum class LedShape { WINDOWS, UBUNTU, OPENAVF }
-enum class LedMode { IDLE, BOOTING, RUNNING, INSTALLER, ERROR, AMBIENT }
+enum class LedShape { WINDOWS, UBUNTU, OPENAVF, SHIELD, GPU }
+enum class LedMode { IDLE, BOOTING, RUNNING, INSTALLER, ERROR, AMBIENT, UPDATE, QUEUED, DOWNLOAD_WAVE }
 
 /** Flat logo masks from the design's StaticLedMatrix.sampleShapeMask. */
 internal fun sampleShapeMask(shape: LedShape, nx: Float, ny: Float): Float {
     when (shape) {
         LedShape.WINDOWS -> {
-            val half = 0.62f
-            val gap = 0.055f
+            val half = 0.64f
+            val gap = 0.085f
             if (abs(nx) > half || abs(ny) > half) return 0f
             if (abs(nx) < gap || abs(ny) < gap) return 0f
             return 1f
@@ -72,6 +73,29 @@ internal fun sampleShapeMask(shape: LedShape, nx: Float, ny: Float): Float {
             }
             return 0f
         }
+        LedShape.SHIELD -> {
+            // Symmetric shield outline matching PixelIcon("shield") for Diagnostics Probe.
+            val ax = abs(nx)
+            if (ny < -0.64f || ny > 0.68f) return 0f
+            val maxW = if (ny <= 0.02f) 0.56f else (0.56f * (1f - ((ny - 0.02f) / 0.66f))).coerceAtLeast(0f)
+            if (ax > maxW) return 0f
+            val thickness = 0.145f
+            val onTop = ny <= -0.64f + thickness
+            val onEdge = ax >= maxW - thickness
+            return if (onTop || onEdge) 1f else 0f
+        }
+        LedShape.GPU -> {
+            // Crisp symmetric GPU chip matching PixelIcon("gpu"): square frame + center core + 2 pins per side.
+            val ax = abs(nx)
+            val ay = abs(ny)
+            val inBody = ax <= 0.46f && ay <= 0.46f
+            val inCore = ax <= 0.16f && ay <= 0.16f
+            val inFrame = inBody && (ax >= 0.32f || ay >= 0.32f)
+            if (inFrame || inCore) return 1f
+            val pinH = ax > 0.46f && ax <= 0.68f && abs(ay - 0.19f) < 0.075f
+            val pinV = ay > 0.46f && ay <= 0.68f && abs(ax - 0.19f) < 0.075f
+            return if (pinH || pinV) 1f else 0f
+        }
     }
     return 0f
 }
@@ -101,6 +125,8 @@ private class LedState {
     var width = 0f
     var height = 0f
     var scaleFactor = 0.44f
+    var centerXFrac = 0.5f
+    var stepCached = 0f
     var shape = LedShape.WINDOWS
     var prevShape = LedShape.WINDOWS
     var transition = 1f
@@ -135,14 +161,16 @@ private class LedState {
     val counts = IntArray(48)
     var points = emptyArray<FloatArray>()
 
-    fun ensure(widthPx: Float, heightPx: Float, shape: LedShape, stepPx: Float, logoScale: Float = 0.44f) {
-        if (width == widthPx && height == heightPx && cols > 0 && this.shape == shape && this.scaleFactor == logoScale) return
+    fun ensure(widthPx: Float, heightPx: Float, shape: LedShape, stepPx: Float, logoScale: Float = 0.44f, centerXFraction: Float = 0.5f) {
+        if (width == widthPx && height == heightPx && cols > 0 && this.shape == shape && this.scaleFactor == logoScale && this.centerXFrac == centerXFraction && this.stepCached == stepPx) return
         if (this.shape != shape && cols > 0) {
             prevShape = this.shape
             transition = 0f
         }
         this.shape = shape
         this.scaleFactor = logoScale
+        this.centerXFrac = centerXFraction
+        this.stepCached = stepPx
         width = widthPx
         height = heightPx
         cols = (width / stepPx).toInt()
@@ -150,7 +178,7 @@ private class LedState {
         val ox = (width - (cols - 1) * stepPx) / 2f
         val oy = (height - (rows - 1) * stepPx) / 2f
         val scale = min(width, height) * logoScale
-        val cx = width / 2f
+        val cx = width * centerXFraction
         val cy = height / 2f
         val dots = ArrayList<LedDot>(rows * cols)
         for (r in 0 until rows) for (c in 0 until cols) {
@@ -183,6 +211,11 @@ fun LedMatrix(
     modifier: Modifier = Modifier,
     interactive: Boolean = true,
     logoScale: Float = 0.44f,
+    centerXFraction: Float = 0.5f,
+    dotStepDp: Dp = 10.dp,
+    dotRadiusDp: Dp = 2.15.dp,
+    accentColor: Color? = null,
+    animate: Boolean = true,
     onTap: (() -> Unit)? = null,
 ) {
     val palette = LocalPalette.current
@@ -190,7 +223,8 @@ fun LedMatrix(
     var frame by remember { mutableLongStateOf(0L) }
     var size by remember { mutableStateOf(IntSize.Zero) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(animate) {
+        if (!animate) return@LaunchedEffect
         while (true) {
             withFrameNanos { nanos ->
                 state.lastNanos = if (state.lastNanos == 0L) nanos else state.lastNanos
@@ -228,9 +262,9 @@ fun LedMatrix(
             state.lastNanos = ns
             val tSec = ns / 1_000_000_000f
 
-            val step = 10.dp.toPx()
-            val dotR = 2.15.dp.toPx()
-            state.ensure(w.toFloat(), h.toFloat(), shape, step, logoScale)
+            val step = dotStepDp.toPx()
+            val dotR = dotRadiusDp.toPx()
+            state.ensure(w.toFloat(), h.toFloat(), shape, step, logoScale, centerXFraction)
 
             if (state.transition < 1f) state.transition = min(1f, state.transition + dt * 1.9f)
             val trail = state.trail
@@ -243,7 +277,7 @@ fun LedMatrix(
             val isLight = palette.isLight
             val onColor = if (isLight) Color(0xFF0C0C0F) else Color(0xFFF5F5F7)
             val offAlpha = if (isLight) 0.07f else 0.045f
-            val accent = Color(0xFFD71921)
+            val accent = accentColor ?: Color(0xFFD71921)
             val maxDim = hypot(w.toFloat(), h.toFloat()) * 0.55f
             val sweepFront = state.transition * 2.4f - 0.2f
             val prog = (progress / 100f).coerceIn(0f, 1f)
@@ -260,7 +294,11 @@ fun LedMatrix(
                 var target = offAlpha
                 var redMix = 0f
                 if (baseLit > 0f) {
-                    target = baseLit * (0.85f + 0.15f * sin(tSec * 2.3f - p.nx * 3.1f - p.ny * 2.1f))
+                    target = if (animate) {
+                        baseLit * (0.85f + 0.15f * sin(tSec * 2.3f - p.nx * 3.1f - p.ny * 2.1f))
+                    } else {
+                        baseLit * 0.85f
+                    }
                 }
                 when (mode) {
                     LedMode.BOOTING -> {
@@ -362,6 +400,46 @@ fun LedMatrix(
                             }
                         }
                     }
+                    LedMode.UPDATE -> {
+                        // Calm emerald/white breathing radar pulse around the logo (no harsh red!).
+                        val radar = (tSec * 0.65f) % 1.85f
+                        val rd = (p.dist - radar) * 4.8f
+                        val ring = exp(-(rd * rd))
+                        if (baseLit > 0f) {
+                            val pulse = 0.78f + 0.22f * sin(tSec * 2.6f - p.dist * 2.2f)
+                            target = max(target, baseLit * pulse)
+                            redMix = max(redMix, 0.30f + 0.45f * ring)
+                        } else if (ring > 0.14f) {
+                            target = max(target, offAlpha + ring * 0.40f)
+                            redMix = max(redMix, ring * 0.85f)
+                        }
+                    }
+                    LedMode.DOWNLOAD_WAVE -> {
+                        // Pure white smooth wave sweeping left -> right across the card (zero red).
+                        val xNorm = (p.x / w.coerceAtLeast(1f)) // 0.0 (left) .. 1.0 (right)
+                        val waveFront = ((tSec * 0.58f) % 1.45f) - 0.20f
+                        val dx = (xNorm - waveFront) * 6.2f
+                        val wave = exp(-(dx * dx))
+                        // Keep the wave subtle on the left text side and brightest across the right matrix area
+                        val rightWeight = (0.28f + 0.72f * xNorm)
+                        val fillTrail = if (xNorm <= prog && baseLit == 0f) 0.09f * rightWeight else 0f
+                        if (baseLit > 0f) {
+                            target = max(target, baseLit * (0.72f + 0.28f * wave))
+                        } else {
+                            target = max(target, offAlpha + fillTrail + wave * 0.38f * rightWeight)
+                        }
+                    }
+                    LedMode.QUEUED -> {
+                        // Gentle horizontal waiting sweep while queued behind an active download.
+                        val xNorm = (p.x / w.coerceAtLeast(1f))
+                        val sweepX = ((tSec * 0.35f) % 1.5f) - 0.25f
+                        val sd = (xNorm - sweepX) * 5.5f
+                        val wave = exp(-(sd * sd)) * 0.24f
+                        target = max(target, offAlpha + wave)
+                        if (baseLit > 0f) {
+                            target = max(target, baseLit * (0.68f + 0.24f * wave))
+                        }
+                    }
                     LedMode.IDLE -> Unit
                 }
                 for (i in trail.indices step 3) {
@@ -387,7 +465,11 @@ fun LedMatrix(
                     target = max(target, band)
                     if (baseLit == 0f) redMix = max(redMix, band * .73f)
                 }
-                p.value += (target - p.value) * min(1f, dt * 12f)
+                if (animate) {
+                    p.value += (target - p.value) * min(1f, dt * 12f)
+                } else {
+                    p.value = target
+                }
                 val alpha = max(offAlpha, min(1f, p.value))
                 val bin = (if (redMix > .25f) 24 else 0) + (alpha*23f+.5f).toInt()
                 val pos = state.counts[bin]

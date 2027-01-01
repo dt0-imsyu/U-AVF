@@ -86,7 +86,7 @@ final class UbuntuLiveSessionMedia {
         File staging = new File(context.getFilesDir(), "frame-bridge-test-payload");
         if (!staging.isDirectory() && !staging.mkdirs()) throw new IOException("Cannot create Ubuntu Live staging directory");
         if (graphics != GraphicsProfile.Mode.SOFTWARE_X11) MavkLiveMedia.restore(context, staging);
-        var media = new UbuntuLiveMedia(context.getAssets()::open,
+        var media = new UbuntuLiveMedia(path -> com.example.winavf.components.ComponentAssetStore.open(context, path),
                 () -> BundledPlatformAssets.sha256(UbuntuLiveMedia.previousVirglAsset()));
         File disk = media.prepare(source, staging, layout, skipIsoDigest);
         if (mavkRequested) MavkLiveMedia.enable(context, staging, disk, mavk);

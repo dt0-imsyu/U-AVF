@@ -18,7 +18,7 @@ final class UbuntuIsoImport {
     static final long BYTES = 3_967_463_424L;
     static final String SHA256 = "2BE09CA883921BFF6D8E6B0BFBAFD13E32436553B7086F33BCE3A4C5BAD8BD14";
     private static final long PROGRESS_STEP = 512L << 20;
-    private static final long FRACTION_STEP = 16L << 20;
+    private static final long FRACTION_STEP = 4L << 20;
 
     private UbuntuIsoImport() {}
 
