@@ -1,0 +1,77 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "diagnostic_reports",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "diagnostic_reports",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "guestOs", "order": "ASCENDING" },
+        { "fieldPath": "stage", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "diagnostic_reports",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "errorSignature", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "diagnostic_reports",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "guestOs", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "avf_snapshots",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "avf_snapshots",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "guestOs", "order": "ASCENDING" },
+        { "fieldPath": "stage", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "avf_snapshots",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "errorSignature", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "avf_snapshots",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "appVersion", "order": "ASCENDING" },
+        { "fieldPath": "avfPassed", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

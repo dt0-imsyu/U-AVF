@@ -188,6 +188,15 @@ final class CompatibilityUpload {
 
     static synchronized void sendRuntimeIncident(Context context, String reportId, String guest,
                                                  String operation, String detail) throws Exception {
+        sendRuntimeIncident(context, reportId, guest, operation, detail, "unknown", 0, 0,
+                java.util.Set.of(), "");
+    }
+
+    static synchronized void sendRuntimeIncident(Context context, String reportId, String guest,
+                                                 String operation, String detail,
+                                                 String graphicsProfile, int vcpuCount, int vmRamMb,
+                                                 java.util.Set<String> observedEvents,
+                                                 String consoleTail) throws Exception {
         if (com.example.winavf.runtime.RuntimeTransition.isStorageFailure(detail)) return;
         Auth identity = authenticate(context);
         String manufacturer = slug(android.os.Build.MANUFACTURER, 48);
@@ -213,6 +222,201 @@ final class CompatibilityUpload {
                 new JSONObject().put("fieldPath", "submittedAt").put("setToServerValue", "REQUEST_TIME")));
         post(FIRESTORE + ":commit", "application/json",
                 new JSONObject().put("writes", new JSONArray().put(write)).toString(), identity.token());
+
+        // Also publish the flat indexed diagnostic_reports/{reportId} document (schemaVersion 4).
+        try {
+            ProcessExitMonitor.Summary exitSummary = ProcessExitMonitor.collectRecent(context);
+            String mavkTail = readMavkReportTail(context);
+            var indexedReport = com.example.winavf.diagnostics.DiagnosticReportBuilder.buildRuntimeReport(
+                    reportId,
+                    CompatibilityAudit.appVersion(context),
+                    appVersionCode(context),
+                    guest,
+                    graphicsProfile,
+                    vcpuCount,
+                    vmRamMb,
+                    operation,
+                    detail,
+                    exitSummary.detailLog().isEmpty() ? exitSummary.headline() : exitSummary.detailLog(),
+                    consoleTail,
+                    mavkTail,
+                    "",
+                    "",
+                    observedEvents,
+                    collectDeviceInfo(context));
+            sendDiagnosticReportWithAuth(identity, indexedReport);
+        } catch (Exception secondaryError) {
+            android.util.Log.w("UAVF-Report", "Indexed diagnostic_reports submission skipped", secondaryError);
+        }
+    }
+
+    static synchronized void sendDiagnosticReport(
+            Context context,
+            com.example.winavf.diagnostics.DiagnosticReportBuilder.RuntimeReport report) throws Exception {
+        Auth identity = authenticate(context);
+        sendDiagnosticReportWithAuth(identity, report);
+    }
+
+    private static void sendDiagnosticReportWithAuth(
+            Auth identity,
+            com.example.winavf.diagnostics.DiagnosticReportBuilder.RuntimeReport report) throws Exception {
+        JSONObject fields = diagnosticReportFields(report, identity.uid());
+        String path = "/diagnostic_reports/" + report.reportId();
+        JSONObject write = create(path, fields).put("updateTransforms", new JSONArray().put(
+                new JSONObject().put("fieldPath", "createdAt").put("setToServerValue", "REQUEST_TIME")));
+        post(FIRESTORE + ":commit", "application/json",
+                new JSONObject().put("writes", new JSONArray().put(write)).toString(), identity.token());
+    }
+
+    static synchronized void sendAvfSnapshot(
+            Context context,
+            com.example.winavf.diagnostics.DiagnosticReportBuilder.AvfSnapshotRecord snapshot) throws Exception {
+        Auth identity = authenticate(context);
+        JSONObject fields = avfSnapshotFields(snapshot, identity.uid());
+        String path = "/avf_snapshots/" + snapshot.snapshotId();
+        JSONObject write = create(path, fields).put("updateTransforms", new JSONArray().put(
+                new JSONObject().put("fieldPath", "createdAt").put("setToServerValue", "REQUEST_TIME")));
+        post(FIRESTORE + ":commit", "application/json",
+                new JSONObject().put("writes", new JSONArray().put(write)).toString(), identity.token());
+    }
+
+    static JSONObject diagnosticReportFields(
+            com.example.winavf.diagnostics.DiagnosticReportBuilder.RuntimeReport r, String uid) throws Exception {
+        var d = r.device();
+        return new JSONObject()
+                .put("schemaVersion", integer(com.example.winavf.diagnostics.DiagnosticReportBuilder.SCHEMA_VERSION))
+                .put("consent", new JSONObject().put("booleanValue", true))
+                .put("owner", value(uid))
+                .put("reportId", value(r.reportId()))
+                .put("appVersion", value(r.appVersion()))
+                .put("versionCode", integer(r.versionCode()))
+                .put("guestOs", value(r.guestOs()))
+                .put("graphicsProfile", value(r.graphicsProfile()))
+                .put("vcpuCount", integer(r.vcpuCount()))
+                .put("vmRamMb", integer(r.vmRamMb()))
+                .put("multicore", new JSONObject().put("booleanValue", r.multicore()))
+                .put("stage", value(r.stage()))
+                .put("errorCode", value(r.errorCode()))
+                .put("errorSignature", value(r.errorSignature()))
+                .put("deviceModel", value(d.deviceModel()))
+                .put("manufacturer", value(d.manufacturer()))
+                .put("soc", value(d.soc()))
+                .put("gpuRenderer", value(d.gpuRenderer()))
+                .put("androidApi", integer(d.androidApi()))
+                .put("totalRamGb", integer(d.totalRamGb()))
+                .put("exitReason", value(r.exitReason()))
+                .put("logTail", value(r.logTail()))
+                .put("logBytes", integer(r.logBytes()))
+                .put("logTruncated", new JSONObject().put("booleanValue", r.logTruncated()));
+    }
+
+    static JSONObject avfSnapshotFields(
+            com.example.winavf.diagnostics.DiagnosticReportBuilder.AvfSnapshotRecord s, String uid) throws Exception {
+        var d = s.device();
+        return new JSONObject()
+                .put("schemaVersion", integer(com.example.winavf.diagnostics.DiagnosticReportBuilder.SCHEMA_VERSION))
+                .put("consent", new JSONObject().put("booleanValue", true))
+                .put("owner", value(uid))
+                .put("snapshotId", value(s.snapshotId()))
+                .put("appVersion", value(s.appVersion()))
+                .put("versionCode", integer(s.versionCode()))
+                .put("guestOs", value(s.guestOs()))
+                .put("graphicsProfile", value(s.graphicsProfile()))
+                .put("vcpuCount", integer(s.vcpuCount()))
+                .put("vmRamMb", integer(s.vmRamMb()))
+                .put("avfPassed", new JSONObject().put("booleanValue", s.avfPassed()))
+                .put("status", value(s.status()))
+                .put("stage", value(s.stage()))
+                .put("errorCode", value(s.errorCode()))
+                .put("errorSignature", value(s.errorSignature()))
+                .put("deviceModel", value(d.deviceModel()))
+                .put("manufacturer", value(d.manufacturer()))
+                .put("soc", value(d.soc()))
+                .put("gpuRenderer", value(d.gpuRenderer()))
+                .put("androidApi", integer(d.androidApi()))
+                .put("totalRamGb", integer(d.totalRamGb()))
+                .put("avfModuleVersion", value(s.avfModuleVersion()))
+                .put("avfSnapshotHash", value(s.avfSnapshotHash()))
+                .put("logTail", value(s.logTail()))
+                .put("logBytes", integer(s.logBytes()))
+                .put("logTruncated", new JSONObject().put("booleanValue", s.logTruncated()));
+    }
+
+    static int appVersionCode(Context context) {
+        try {
+            var info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return (int) Math.max(1L, Math.min(Integer.MAX_VALUE, info.getLongVersionCode()));
+        } catch (Exception ignored) {
+            return 1;
+        }
+    }
+
+    static com.example.winavf.diagnostics.DiagnosticReportBuilder.DeviceInfo collectDeviceInfo(Context context) {
+        int totalRamGb = 0;
+        try {
+            var memory = new android.app.ActivityManager.MemoryInfo();
+            var am = context.getSystemService(android.app.ActivityManager.class);
+            if (am != null) {
+                am.getMemoryInfo(memory);
+                long gib = 1L << 30;
+                totalRamGb = (int) Math.max(0L, Math.min(512L, (memory.totalMem + gib - 1) / gib));
+            }
+        } catch (Throwable ignored) {}
+        String soc = ((android.os.Build.SOC_MANUFACTURER == null ? "" : android.os.Build.SOC_MANUFACTURER)
+                + " " + (android.os.Build.SOC_MODEL == null ? "" : android.os.Build.SOC_MODEL)).trim();
+        if (soc.isEmpty()) soc = android.os.Build.HARDWARE == null ? "unknown" : android.os.Build.HARDWARE;
+        String gpu = detectGpuRenderer();
+        return new com.example.winavf.diagnostics.DiagnosticReportBuilder.DeviceInfo(
+                android.os.Build.MODEL,
+                android.os.Build.MANUFACTURER,
+                soc,
+                gpu,
+                android.os.Build.VERSION.SDK_INT,
+                totalRamGb);
+    }
+
+    private static volatile String cachedGpuRenderer;
+
+    private static String detectGpuRenderer() {
+        if (cachedGpuRenderer != null) return cachedGpuRenderer;
+        String probe = MavkDisplayService.probeHostMavkReadiness();
+        if (probe != null && probe.contains("device=")) {
+            for (String part : probe.split("\\|")) {
+                if (part.startsWith("device=")) {
+                    String dev = part.substring("device=".length()).trim();
+                    if (!dev.isEmpty()) {
+                        cachedGpuRenderer = dev;
+                        return dev;
+                    }
+                }
+            }
+        }
+        return "unknown";
+    }
+
+    static String readMavkReportTail(Context context) {
+        File dir = context.getExternalFilesDir(null);
+        if (dir == null) dir = context.getFilesDir();
+        StringBuilder out = new StringBuilder();
+        String exitCode = readFileTail(new File(dir, "mavk-runtime-exit.txt"), 128);
+        if (!exitCode.isEmpty()) out.append("MAVK_EXIT=").append(exitCode.trim()).append('\n');
+        String reportTail = readFileTail(new File(dir, "mavk-runtime-report.txt"), 16384);
+        if (!reportTail.isEmpty()) out.append(reportTail);
+        return out.toString().trim();
+    }
+
+    static String readFileTail(File file, int maxBytes) {
+        if (file == null || !file.isFile() || file.length() <= 0) return "";
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long len = raf.length();
+            int toRead = (int) Math.min(len, maxBytes);
+            raf.seek(len - toRead);
+            byte[] buf = new byte[toRead];
+            raf.readFully(buf);
+            return new String(buf, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 
     private static String incidentKind(String message) {

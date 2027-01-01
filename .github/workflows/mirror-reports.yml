@@ -1,21 +1,34 @@
-name: Mirror compatibility reports
+name: Firebase diagnostics & report mirror
 
-# Copies compatibility reports into a short, console-friendly path.
-# The repository is public, so standard GitHub-hosted runners are free and no
-# payment method is required.
+# Validates firestore.indexes.json, mirrors legacy v2 compatibility reports
+# into the short console path, and builds an aggregated diagnostic summary
+# artifact via tools/diagnostics/fetch_version_report.py.
 #
-# Secret required: FIREBASE_SERVICE_ACCOUNT
-#   Firebase Console -> Project settings -> Service accounts -> Generate new
-#   private key. Paste the whole JSON file as the secret value.
+# Required GitHub Actions Repository Secret:
+#   Name:  FIREBASE_SERVICE_ACCOUNT
+#   Value: Full JSON key from Firebase Console -> Project settings ->
+#          Service accounts -> Generate new private key (project: u-avf-7481c).
 
 on:
   schedule:
-    # Runs every 15 minutes. GitHub may delay scheduled runs under load.
-    - cron: '*/15 * * * *'
+    # Every 6 hours (gentle on Firebase Spark free-tier daily read quota).
+    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Report what would be written, write nothing
+        description: Mirror dry-run (report what would be written, write nothing)
+        type: boolean
+        default: false
+      app_version:
+        description: Filter diagnostic summary by exact appVersion (empty = all)
+        type: string
+        default: ''
+      days:
+        description: Days lookback for diagnostic summary (default 30)
+        type: string
+        default: '30'
+      require_secret:
+        description: Fail if FIREBASE_SERVICE_ACCOUNT secret is not configured
         type: boolean
         default: false
 
@@ -23,11 +36,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: mirror-compatibility-reports
+  group: firebase-diagnostics-mirror
   cancel-in-progress: false
 
 jobs:
-  mirror:
+  diagnostics:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -37,23 +50,76 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Validate firestore.indexes.json
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("firestore.indexes.json").read_text(encoding="utf-8"))
+          groups = {idx["collectionGroup"] for idx in data.get("indexes", [])}
+          assert "diagnostic_reports" in groups and "avf_snapshots" in groups, groups
+          print(f"Validated {len(data['indexes'])} composite indexes for {sorted(groups)}")
+          PY
+
+      - name: Check FIREBASE_SERVICE_ACCOUNT secret
+        id: check_secret
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          REQUIRE_SECRET: ${{ inputs.require_secret }}
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "::warning::FIREBASE_SERVICE_ACCOUNT secret is not configured. Add it in GitHub Repo Settings -> Secrets and variables -> Actions -> New repository secret (name: FIREBASE_SERVICE_ACCOUNT, value: Firebase Service Account JSON key)."
+            {
+              echo "### Firebase sync skipped"
+              echo "Secret \`FIREBASE_SERVICE_ACCOUNT\` is not set in GitHub Actions Secrets."
+              echo "Generate a Service Account JSON key in Firebase Console (\`u-avf-7481c\`) and add it as repository secret \`FIREBASE_SERVICE_ACCOUNT\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            if [ "$REQUIRE_SECRET" = "true" ]; then
+              exit 1
+            fi
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install the Firestore client
+        if: steps.check_secret.outputs.configured == 'true'
         run: pip install --disable-pip-version-check 'google-cloud-firestore==2.20.2'
 
-      - name: Mirror reports
+      - name: Mirror legacy reports and build version summary
+        if: steps.check_secret.outputs.configured == 'true'
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           DRY_RUN: ${{ inputs.dry_run }}
+          APP_VERSION: ${{ inputs.app_version }}
+          DAYS: ${{ inputs.days }}
         run: |
-          if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
-            echo "FIREBASE_SERVICE_ACCOUNT secret is missing" >&2
-            exit 1
-          fi
           printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/service-account.json"
           export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/service-account.json"
+
           flag=""
           if [ "$DRY_RUN" = "true" ]; then flag="--dry-run"; fi
           python backend/firebase/mirror-reports.py $flag
+
+          report_args=(--days "${DAYS:-30}" --output-root scratch/diag_reports)
+          if [ -n "$APP_VERSION" ]; then
+            report_args+=(--version "$APP_VERSION")
+          fi
+          python tools/diagnostics/fetch_version_report.py "${report_args[@]}"
+
+          summary_file=$(find scratch/diag_reports -maxdepth 2 -name SUMMARY.md | head -n 1)
+          if [ -n "$summary_file" ] && [ -f "$summary_file" ]; then
+            cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload diagnostic report artifact
+        if: steps.check_secret.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openavf-diagnostic-report
+          path: scratch/diag_reports/
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Remove the credential
         if: always()

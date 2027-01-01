@@ -187,6 +187,11 @@ final class CompatibilitySession {
             var fields = reportFields(result, group);
             if (!sharing()) return;
             message = CompatibilityUpload.send(activity.getApplicationContext(), true, result.id(), group, fields);
+            try {
+                uploadIndexedAvfSnapshot(result);
+            } catch (Exception snapshotError) {
+                Log.w("UAVF-Compat", "Indexed avf_snapshots submission skipped", snapshotError);
+            }
         } catch (Exception error) {
             message = "Could not send the compatibility report";
             Log.w("UAVF-Compat", "Compatibility submission failed", error);
@@ -294,6 +299,63 @@ final class CompatibilitySession {
                 "\\bandroid\\.system\\.(?:virtualmachine|virtualizationservice)\\.[A-Za-z][A-Za-z0-9$]{0,64}\\.[A-Za-z][A-Za-z0-9]{0,46}\\b")
                 .matcher(detail);
         if (operation.find()) context.put("apiOperation", CompatibilityUpload.value(operation.group()));
+    }
+
+    private void uploadIndexedAvfSnapshot(CompatibilityAudit.Result result) throws Exception {
+        String firstStage = "";
+        String firstCode = "";
+        var sections = new java.util.LinkedHashMap<String, String>();
+        var stageLines = new StringBuilder();
+        for (var entry : new java.util.TreeMap<>(result.diagnostics().results()).entrySet()) {
+            String stageName = entry.getKey().name().toLowerCase(java.util.Locale.ROOT);
+            var detail = entry.getValue();
+            if (detail.status() != com.example.winavf.diagnostics.DiagnosticRun.Status.NOT_TESTED) {
+                stageLines.append(stageName).append('=').append(detail.status().name())
+                        .append(" code=").append(detail.code());
+                if (!detail.detail().isEmpty()) stageLines.append(" detail=").append(detail.detail());
+                stageLines.append('\n');
+            }
+            if (firstStage.isEmpty()
+                    && detail.status() != com.example.winavf.diagnostics.DiagnosticRun.Status.PASS
+                    && detail.status() != com.example.winavf.diagnostics.DiagnosticRun.Status.NOT_TESTED) {
+                firstStage = stageName;
+                firstCode = detail.code();
+            }
+        }
+        if (stageLines.length() > 0) sections.put("avf_stages", stageLines.toString());
+        var snap = result.snapshot();
+        if (!snap.optionalGaps().isEmpty()) {
+            sections.put("optional_api_gaps", String.join("\n", snap.optionalGaps()));
+        }
+        var apiFail = result.apiFailure();
+        if (apiFail != null) {
+            sections.put("avf_api_failure", apiFail.getMessage());
+        }
+        var profile = result.profile();
+        int vcpuCount = profile.recommendedTopology().contains("MATCH_HOST")
+                ? Runtime.getRuntime().availableProcessors()
+                : (profile.recommendedTopology().isEmpty() ? 0 : 1);
+        int vmRamMb = (int) Math.max(0L, Math.min(131072L,
+                (result.guestMemoryBytes() > 0 ? result.guestMemoryBytes() : result.requestedMemoryBytes()) >> 20));
+        String snapshotId = CompatibilityReportSchema.testId(result.diagnostics().timestamp());
+        String snapHash = snap.text().length() <= 131072 ? CompatibilityReportSchema.sha256(snap.text()) : "";
+        var record = com.example.winavf.diagnostics.DiagnosticReportBuilder.buildAvfSnapshot(
+                snapshotId,
+                bounded(appVersion.get(), 64),
+                CompatibilityUpload.appVersionCode(activity.getApplicationContext()),
+                "none",
+                profile.recommendedRenderer().isEmpty() ? "unknown" : profile.recommendedRenderer(),
+                vcpuCount,
+                vmRamMb,
+                result.status() == CompatibilityStatus.COMPATIBLE,
+                result.status().name(),
+                firstStage,
+                firstCode,
+                CompatibilityUpload.collectDeviceInfo(activity.getApplicationContext()),
+                bounded(snap.moduleVersion(), 96),
+                snapHash,
+                sections);
+        CompatibilityUpload.sendAvfSnapshot(activity.getApplicationContext(), record);
     }
 
     private static String bounded(String value, int length) {

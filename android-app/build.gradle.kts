@@ -27,6 +27,11 @@ android {
             applicationIdSuffix = ".releaseqa"
             versionNameSuffix = "-compose"
         }
+        create("remote") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".remote"
+            versionNameSuffix = "-remote"
+        }
     }
 
     buildFeatures {

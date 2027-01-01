@@ -143,6 +143,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       if (savedState == null) {
          ThermalProbe.runAsync(this);
          var app = this.getApplicationContext();
+         var prefs = this.getPreferences(0);
+         boolean lastWin = this.selectedProfile == LaunchProfile.WINDOWS;
+         int lastRamMb = lastWin ? 4096 : Math.max(2, Math.min(6, prefs.getInt("linux_ram_gib", 4))) * 1024;
+         int lastCpu = lastWin ? Runtime.getRuntime().availableProcessors()
+               : (prefs.getBoolean("linux_one_cpu", false) ? 1 : Runtime.getRuntime().availableProcessors());
+         String lastGfx = lastWin ? "mavk" : prefs.getString(GraphicsProfile.PREFERENCE, "llvmpipe");
+         ProcessExitMonitor.checkPreviousExitAsync(app, this.compatibility.sharing(),
+               lastWin ? "windows" : "ubuntu", lastGfx, lastCpu, lastRamMb, this.diagnostics);
          new Thread(() -> {
             try {
                WindowsSetupDisk.removeInterruptedPreparation(app);
@@ -215,11 +223,24 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       if (RuntimeTransition.isStorageFailure(detail)) return;
       Context app = getApplicationContext();
       String reportId = CompatibilityReportSchema.testId(java.time.Instant.now());
+      var prefs = this.getPreferences(0);
+      String graphicsProfile = windows
+            ? "mavk"
+            : (prefs.getBoolean("linux_current_boot_mavk", false) ? "mavk"
+               : prefs.getString(GraphicsProfile.PREFERENCE, "llvmpipe"));
+      int vcpuCount = windows
+            ? Runtime.getRuntime().availableProcessors()
+            : (prefs.getBoolean("linux_one_cpu", false) ? 1 : Runtime.getRuntime().availableProcessors());
+      int vmRamMb = windows
+            ? 4096
+            : Math.max(2, Math.min(6, prefs.getInt("linux_ram_gib", 4))) * 1024;
+      java.util.Set<String> observedEvents = new java.util.LinkedHashSet<>(this.transition.events().keySet());
       new Thread(() -> {
          String result;
          try {
+            String consoleTail = readLatestGuestConsoleTail(app, windows);
             CompatibilityUpload.sendRuntimeIncident(app, reportId, windows ? "WINDOWS" : "UBUNTU",
-                  operation.name(), detail);
+                  operation.name(), detail, graphicsProfile, vcpuCount, vmRamMb, observedEvents, consoleTail);
             result = "Отчёт об ошибке отправлен";
          } catch (Exception failure) {
             android.util.Log.w("UAVF-Report", "Runtime incident submission failed", failure);
@@ -228,6 +249,22 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
          String message = result;
          uiHandler.post(() -> MainActivity.this.show(message));
       }, "U-AVF-runtime-report").start();
+   }
+
+   private static String readLatestGuestConsoleTail(Context app, boolean windows) {
+      File dir = app.getExternalFilesDir(null);
+      if (dir == null) dir = app.getFilesDir();
+      String[] candidates = windows
+            ? new String[]{"windows-setup-uart.log", "windows-installed-uart.log", "serial.log"}
+            : new String[]{"ubuntu-persistent-console.log", "ubuntu-live-console.log", "serial.log"};
+      File newest = null;
+      for (String name : candidates) {
+         File f = new File(dir, name);
+         if (f.isFile() && f.length() > 0 && (newest == null || f.lastModified() > newest.lastModified())) {
+            newest = f;
+         }
+      }
+      return CompatibilityUpload.readFileTail(newest, 24576);
    }
    private UbuntuGuestServices createUbuntuGuestServices() {
       return new UbuntuGuestServices(this, lifecycle, transition, new UbuntuGuestServices.Host() {

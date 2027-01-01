@@ -96,12 +96,14 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         parent.addView(view, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         composeView = view
         instance = this
+        ShizukuAvfGranter.registerBinderListeners { refresh() }
         refresh()
         handler.postDelayed(ticker, 450)
     }
 
     fun detach() {
         handler.removeCallbacks(ticker)
+        ShizukuAvfGranter.unregisterBinderListeners()
         if (instance === this) instance = null
         composeView = null
     }
@@ -871,9 +873,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     }
 
     override fun copyAdbPermissions() {
-        val pkg = activity.packageName
-        val cmds = "adb shell pm grant $pkg android.permission.MANAGE_VIRTUAL_MACHINE\n" +
-            "adb shell pm grant $pkg android.permission.USE_CUSTOM_VIRTUAL_MACHINE"
+        val cmds = ShizukuAvfGranter.adbGrantCommands(activity.packageName)
         try {
             val cm = activity.getSystemService(ClipboardManager::class.java)
             cm.setPrimaryClip(ClipData.newPlainText("OpenAVF ADB permissions", cmds))

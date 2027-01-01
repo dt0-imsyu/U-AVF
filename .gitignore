@@ -16,10 +16,15 @@
 out/
 Build/
 build-logs/
+scratch/
 **/__pycache__/
 *.pyc
 firestore-debug.log
 .VSCodeCounter/
+.firebase/
+*service-account*.json
+*firebase-adminsdk*.json
+*-credentials.json
 
 android-app/build/
 android-app/.gradle/

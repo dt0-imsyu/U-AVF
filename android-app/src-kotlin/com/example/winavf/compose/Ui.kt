@@ -548,3 +548,14 @@ internal fun PixelProgress(fraction: Float, active: Color, track: Color) {
         }
     }
 }
+
+internal fun formatBytes(bytes: Long): String {
+    val units = arrayOf("B", "KiB", "MiB", "GiB", "TiB")
+    var value = bytes.coerceAtLeast(0L).toDouble()
+    var unit = 0
+    while (value >= 1024.0 && unit < units.lastIndex) {
+        value /= 1024.0
+        unit++
+    }
+    return if (unit == 0) "${value.toLong()} B" else String.format(java.util.Locale.ROOT, "%.1f %s", value, units[unit])
+}
