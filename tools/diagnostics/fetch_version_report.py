@@ -292,6 +292,10 @@ def fetch_from_firestore(
         snapshots = [normalize_doc(d, "snapshot") for d in fetch_via_rest(project, "avf_snapshots", bearer)]
         if include_legacy_v3:
             seen_snap_ids = {s["docId"] for s in snapshots}
+            seen_snap_stamps = {
+                (s["manufacturer"].lower(), s["deviceModel"].lower(), s["docId"][:23])
+                for s in snapshots if len(s["docId"]) >= 23
+            }
             for raw in fetch_collection_group_via_rest(project, "runs", bearer):
                 path = raw.get("_path", "")
                 if "/documents/manufacturers/" not in path:
@@ -300,9 +304,11 @@ def fetch_from_firestore(
                 raw.setdefault("manufacturer", mfr)
                 raw.setdefault("model", mdl)
                 doc = normalize_doc(raw, "snapshot")
-                if doc["docId"] not in seen_snap_ids:
+                stamp_key = (doc["manufacturer"].lower(), doc["deviceModel"].lower(), doc["docId"][:23])
+                if doc["docId"] not in seen_snap_ids and stamp_key not in seen_snap_stamps:
                     snapshots.append(doc)
                     seen_snap_ids.add(doc["docId"])
+                    seen_snap_stamps.add(stamp_key)
             seen_rep_ids = {r["docId"] for r in reports}
             for raw in fetch_collection_group_via_rest(project, "errors", bearer):
                 path = raw.get("_path", "")
@@ -354,6 +360,10 @@ def fetch_from_firestore(
     if include_legacy_v3:
         # Also collect legacy v3/1.2.7 runs and runtime errors under manufacturers/...
         seen_snap_ids = {s["docId"] for s in snapshots}
+        seen_snap_stamps = {
+            (s["manufacturer"].lower(), s["deviceModel"].lower(), s["docId"][:23])
+            for s in snapshots if len(s["docId"]) >= 23
+        }
         try:
             for snap in client.collection_group("runs").stream():
                 path = snap.reference.path
@@ -370,8 +380,13 @@ def fetch_from_firestore(
                 data.setdefault("model", mdl)
                 data["_docId"] = doc_id
                 data["_path"] = path
-                snapshots.append(normalize_doc(data, "snapshot"))
+                norm = normalize_doc(data, "snapshot")
+                stamp_key = (norm["manufacturer"].lower(), norm["deviceModel"].lower(), norm["docId"][:23])
+                if stamp_key in seen_snap_stamps:
+                    continue
+                snapshots.append(norm)
                 seen_snap_ids.add(doc_id)
+                seen_snap_stamps.add(stamp_key)
         except Exception as err:
             print(f"WARN: skipped legacy v3 runs scan: {err}", file=sys.stderr)
 
@@ -424,7 +439,10 @@ def slugify(text: str) -> str:
 
 
 def device_key(doc: dict[str, Any]) -> str:
-    return f"{doc['manufacturer']} {doc['deviceModel']} ({doc['soc']}, API {doc['androidApi']})"
+    mfr = doc["manufacturer"].strip().lower()
+    mdl = doc["deviceModel"].strip().upper()
+    soc = doc["soc"].strip()
+    return f"{mfr} {mdl} ({soc}, API {doc['androidApi']})"
 
 
 def pick_representative_samples(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
