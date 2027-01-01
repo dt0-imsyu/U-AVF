@@ -92,7 +92,7 @@ def decode_rest_document(doc: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def load_firebase_cli_token() -> str:
+def load_firebase_cli_token(refresh_if_expired: bool = True) -> str:
     """Read cached OAuth access token from `firebase login` configstore if present."""
     candidates = [
         Path.home() / ".config" / "configstore" / "firebase-tools.json",
@@ -105,7 +105,16 @@ def load_firebase_cli_token() -> str:
             continue
         try:
             cfg = json.loads(path.read_text(encoding="utf-8"))
-            tok = cfg.get("tokens", {}).get("access_token", "")
+            tokens = cfg.get("tokens", {})
+            tok = tokens.get("access_token", "")
+            expires_at = tokens.get("expires_at", 0)
+            now_ms = dt.datetime.now(tz=dt.timezone.utc).timestamp() * 1000
+            if refresh_if_expired and expires_at and now_ms >= (expires_at - 60_000):
+                import shutil, subprocess
+                fb = shutil.which("firebase.cmd") or shutil.which("firebase")
+                if fb:
+                    subprocess.run([fb, "projects:list"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                    return load_firebase_cli_token(refresh_if_expired=False)
             if isinstance(tok, str) and tok.strip():
                 return tok.strip()
         except Exception:

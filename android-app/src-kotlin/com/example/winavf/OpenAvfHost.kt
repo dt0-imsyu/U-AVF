@@ -575,7 +575,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         )
         // Extract real GPU name if MaliBridge native probe reported gpu=<name> or device=<name>
         val mbRaw = results.getOrNull(24).orEmpty()
-        val gpuName = Regex("(?:gpu|device)=([^|·\\n]+)").find(mbRaw)?.groupValues?.getOrNull(1)?.trim()?.take(22)
+        val gpuName = Regex("(?:gpu|device)=([^|·\\n]+)").find(mbRaw)?.groupValues?.getOrNull(1)?.trim()
         val ubuntu = when (rd.ubuntuVerdict()) {
             "ready_multicore" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready"], "pass")
             "ready_single_cpu" -> ReadinessItem(s["rd_ubuntu"], s["rd_ready_1cpu"], "warn")

@@ -126,6 +126,8 @@ final class CompatibilitySession {
     private void runProbe(boolean shareRun) {
         try {
             var result = new CompatibilityAudit(activity, preferences, hasPermissions).run(this::progress);
+            Log.i("UAVF-Compat", "Audit done status=" + result.status()
+                    + " perm=" + result.permissionGranted() + " share=" + shareRun + "/" + sharing());
             if (result.permissionGranted() && shareRun && sharing()) {
                 new Thread(() -> upload(result), "U-AVF-compatibility-upload").start();
             }

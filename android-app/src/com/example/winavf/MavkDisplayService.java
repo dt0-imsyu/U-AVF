@@ -33,13 +33,21 @@ public final class MavkDisplayService extends Service {
     private static native String probeHostVulkan();
     private static native void stopNative();
 
+    private static volatile String cachedHostProbe;
+
     static String probeHostMavkReadiness() {
-        try {
-            System.loadLibrary("mavk_runtime_probe");
-            String result = probeHostVulkan();
-            return result != null ? result : "UNSUPPORTED|reason=null_probe";
-        } catch (Throwable error) {
-            return "UNSUPPORTED|reason=" + error.getClass().getSimpleName();
+        String cached = cachedHostProbe;
+        if (cached != null) return cached;
+        synchronized (MavkDisplayService.class) {
+            if (cachedHostProbe != null) return cachedHostProbe;
+            try {
+                System.loadLibrary("mavk_runtime_probe");
+                String result = probeHostVulkan();
+                cachedHostProbe = result != null ? result : "UNSUPPORTED|reason=null_probe";
+            } catch (Throwable error) {
+                cachedHostProbe = "UNSUPPORTED|reason=" + error.getClass().getSimpleName();
+            }
+            return cachedHostProbe;
         }
     }
     private static native boolean hasPresented();
