@@ -646,6 +646,7 @@ JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_readInstalledBcd
 JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsSetupDisk_renameNew(
         JNIEnv *env, jclass clazz, jstring from, jstring to) {
     (void)clazz;
+    if (!from || !to) return EINVAL;
     const char *source = (*env)->GetStringUTFChars(env, from, NULL);
     if (!source) return ENOMEM;
     const char *destination = (*env)->GetStringUTFChars(env, to, NULL);

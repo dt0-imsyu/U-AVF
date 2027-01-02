@@ -20,10 +20,17 @@ import java.util.Map;
 final class WindowsKdKernelResolver {
     private static final int READ_BLOCK_BYTES = 2048;
     private static final int MAX_HEADER_BYTES = 4096;
-    private static final int CAVE_BYTES = 320;
+    static final int CAVE_BYTES = 320;
     private static final int CNTV_CAVE_OFFSET = 0x00;
     private static final int CAM_CAVE_OFFSET = 0x20;
     private static final int PMCC_CAVE_OFFSET = 0x40;
+    private static final int SMALL_CAVES_BYTES = 64; // CNTV (24B) + CAM (16B) aligned to 64B
+    private static final int PMCC_CAVE_BYTES = 256;  // PMCC thunk (244B) aligned to 256B
+    private static final int IMAGE_SCN_MEM_EXECUTE = 0x20000000;
+    private static final int IMAGE_SCN_MEM_DISCARDABLE = 0x02000000;
+    private static final int ARM64_BRANCH_LIMIT = 0x0700_0000; // < 128 MiB b/bl range
+
+    record CaveLayout(int cntvCave, int camCave, int pmccCave) {}
 
     // Exact 244-byte EL0 PMCC trap adapter template; words at +0x48 (bl userRead32)
     // and +0xf0 (b syncHandler+4) are relocated dynamically for each kernel build.
@@ -87,14 +94,13 @@ final class WindowsKdKernelResolver {
         }
         Section text = requireSection(sections, ".text");
 
-        // Zero-fill cave beyond raw .text bytes inside the last executable page of .text.
-        int caveBase = (text.mappedEnd() + 15) & ~15;
-        if (caveBase + CAVE_BYTES > text.pageAlignedEnd()) {
-            throw new IOException("Insufficient zero tail in Windows kernel .text for runtime adapters");
-        }
-        int cntvCave = caveBase + CNTV_CAVE_OFFSET;
-        int camCave = caveBase + CAM_CAVE_OFFSET;
-        int pmccCave = caveBase + PMCC_CAVE_OFFSET;
+        // Locate zero-fill caves in .text tail, or fall back to other executable non-discardable
+        // PE section tails (contiguous 320B or split 64B + 256B) when .text tail < 320B.
+        CaveLayout caves = allocateCodeCaves(sections.values(), text, reader);
+        int caveBase = caves.cntvCave();
+        int cntvCave = caves.cntvCave();
+        int camCave = caves.camCave();
+        int pmccCave = caves.pmccCave();
 
         var exports = new ExportTable(reader, exportRva, imageSize);
         int halGetBusData = exports.require("HalGetBusDataByOffset");
@@ -179,6 +185,83 @@ final class WindowsKdKernelResolver {
                 patches.toArray(new WindowsKdBootProfile.Patch[0]),
                 smpPlan,
                 summary);
+    }
+
+    /**
+     * Allocates executable zero-padded code caves for CNTV (24B), CAM (16B), and PMCC (244B).
+     * Prefers the `.text` page tail when it has >= 320 bytes; otherwise falls back to another
+     * non-discardable executable section's page tail (or splits 64B + 256B across two sections).
+     */
+    static CaveLayout allocateCodeCaves(java.util.Collection<Section> allSections, Section text, Reader reader)
+            throws IOException {
+        List<Section> candidates = new ArrayList<>();
+        candidates.add(text);
+        List<Section> others = new ArrayList<>();
+        for (Section s : allSections) {
+            if (s == text || ".text".equals(s.name()) || "INIT".equals(s.name())) continue;
+            if ((s.characteristics() & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+            if ((s.characteristics() & IMAGE_SCN_MEM_DISCARDABLE) != 0) continue;
+            if (Math.abs((long) s.va() - (long) text.va()) >= ARM64_BRANCH_LIMIT) continue;
+            others.add(s);
+        }
+        // Prefer permanently resident non-paged executable sections first (e.g. KVASCODE, POOLCODE, PAGELK)
+        others.sort((a, b) -> {
+            int pa = sectionPriority(a.name());
+            int pb = sectionPriority(b.name());
+            return pa != pb ? Integer.compare(pa, pb) : Integer.compare(a.va(), b.va());
+        });
+        candidates.addAll(others);
+
+        // Pass 1: single contiguous 320-byte cave in .text or any fallback executable section tail.
+        for (Section s : candidates) {
+            int start = (s.mappedEnd() + 15) & ~15;
+            if (start + CAVE_BYTES <= s.pageAlignedEnd() && isZeroCave(reader, start, CAVE_BYTES)) {
+                return new CaveLayout(start + CNTV_CAVE_OFFSET, start + CAM_CAVE_OFFSET, start + PMCC_CAVE_OFFSET);
+            }
+        }
+
+        // Pass 2: split small caves (CNTV + CAM = 64B) and PMCC cave (256B) across two section tails.
+        int smallBase = -1;
+        Section smallOwner = null;
+        int pmccBase = -1;
+        for (Section s : candidates) {
+            int start = (s.mappedEnd() + 15) & ~15;
+            int avail = s.pageAlignedEnd() - start;
+            if (pmccBase == -1 && avail >= PMCC_CAVE_BYTES && isZeroCave(reader, start, PMCC_CAVE_BYTES)) {
+                pmccBase = start;
+                if (smallBase == -1 && avail >= PMCC_CAVE_BYTES + SMALL_CAVES_BYTES
+                        && isZeroCave(reader, start + PMCC_CAVE_BYTES, SMALL_CAVES_BYTES)) {
+                    smallBase = start + PMCC_CAVE_BYTES;
+                    smallOwner = s;
+                }
+                continue;
+            }
+            if (smallBase == -1 && avail >= SMALL_CAVES_BYTES && isZeroCave(reader, start, SMALL_CAVES_BYTES)) {
+                smallBase = start;
+                smallOwner = s;
+            }
+        }
+        if (smallBase != -1 && pmccBase != -1 && smallOwner != null) {
+            return new CaveLayout(smallBase + CNTV_CAVE_OFFSET, smallBase + CAM_CAVE_OFFSET, pmccBase);
+        }
+        throw new IOException("Insufficient zero tail in Windows kernel executable sections for runtime adapters");
+    }
+
+    private static int sectionPriority(String name) {
+        if ("KVASCODE".equals(name)) return 0;
+        if ("POOLCODE".equals(name)) return 1;
+        if ("PAGELK".equals(name)) return 2;
+        if ("PAGEKD".equals(name)) return 3;
+        return 10;
+    }
+
+    private static boolean isZeroCave(Reader reader, int rva, int length) throws IOException {
+        if (reader == null) return true;
+        byte[] data = reader.read(rva, length);
+        for (byte b : data) {
+            if (b != 0) return false;
+        }
+        return true;
     }
 
     private record CamSites(int accessFn, int boundRva, int adrpRva, int adrpInsn, int adrpReg,

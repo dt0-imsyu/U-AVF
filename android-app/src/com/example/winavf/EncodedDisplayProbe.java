@@ -21,7 +21,9 @@ import java.io.FileOutputStream;
 import java.io.PrintWriter;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Isolated UVF1/4055 proof. Never changes the normal WAVF receiver/VM disk. */
@@ -47,14 +49,64 @@ final class EncodedDisplayProbe {
         acceptNativeWindowsMode = true;
         windowsDisplayHandoff = handoff;
     }
+    static final int MAX_PENDING_ARRIVALS = 120;
+    private static final long MAX_ARRIVAL_AGE_NS = 5_000_000_000L;
+
+    /**
+     * Bounded FIFO/age-evicting PTS arrival map so decoders that normalize or drop
+     * presentation timestamps (Qualcomm/Exynos/SW) never trip a hard pending-frame crash.
+     */
+    static final class ArrivalTracker {
+        private final LinkedHashMap<Long, Long> map = new LinkedHashMap<>(128, 0.75f, false);
+        private final int maxEntries;
+        private final long maxAgeNs;
+
+        ArrivalTracker() {
+            this(MAX_PENDING_ARRIVALS, MAX_ARRIVAL_AGE_NS);
+        }
+
+        ArrivalTracker(int maxEntries, long maxAgeNs) {
+            this.maxEntries = maxEntries;
+            this.maxAgeNs = maxAgeNs;
+        }
+
+        synchronized void record(long pts, long nowNs) {
+            map.remove(pts);
+            Iterator<Map.Entry<Long, Long>> it = map.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Long, Long> entry = it.next();
+                if (map.size() >= maxEntries || (nowNs - entry.getValue()) > maxAgeNs) {
+                    it.remove();
+                } else {
+                    break;
+                }
+            }
+            map.put(pts, nowNs);
+        }
+
+        synchronized Long remove(long pts) {
+            return map.remove(pts);
+        }
+
+        synchronized int size() {
+            return map.size();
+        }
+
+        synchronized void clear() {
+            map.clear();
+        }
+    }
+
     private final java.util.concurrent.CountDownLatch surfaceSized=new java.util.concurrent.CountDownLatch(1);
     private volatile boolean sizingSurface;
     private Runnable onStreamGeometry;
-    private final ConcurrentHashMap<Long, Long> arrival = new ConcurrentHashMap<>();
+    private final ArrivalTracker arrival = new ArrivalTracker();
+    private final Object codecLock = new Object();
     private volatile boolean stopping;
     private volatile ParcelFileDescriptor fd;
     private volatile MediaCodec codec;
     private Dialog dialog;
+    private volatile Thread receiveThread;
     private Thread outputThread;
     private PrintWriter report;
     private long lastTime, lastReceived, lastDecoded, lastRendered, lastBytes;
@@ -301,6 +353,7 @@ final class EncodedDisplayProbe {
     };
 
     private void receive(SurfaceHolder holder) {
+        receiveThread = Thread.currentThread();
         captureGeneration=0;
         windowsRotationGeneration=0;
         try {
@@ -367,8 +420,11 @@ final class EncodedDisplayProbe {
                         continue;
                     }
                     if(type==4 && length==0) {
+                        ParcelFileDescriptor currentFd = fd;
+                        if (currentFd == null) throw new java.io.EOFException("Display socket closed");
+                        ParcelFileDescriptor dupOut = ParcelFileDescriptor.dup(currentFd.getFileDescriptor());
                         try {
-                            FileOutputStream output=new FileOutputStream(fd.getFileDescriptor());
+                            FileOutputStream output = new ParcelFileDescriptor.AutoCloseOutputStream(dupOut);
                             negotiatedSize=embedded && generation==-1 && h.getInt(36)==SIZE_EXTENSION;
                             ByteBuffer response=ByteBuffer.allocate(negotiatedSize?16:8).order(ByteOrder.LITTLE_ENDIAN);
                             response.putLong(System.nanoTime());
@@ -378,8 +434,11 @@ final class EncodedDisplayProbe {
                             captureGeneration=embedded && acceptNativeWindowsMode
                                     && h.getInt(36)==0x31424841 ? gen : 0;
                             if(embedded) inputReady.accept(output);
+                            else output.close();
+                        } catch(java.io.IOException e) {
+                            try { dupOut.close(); } catch (Exception ignored) {}
+                            throw e;
                         }
-                        catch(java.io.IOException e) { throw e; }
                         continue;
                     }
                     if(type==5 && length==16) {
@@ -419,8 +478,9 @@ final class EncodedDisplayProbe {
                             rendered.incrementAndGet();
                             if (acceptNativeWindowsMode) {
                                 // Winlogon can legitimately render a black frame before responding to input.
-                                // Require a callback for an actual access unit from this surface and decoder.
-                                if (c == codec && at != null) markFirstDesktopFrame();
+                                // Trigger first-frame readiness on any frame rendered by the active codec,
+                                // even when vendor/SW decoders normalize presentationTimeUs.
+                                if (c == codec && !stopping) markFirstDesktopFrame();
                             } else {
                                 validateFirstDesktopFrame();
                             }
@@ -443,17 +503,20 @@ final class EncodedDisplayProbe {
                     }
                     long deadline=SystemClock.elapsedRealtime()+2000;
                     int index;
-                    do {
-                        if(stopping || SystemClock.elapsedRealtime()>deadline) throw new IllegalStateException("Decoder input backpressure exceeded 2 seconds");
-                        index=codec.dequeueInputBuffer(10000);
-                    } while(index<0);
-                    ByteBuffer target=codec.getInputBuffer(index);
-                    if(target==null || target.capacity()<length) throw new IllegalArgumentException("AU exceeds codec input");
-                    target.clear(); target.put(payload);
-                    if(arrival.size()>120) throw new IllegalStateException("Decoder pending frames exceeded bound");
-                    // Codec callback nanoTime uses System.nanoTime, not BOOTTIME.
-                    arrival.put(pts,System.nanoTime());
-                    codec.queueInputBuffer(index,0,length,pts,0);
+                    synchronized (codecLock) {
+                        MediaCodec activeCodec = codec;
+                        if (stopping || activeCodec == null) break;
+                        do {
+                            if(stopping || SystemClock.elapsedRealtime()>deadline) throw new IllegalStateException("Decoder input backpressure exceeded 2 seconds");
+                            index=activeCodec.dequeueInputBuffer(10000);
+                        } while(index<0);
+                        ByteBuffer target=activeCodec.getInputBuffer(index);
+                        if(target==null || target.capacity()<length) throw new IllegalArgumentException("AU exceeds codec input");
+                        target.clear(); target.put(payload);
+                        // Codec callback nanoTime uses System.nanoTime, not BOOTTIME.
+                        arrival.record(pts, System.nanoTime());
+                        activeCodec.queueInputBuffer(index,0,length,pts,0);
+                    }
                     received.incrementAndGet(); bytes.addAndGet(length);
                     if(inWindow(System.nanoTime())) windowReceived.incrementAndGet();
                 }
@@ -470,6 +533,7 @@ final class EncodedDisplayProbe {
                 main.post(() -> com.example.winavf.compose.EncodedProbeOverlayState.INSTANCE.setStatus("Encoded probe ended: " + e));
             }
         } finally {
+            receiveThread = null;
             stop();
         }
     }
@@ -504,14 +568,20 @@ final class EncodedDisplayProbe {
             try { android.system.Os.shutdown(fd.getFileDescriptor(),android.system.OsConstants.SHUT_RDWR); } catch(Exception ignored) {}
             try { fd.close(); } catch(Exception ignored) {} fd=null;
         }
-        // Codec is torn down only after its output worker has exited.
+        // Codec is torn down only after both receive and output workers have exited.
         MediaCodec current=codec;
+        Thread rxThread=receiveThread;
+        Thread outThread=outputThread;
         if(current!=null) {
             codec=null;
             new Thread(()-> {
-                try { if(outputThread!=null) outputThread.join(1500); } catch(InterruptedException ignored) { Thread.currentThread().interrupt(); }
-                try { current.stop(); } catch(Exception ignored) {}
-                current.release();
+                try { if(rxThread!=null && rxThread!=Thread.currentThread()) rxThread.join(1500); } catch(InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                try { if(outThread!=null && outThread!=Thread.currentThread()) outThread.join(1500); } catch(InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                synchronized (codecLock) {
+                    try { current.stop(); } catch(Exception ignored) {}
+                    try { current.release(); } catch(Exception ignored) {}
+                    arrival.clear();
+                }
             },"UAVF-H264-close").start();
         }
         if(report!=null) { report.println("FIXED_WINDOW seconds=20 received="+windowReceived+" decoded="+windowDecoded+" rendered_callbacks="+windowRendered); report.println("END received="+received+" decoded="+decoded+" rendered_callbacks="+rendered); report.close(); report=null; }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-UAVF-1.0
 #include <jni.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wimlib.h>
 
@@ -52,11 +53,10 @@ static int classify_setup_wim(WIMStruct *wim) {
 
     const wimlib_tchar *build =
             wimlib_get_image_property(wim, UAVF_SETUP_IMAGE_INDEX, "WINDOWS/VERSION/BUILD");
-    const wimlib_tchar *revision =
-            wimlib_get_image_property(wim, UAVF_SETUP_IMAGE_INDEX, "WINDOWS/VERSION/SPBUILD");
-    // The existing KD boot profile covers this WinPE servicing revision.
-    return build && revision && strcmp(build, "26100") == 0
-        && (strcmp(revision, "6584") == 0 || strcmp(revision, "9457") == 0) ? 1 : 2;
+    // Dynamic KD kernel resolver supports all Windows 11 24H2-26H2+ ARM64 builds (build >= 26100)
+    // across all languages and servicing revisions; older Windows 11 (22H2-23H2) returns 2 (experimental).
+    unsigned long build_num = build ? strtoul(build, NULL, 10) : 0;
+    return build_num >= 26100UL ? 1 : 2;
 }
 
 JNIEXPORT jint JNICALL Java_com_example_winavf_WindowsWimPayload_splitFd(

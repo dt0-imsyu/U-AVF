@@ -5,8 +5,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Set;
 
 import static com.example.winavf.WindowsKdWire.littleEndian;
 
@@ -76,9 +78,10 @@ final class WindowsKdSmpBootstrap {
     }
 
     private static final int PC = 264, SP = 256, PAGE = 4096;
-    private static final long GUEST_RAM_BASE = 0x80000000L;
+    static final long GUEST_RAM_BASE = 0x80000000L;
     // Allow up to 16 GiB of guest RAM above crosvm's 2 GiB base (covers 4/6/8+ GiB VMs).
-    private static final long GUEST_RAM_LIMIT = GUEST_RAM_BASE + (16L << 30);
+    static final long GUEST_RAM_LIMIT = GUEST_RAM_BASE + (16L << 30);
+    private static final long MPIDR_AFFINITY_MASK = 0x000000FF_00FFFFFFL;
     private static final int BRK = 0xd43e0000;
 
     enum PmuDecision { SKIP_FALLBACK, PASS_NO_CAP, CAP_TO_20 }
@@ -102,12 +105,13 @@ final class WindowsKdSmpBootstrap {
     private static final byte[] PUBLISH = HexFormat.of().parseHex(
             "307a0bd510820091307a0bd510820091307a0bd510820091307a0bd59f3f03d5df3f03d500003ed4");
     private final WindowsKdSession kd;
-    private final int targetCpus;
+    private int targetCpus;
     private final Map<Long, Probe> probes = new HashMap<>();
+    private final Set<Long> startedMpidrs = new HashSet<>();
     private Plan plan;
     private long base, physical, runtime;
     private int lastCpu;
-    private int pendingEntryMarkers;
+    private long pendingEntryMarkers;
     private ByteBuffer cpuOnContext;
     private boolean ipiReturned;
     private boolean online;
@@ -126,6 +130,28 @@ final class WindowsKdSmpBootstrap {
     int targetCpus() { return targetCpus; }
     private int maxCpu() { return targetCpus - 1; }
     boolean online() { return online; }
+
+    /**
+     * Synchronizes targetCpus from the EFI runtime header so OEM thermal hotplug
+     * (offline host cores lowering availableProcessors()) cannot break SMP validation.
+     */
+    int syncTargetCpusFromEfi(long efiCpus) throws IOException {
+        require(efiCpus >= 2 && efiCpus <= 32,
+                "EFI runtime CPU count out of range (efiCpus=" + efiCpus + ")");
+        if ((int) efiCpus != targetCpus) {
+            try {
+                android.util.Log.i("UAVF-Windows-Setup",
+                        "Synchronizing Windows SMP targetCpus from EFI header: "
+                                + targetCpus + " -> " + efiCpus);
+            } catch (RuntimeException ignored) {}
+            targetCpus = (int) efiCpus;
+        }
+        return targetCpus;
+    }
+
+    static boolean isValidMpidrAffinity(long affinity) {
+        return affinity >= 0 && (affinity & ~MPIDR_AFFINITY_MASK) == 0;
+    }
 
     void arm(long kernelBase, Plan plan) throws IOException {
         if (plan == null) throw new IOException("Missing Windows SMP bootstrap plan");
@@ -195,7 +221,7 @@ final class WindowsKdSmpBootstrap {
                 require(marker == 0 || marker == 1, "invalid entry marker for CPU " + lastCpu);
                 // The native startup flag can become visible before our marker.
                 // Recheck a zero after the final handshake, before reporting SMP online.
-                if (marker == 0) pendingEntryMarkers |= 1 << lastCpu;
+                if (marker == 0) pendingEntryMarkers |= 1L << lastCpu;
                 if (lastCpu == maxCpu()) probe(Stop.START_HANDSHAKE);
             }
             case START_HANDSHAKE -> {
@@ -211,8 +237,8 @@ final class WindowsKdSmpBootstrap {
             case START_RETURN -> {
                 require(ipiReturned && readInt(base + plan.numberProcessors()) == targetCpus
                         && readInt(base + plan.barrierWait()) == 0, targetCpus + " Windows processors online");
-                for (int pending = pendingEntryMarkers; pending != 0; pending &= pending - 1) {
-                    int cpu = Integer.numberOfTrailingZeros(pending);
+                for (long pending = pendingEntryMarkers; pending != 0; pending &= pending - 1) {
+                    int cpu = Long.numberOfTrailingZeros(pending);
                     require(readLong(runtime + cpu * PAGE + 48) == 1, "entry marker for CPU " + cpu);
                 }
                 online = true;
@@ -237,24 +263,28 @@ final class WindowsKdSmpBootstrap {
         var header = littleEndian(kd.read(mapped, 64));
         long efiCpus = header.getLong(24);
         require(header.getLong(0) == 0x4943535046564155L && header.getLong(8) == 2
-                && header.getLong(16) == candidate && efiCpus >= targetCpus && efiCpus <= 32
+                && header.getLong(16) == candidate && efiCpus >= 2 && efiCpus <= 32
                 && header.getLong(32) == PAGE && header.getLong(40) == mapped
                 && header.getLong(56) == 0 && readInt(mapped + 308) == BRK,
                 "EFI runtime header (efiCpus=" + efiCpus + ", targetCpus=" + targetCpus + ")");
+        syncTargetCpusFromEfi(efiCpus);
         physical = candidate;
         runtime = mapped;
         kd.restoreContext(registers.putLong(PC, pc + 4));
-        android.util.Log.i("UAVF-Windows-Setup", "Windows SMP EFI runtime mapping verified");
+        android.util.Log.i("UAVF-Windows-Setup", "Windows SMP EFI runtime mapping verified (cpus=" + targetCpus + ")");
     }
 
     private void redirectCpuOn(ByteBuffer registers) throws IOException {
+        long targetMpidr = x(registers, 1);
         long entry = x(registers, 2), context = x(registers, 3);
         int cpu = lastCpu + 1;
         require(runtime != 0 && cpu <= maxCpu() && cpuOnContext == null && x(registers, 0) == 0xc4000003L
-                && x(registers, 1) == cpu && x(registers, 15) == base + plan.psciHvcHandler()
+                && targetMpidr != 0 && isValidMpidrAffinity(targetMpidr) && !startedMpidrs.contains(targetMpidr)
+                && x(registers, 15) == base + plan.psciHvcHandler()
                 && isValidGuestRamAddress(entry, 3L)
                 && isValidGuestRamAddress(context, 0xfffL),
                 "CPU_ON operands");
+        startedMpidrs.add(targetMpidr);
         long offset = cpu * PAGE;
         var template = littleEndian(new byte[64]);
         for (int word : new int[]{0x52800020, 0x10000170, 0xf9000200, 0xd5033f9f,
@@ -309,34 +339,30 @@ final class WindowsKdSmpBootstrap {
     }
 
     /**
-     * Validates GICv3 redistributor metadata for any dynamic CPU count (e.g. 7-core Pixel 11 Pro XL,
-     * 8-core Tab S11, 10-core Exynos). In crosvm GICv3 redistributors are 0x20000-byte aligned
-     * contiguous slots ending below the distributor at 0x3fff0000.
+     * Validates GICv3/v4 redistributor metadata for any dynamic CPU count (2..32 CPUs)
+     * and clustered ARM64 MPIDR layouts (including Aff1/Aff2/Aff3 != 0).
+     * Supports GICv3 (0x20000 = 128 KiB) and GICv4 (0x40000 = 256 KiB) redistributor strides.
      */
     static boolean validateGicMappings(int targetCpus, long[] entryAffinities, long[] entryAddresses) {
         if (targetCpus < 2 || targetCpus > 16) return false;
         if (entryAffinities == null || entryAddresses == null
                 || entryAffinities.length != targetCpus || entryAddresses.length != targetCpus) return false;
-        long minAddress = Long.MAX_VALUE;
-        for (long address : entryAddresses) {
-            // In crosvm GICv3 redistributors end below 0x3fff0000 (64 KiB aligned, 0x20000 stride).
-            if (address < 0x30000000L || address >= 0x40000000L || (address & 0xffffL) != 0) return false;
-            if (address < minAddress) minAddress = address;
-        }
-        int expectedMask = (1 << targetCpus) - 1;
-        int affinities = 0;
-        int redistributors = 0;
+        Set<Long> uniqueAffinities = new HashSet<>(targetCpus * 2);
+        long[] sortedAddresses = new long[targetCpus];
         for (int i = 0; i < targetCpus; i++) {
             long affinity = entryAffinities[i];
-            long delta = entryAddresses[i] - minAddress;
-            if (delta < 0 || (delta % 0x20000L) != 0) return false;
-            long slot = delta / 0x20000L;
-            if (affinity < 0 || affinity >= targetCpus) return false;
-            if (slot < 0 || slot >= targetCpus) return false;
-            affinities |= 1 << (int) affinity;
-            redistributors |= 1 << (int) slot;
+            if (!isValidMpidrAffinity(affinity) || !uniqueAffinities.add(affinity)) return false;
+            long address = entryAddresses[i];
+            if (address < 0x01000000L || address >= GUEST_RAM_BASE || (address & 0xffffL) != 0) return false;
+            sortedAddresses[i] = address;
         }
-        return affinities == expectedMask && redistributors == expectedMask;
+        Arrays.sort(sortedAddresses);
+        long stride = sortedAddresses[1] - sortedAddresses[0];
+        if (stride != 0x20000L && stride != 0x40000L) return false;
+        for (int i = 1; i < targetCpus; i++) {
+            if (sortedAddresses[i] - sortedAddresses[i - 1] != stride) return false;
+        }
+        return true;
     }
 
     private void probe(Stop stop) throws IOException {

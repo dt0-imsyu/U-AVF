@@ -246,6 +246,17 @@ final class CompatibilityAudit {
     }
 
     private void verifyAsset(String asset) throws Exception {
+        File installed = com.example.winavf.components.ComponentManager.get(context)
+                .storage().resolveInstalledAsset(asset);
+        if (installed != null && installed.isFile()) {
+            File activeDiagDir = com.example.winavf.components.ComponentManager.get(context)
+                    .storage().activeDir(com.example.winavf.components.ComponentCatalog.ID_DIAGNOSTICS);
+            if (activeDiagDir != null && installed.toPath().toAbsolutePath().normalize()
+                    .startsWith(activeDiagDir.toPath().toAbsolutePath().normalize())) {
+                verifyManifestAsset(activeDiagDir, asset);
+                return;
+            }
+        }
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         long bytes = 0;
         byte[] buffer = new byte[1 << 20];
@@ -258,6 +269,56 @@ final class CompatibilityAudit {
         if (bytes != BundledPlatformAssets.size(asset)
                 || !BundledPlatformAssets.sha256(asset).equals(Digest.hex(digest.digest()))) {
             throw new SecurityException("Bundled platform asset failed verification: " + asset);
+        }
+    }
+
+    /**
+     * Verifies an asset inside an installed `diagnostics-pack` component against that active
+     * component's own `uavf-compat125-v1-manifest.json` rather than compile-time bundled hashes.
+     */
+    static void verifyManifestAsset(File componentDir, String asset) throws Exception {
+        if (componentDir == null || !componentDir.isDirectory()) {
+            throw new java.io.FileNotFoundException("Active diagnostics component directory missing");
+        }
+        File target = new File(componentDir, asset);
+        if (!target.isFile()) {
+            throw new java.io.FileNotFoundException("Diagnostics component asset missing: " + asset);
+        }
+        File manifestFile = new File(componentDir, AvfCompatibilityProbe.MANIFEST);
+        if (!manifestFile.isFile()) {
+            throw new java.io.FileNotFoundException("Diagnostics component manifest missing");
+        }
+        String rawManifest = new String(Files.readAllBytes(manifestFile.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        org.json.JSONObject manifest = new org.json.JSONObject(rawManifest);
+        org.json.JSONObject assetsObj = manifest.optJSONObject("assets");
+        if (manifest.optInt("schema", 0) != 1 || assetsObj == null) {
+            throw new SecurityException("Invalid diagnostics component manifest");
+        }
+        if (AvfCompatibilityProbe.MANIFEST.equals(asset)) {
+            return;
+        }
+        org.json.JSONObject entry = assetsObj.optJSONObject(asset);
+        if (entry == null) {
+            throw new SecurityException("Diagnostics component manifest missing entry for: " + asset);
+        }
+        long expectedBytes = entry.optLong("bytes", -1L);
+        String expectedSha = entry.optString("sha256", "").trim();
+        if (expectedBytes <= 0L || !expectedSha.matches("[A-Fa-f0-9]{64}")) {
+            throw new SecurityException("Invalid manifest metadata for diagnostics asset: " + asset);
+        }
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        long actualBytes = 0L;
+        byte[] buffer = new byte[1 << 20];
+        try (InputStream input = new java.io.FileInputStream(target)) {
+            for (int count; (count = input.read(buffer)) != -1;) {
+                actualBytes += count;
+                digest.update(buffer, 0, count);
+            }
+        }
+        if (actualBytes != expectedBytes
+                || !expectedSha.equalsIgnoreCase(Digest.hex(digest.digest()))) {
+            throw new SecurityException("Diagnostics component asset failed manifest SHA-256: " + asset);
         }
     }
 

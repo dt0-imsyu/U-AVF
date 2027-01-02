@@ -604,4 +604,75 @@ class ComponentManagerTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun httpsDowngradeBlankSha256AndZipBombLimitsAreRejected_p18() {
+        // 1. HTTPS -> HTTP redirect downgrade must be blocked; HTTPS -> HTTPS allowed
+        val httpsOrigin = java.net.URL("https://github.com/dt0-imsyu/U-AVF/releases/download/v1/pack.zip")
+        val okRedirect = ComponentManager.resolveRedirectUrl(
+            httpsOrigin, "https://objects.githubusercontent.com/pack.zip"
+        )
+        assertEquals("https", okRedirect.protocol)
+
+        try {
+            ComponentManager.resolveRedirectUrl(httpsOrigin, "http://insecure.example/pack.zip")
+            fail("Expected IOException on https -> http redirect downgrade")
+        } catch (err: java.io.IOException) {
+            assertTrue(err.message!!.contains("downgrade", ignoreCase = true))
+        }
+
+        try {
+            ComponentManager.resolveRedirectUrl(httpsOrigin, "file:///etc/passwd")
+            fail("Expected IOException on non-HTTP(S) redirect scheme")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+
+        val root = Files.createTempDirectory("comp-sec-").toFile()
+        try {
+            val storage = ComponentStorage(File(root, "store")) { 10L shl 30 }
+
+            // 2. Blank SHA-256 must be rejected for remote installs
+            val validZip = File(root, "valid.zip")
+            createZip(validZip, mapOf("a.txt" to "hello".toByteArray()))
+            try {
+                storage.verifyAndInstallArchive(
+                    ComponentCatalog.ID_UBUNTU_RUNTIME, "1.3.0", validZip, "", 1024L, "remote",
+                    AtomicBoolean(false), null,
+                )
+                fail("Expected VerificationException when remote expectedSha256 is blank")
+            } catch (_: ComponentStorage.VerificationException) {
+                // expected
+            }
+
+            // 3. Zip entry-count limit
+            val manyFilesZip = File(root, "many.zip")
+            createZip(manyFilesZip, mapOf(
+                "f1.txt" to "1".toByteArray(),
+                "f2.txt" to "2".toByteArray(),
+                "f3.txt" to "3".toByteArray(),
+                "f4.txt" to "4".toByteArray(),
+            ))
+            val out1 = File(root, "out1").apply { mkdirs() }
+            try {
+                ComponentStorage.extractArchive(manyFilesZip, out1, AtomicBoolean(false), 3, 1024L * 1024L)
+                fail("Expected IOException when archive exceeds maxFiles")
+            } catch (err: java.io.IOException) {
+                assertTrue(err.message!!.contains("entry count", ignoreCase = true))
+            }
+
+            // 4. Zip unpacked-bytes limit (zip bomb protection)
+            val bigPayloadZip = File(root, "big.zip")
+            createZip(bigPayloadZip, mapOf("payload.bin" to ByteArray(4096) { 0x41 }))
+            val out2 = File(root, "out2").apply { mkdirs() }
+            try {
+                ComponentStorage.extractArchive(bigPayloadZip, out2, AtomicBoolean(false), 100, 1024L)
+                fail("Expected IOException when archive exceeds maxUnpackedBytes")
+            } catch (err: java.io.IOException) {
+                assertTrue(err.message!!.contains("unpacked size", ignoreCase = true))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

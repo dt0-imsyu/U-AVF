@@ -16,26 +16,65 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /** Reads the Ubuntu PipeWire monitor over AVF vsock and plays stereo PCM. */
-final class UbuntuAudioBridge {
+final class UbuntuAudioBridge implements AutoCloseable {
     private static final long PORT = 4053;
     private static final int SAMPLE_RATE = 48_000;
     private static final int FRAME_BYTES = 4;
     private static final long REPORT_INTERVAL_MS = 10_000;
     private Object activeVm;
+    private volatile boolean stopped;
+    private ParcelFileDescriptor activeSocket;
+    private Thread workerThread;
 
     synchronized void start(Object vm, File reportDirectory) {
-        if (activeVm == vm) return;
+        if (activeVm == vm && !stopped) return;
+        stop();
+        stopped = false;
         activeVm = vm;
         File report = new File(reportDirectory, "ubuntu-gnome-audio-bridge-report.txt");
-        new Thread(() -> play(vm, report), "WinAVF-ubuntu-audio-bridge").start();
+        Thread t = new Thread(() -> play(vm, report), "WinAVF-ubuntu-audio-bridge");
+        t.setDaemon(true);
+        workerThread = t;
+        t.start();
     }
 
-    private static void play(Object vm, File report) {
+    synchronized void stop() {
+        stopped = true;
+        activeVm = null;
+        ParcelFileDescriptor sock = activeSocket;
+        activeSocket = null;
+        if (sock != null) {
+            try { android.system.Os.shutdown(sock.getFileDescriptor(), android.system.OsConstants.SHUT_RDWR); }
+            catch (Exception ignored) {}
+            try { sock.close(); } catch (Exception ignored) {}
+        }
+        Thread t = workerThread;
+        workerThread = null;
+        if (t != null) t.interrupt();
+    }
+
+    @Override public void close() {
+        stop();
+    }
+
+    private void play(Object vm, File report) {
         try (PrintWriter log = new PrintWriter(new FileOutputStream(report, false))) {
             log.println("transport=AVF_CONNECT_VSOCK");
             log.println("guest=PIPEWIRE_NULL_SINK_MONITOR");
             log.println("port=" + PORT);
-            try (InputStream input = new ParcelFileDescriptor.AutoCloseInputStream(connect(vm))) {
+            ParcelFileDescriptor socket = connect(vm);
+            if (socket == null || stopped) {
+                if (socket != null) try { socket.close(); } catch (Exception ignored) {}
+                return;
+            }
+            synchronized (this) {
+                if (stopped || activeVm != vm) {
+                    try { socket.close(); } catch (Exception ignored) {}
+                    return;
+                }
+                activeSocket = socket;
+            }
+            try (InputStream input = new ParcelFileDescriptor.AutoCloseInputStream(socket)) {
                 checkHeader(input);
                 AudioTrack track = newTrack();
                 try {
@@ -54,8 +93,13 @@ final class UbuntuAudioBridge {
                 } finally {
                     release(track);
                 }
+            } finally {
+                synchronized (this) {
+                    if (activeSocket == socket) activeSocket = null;
+                }
             }
         } catch (Exception error) {
+            if (stopped) return;
             Log.w("U-AVF", "Ubuntu audio bridge failed", error);
             try (PrintWriter log = new PrintWriter(new FileOutputStream(report, true))) {
                 log.println("result=AUDIO_BRIDGE_FAILED");
@@ -66,19 +110,28 @@ final class UbuntuAudioBridge {
         }
     }
 
-    private static ParcelFileDescriptor connect(Object vm) throws Exception {
+    private ParcelFileDescriptor connect(Object vm) throws Exception {
         Method connect = vm.getClass().getMethod("connectVsock", long.class);
         long deadline = SystemClock.elapsedRealtime() + 300_000;
         Exception lastFailure = null;
-        while (SystemClock.elapsedRealtime() < deadline) {
+        while (!stopped && SystemClock.elapsedRealtime() < deadline) {
+            synchronized (this) {
+                if (stopped || activeVm != vm) return null;
+            }
             try {
                 ParcelFileDescriptor socket = (ParcelFileDescriptor) connect.invoke(vm, PORT);
                 if (socket != null) return socket;
             } catch (ReflectiveOperationException error) {
                 lastFailure = error;
             }
-            Thread.sleep(1_000);
+            try {
+                Thread.sleep(1_000);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
         }
+        if (stopped) return null;
         throw new IllegalStateException("vsock " + PORT + " did not become available", lastFailure);
     }
 
@@ -106,13 +159,13 @@ final class UbuntuAudioBridge {
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build();
     }
 
-    private static void stream(InputStream input, AudioTrack track, PrintWriter log) throws Exception {
+    private void stream(InputStream input, AudioTrack track, PrintWriter log) throws Exception {
         byte[] buffer = new byte[16_388];
         int carriedBytes = 0;
         long writtenBytes = 0;
         long previousBytes = 0;
         long reportedAt = SystemClock.elapsedRealtime();
-        for (int count; (count = input.read(buffer, carriedBytes, buffer.length - carriedBytes)) >= 0;) {
+        for (int count; !stopped && (count = input.read(buffer, carriedBytes, buffer.length - carriedBytes)) >= 0;) {
             if (count == 0) continue;
             int available = carriedBytes + count;
             // Keep a partial stereo frame until the next socket read.

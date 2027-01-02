@@ -209,7 +209,7 @@ public final class WindowsDriverManifest {
             String infRel = "drivers/" + infName;
             String text = "";
             try {
-                text = Files.readString(inf.toPath(), StandardCharsets.UTF_8);
+                text = new String(Files.readAllBytes(inf.toPath()), StandardCharsets.UTF_8);
             } catch (IOException ignored) {}
 
             List<String> req = parseInfRequiredFiles(text);

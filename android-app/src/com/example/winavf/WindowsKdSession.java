@@ -157,9 +157,12 @@ final class WindowsKdSession implements WindowsKdBootProfile.StoppedMemory {
         return name.matches("[A-Za-z0-9_.-]{1,80}") ? name : "unknown";
     }
 
+    static boolean isValidLoaderBase(long loaderBase) {
+        return WindowsKdSmpBootstrap.isValidGuestRamAddress(loaderBase, 4095L);
+    }
+
     private boolean resumeLoaderBreak(long pc) throws IOException {
-        if (loaderBreakHandled || loaderBase < 0x80000000L || loaderBase >= 0x100000000L
-                || (loaderBase & 4095) != 0) return false;
+        if (loaderBreakHandled || !isValidLoaderBase(loaderBase)) return false;
         long size = lastBootModuleSize > 0 ? lastBootModuleSize : 0x400000L;
         if (pc < loaderBase || pc >= loaderBase + size || (pc & 3) != 0) return false;
         byte[] brk = HexFormat.of().parseHex("00003ed4");

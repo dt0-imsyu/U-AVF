@@ -93,12 +93,24 @@ final class WindowsIsoBootRuntime {
         }
         android.util.Log.i("UAVF-Windows-Setup", "Prepared Windows ESP firmware SHA-256=" + firmwareHash);
         byte[] stock = readStockBcd(context, iso);
+        String stockHash = digest(stock);
         Path bcd = staging.resolve("BCD");
         byte[] setup;
         try (var patch = new DataInputStream(Files.newInputStream(staging.resolve("bcd.patch")))) {
             setup = patchBcd(stock, patch);
         }
-        if (!SETUP_BCD_SHA.equals(digest(setup))) throw new IOException("Windows Setup BCD digest differs.");
+        if (STOCK_BCD_SHA.equals(stockHash)) {
+            if (!SETUP_BCD_SHA.equals(digest(setup))) throw new IOException("Windows Setup BCD digest differs.");
+        } else {
+            if (!isValidRegfHive(setup) || setup.length < 0x1004
+                    || setup[0x1000] != 'h' || setup[0x1001] != 'b'
+                    || setup[0x1002] != 'i' || setup[0x1003] != 'n') {
+                throw new IOException("Patched Windows Setup BCD hive is invalid for non-stock ISO BCD (" + stockHash + ").");
+            }
+            fixRegfHeaderChecksum(setup);
+            android.util.Log.w("UAVF-Windows-Setup",
+                    "Applied BCD patch to non-stock/localized Windows ISO BCD (sha256=" + stockHash + ")");
+        }
         Files.write(bcd, setup);
         Path wim = staging.resolve("boot.wim");
         Path overlay = staging.resolve("overlay");
@@ -111,7 +123,8 @@ final class WindowsIsoBootRuntime {
                 try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/qa-recovery-relay.exe")) {
                     Files.copy(input, system.resolve("uavf-vkb-recovery.exe"));
                 }
-                Files.writeString(system.resolve("UAVF-RECOVERY.UTC"), Long.toString(System.currentTimeMillis()),
+                Files.write(system.resolve("UAVF-RECOVERY.UTC"),
+                        Long.toString(System.currentTimeMillis()).getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         java.nio.file.StandardOpenOption.CREATE_NEW);
             }
         }
@@ -140,12 +153,29 @@ final class WindowsIsoBootRuntime {
         }
     }
 
+    static boolean isValidRegfHive(byte[] data) {
+        return data != null && data.length >= 4096 && data.length <= MAX_BCD
+                && data[0] == 'r' && data[1] == 'e' && data[2] == 'g' && data[3] == 'f';
+    }
+
+    static void fixRegfHeaderChecksum(byte[] hive) {
+        if (hive == null || hive.length < 512) return;
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(hive).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int xor = 0;
+        for (int off = 0; off < 508; off += 4) {
+            xor ^= bb.getInt(off);
+        }
+        if (xor == 0) xor = 1;
+        else if (xor == -1) xor = -2;
+        bb.putInt(508, xor);
+    }
+
     private static byte[] readStockBcd(Context context, ParcelFileDescriptor iso) throws IOException {
         try (var input = new ParcelFileDescriptor.AutoCloseInputStream(
                 WindowsInstallIso.openFile(context, iso, "efi/microsoft/boot/bcd"))) {
             byte[] stock = input.readNBytes(MAX_BCD + 1);
-            if (stock.length > MAX_BCD || !STOCK_BCD_SHA.equals(digest(stock)))
-                throw new IOException("Windows ISO boot configuration does not match the supported release.");
+            if (!isValidRegfHive(stock))
+                throw new IOException("Windows ISO boot configuration is missing or not a valid BCD registry hive.");
             return stock;
         }
     }

@@ -19,6 +19,8 @@ public final class HiddenApiAccess {
             "Landroid/system/virtualizationservice/",
             "Landroid/content/pm/IPackageManager",
             "Landroid/os/UserHandle",
+            "Landroid/app/ActivityThread",
+            "Landroid/os/ServiceManager",
     };
 
     private static volatile boolean initialized;

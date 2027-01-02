@@ -77,13 +77,20 @@ public final class VmRuntimeService extends Service {
             throw new IllegalStateException("Windows Setup already has an active owner");
         Object running=runningVm();
         if(running!=null && running!=vm)throw new IllegalStateException("A workspace already has a running owner");
+        boolean newlyAssigned = (running != vm);
         stopConfirmation.attach(vm);
         activeVm=vm;
         VmLifecycle.retainRuntimeOwner(vm);
         try {
             context.startForegroundService(new Intent(context,VmRuntimeService.class));
         } catch (RuntimeException failure) {
-            stopConfirmation.arm(vm);
+            if (newlyAssigned) {
+                activeVm = null;
+                stopConfirmation.stopped(vm);
+                VmLifecycle.releaseRuntimeOwner(vm);
+            } else {
+                stopConfirmation.arm(vm);
+            }
             throw failure;
         }
     }

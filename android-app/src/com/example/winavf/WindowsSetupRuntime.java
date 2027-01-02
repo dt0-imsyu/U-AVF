@@ -233,7 +233,8 @@ final class WindowsSetupRuntime {
         } catch (Exception e) {
             String err = "ERR " + e.getClass().getSimpleName() + ": " + rootMessage(e) + "\n";
             try {
-                Files.writeString(outFile.toPath(), err, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                Files.write(outFile.toPath(), err.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             } catch (Exception ignored) {}
             Log.w("UAVF-WinDiag", "READ_ERR query=" + query + " err=" + err.trim());
         }
@@ -318,7 +319,21 @@ final class WindowsSetupRuntime {
                 }
             }
             File nativeDir = new File(context.getApplicationInfo().nativeLibraryDir);
-            long configuredRamBytes = Math.max(4, wsCfg.ramGib()) * (1L << 30);
+            long hostTotalRam = 0L;
+            try {
+                var am = context.getSystemService(android.app.ActivityManager.class);
+                if (am != null) {
+                    var mi = new android.app.ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    hostTotalRam = mi.totalMem;
+                }
+            } catch (RuntimeException ignored) {}
+            int safeRamGib = WindowsWorkspaceConfig.safeRamGib(wsCfg.ramGib(), hostTotalRam);
+            if (safeRamGib != wsCfg.ramGib()) {
+                Log.w(TAG, "Clamped Windows VM RAM from " + wsCfg.ramGib()
+                        + " GiB to safe " + safeRamGib + " GiB (host total=" + (hostTotalRam >> 20) + " MiB)");
+            }
+            long configuredRamBytes = safeRamGib * (1L << 30);
             var baseline = new AvfLaunchProfile(boot == Boot.INSTALLED ? configuredRamBytes : (4L << 30),
                     useMatchHost ? AvfLaunchProfile.MATCH_HOST : AvfLaunchProfile.ONE_CPU);
             effectiveAvf = boot == Boot.INSTALLED ? AvfLaunchProfile.windows(context, diskFirmware, baseline) : baseline;
@@ -393,7 +408,7 @@ final class WindowsSetupRuntime {
                     synchronized (this) {
                         if (!stopRequested && error.isEmpty()) phase = Phase.WAITING_DISPLAY;
                     }
-                }, profile.matchHostCpus(), hostCpus);
+                }, AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()), hostCpus);
                 synchronized (this) {
                     if (!stopRequested && !exited && error.isEmpty()) throw new IOException("Windows Setup UART ended");
                 }

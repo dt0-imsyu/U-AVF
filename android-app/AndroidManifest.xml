@@ -19,7 +19,7 @@
     <!-- Development build only: permits adb run-as to preload the one disposable
          Linux image directly into app-private storage, avoiding a second 9 GiB
          external staging copy.  Remove this before any production release. -->
-    <application android:debuggable="true" android:icon="@drawable/ic_uavf_brand" android:label="U-AVF" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:name=".OpenAvfApplication" android:allowBackup="false" android:icon="@drawable/ic_uavf_brand" android:label="U-AVF" android:theme="@android:style/Theme.Material.NoActionBar">
         <service android:name=".MavkDisplayService" android:exported="false"
             android:process=":mavk" android:stopWithTask="false" />
         <service android:name=".VmRuntimeService" android:exported="false"
@@ -36,7 +36,7 @@
             </intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/vm_keyboard_accessibility" />
         </service>
-        <activity android:name=".MainActivity" android:exported="true"
+        <activity android:name=".MainActivity" android:exported="false"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|uiMode|density" />
         <!-- Keep launcher aliases out of MainActivity's task. Android may remove

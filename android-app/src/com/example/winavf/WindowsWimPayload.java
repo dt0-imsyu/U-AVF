@@ -91,9 +91,17 @@ final class WindowsWimPayload {
             throw new IOException("Windows ISO boot image could not be read (" + errorText(-verdict) + ").");
         if (verdict == 0)
             throw new IOException("The ISO does not contain an ARM64 Windows Setup image.");
+        if (verdict == 2) {
+            // Experimental ARM64 Windows 11 builds (e.g. 22H2/23H2 or unpinned servicing updates):
+            // do not hard-block; allow booting through the dynamic ARM64 KD kernel resolver.
+            try {
+                android.util.Log.w("UAVF-Windows-Setup",
+                        "Experimental Windows ARM64 Setup image (verdict=2); continuing with dynamic KD resolver.");
+            } catch (RuntimeException ignored) {}
+            return;
+        }
         if (verdict != 1)
-            throw new IOException(com.example.winavf.ui.UiLanguage.text(
-                    "Для этой сборки Windows нет профиля загрузки U-AVF. Выберите Windows 11 ARM64 25H2, сборка 26200.6584."));
+            throw new IOException("Unsupported Windows ARM64 Setup image verdict: " + verdict);
     }
 
     private static native int splitFd(int fd, String destination, long partBytes);

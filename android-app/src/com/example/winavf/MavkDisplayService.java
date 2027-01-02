@@ -139,11 +139,24 @@ public final class MavkDisplayService extends Service {
             }
             // START received a duplicate. On Windows only ADD_LANE may read the first stream.
             if(fitWindows)close(fd);
-            System.loadLibrary("mavk_runtime_probe");
-            try{setTargetRefreshHz(targetRefreshHz);}catch(UnsatisfiedLinkError ignored){}
-            try{setWindowsViewportMode(fitWindows);}catch(UnsatisfiedLinkError ignored){}
-            resetPresented();
-            nativeLoaded=true;
+            try {
+                System.loadLibrary("mavk_runtime_probe");
+                try{setTargetRefreshHz(targetRefreshHz);}catch(UnsatisfiedLinkError ignored){}
+                try{setWindowsViewportMode(fitWindows);}catch(UnsatisfiedLinkError ignored){}
+                resetPresented();
+                nativeLoaded=true;
+            } catch (Throwable initError) {
+                synchronized (MavkDisplayService.this) {
+                    close(channel);
+                    channel = null;
+                    surface = null;
+                    owner = 0;
+                    running = false;
+                    nativeLoaded = false;
+                }
+                target.release();
+                throw initError;
+            }
             new Thread(()->{
                 int status=90;
                 File reports=getExternalFilesDir(null);
@@ -159,9 +172,10 @@ public final class MavkDisplayService extends Service {
                 }finally{
                     synchronized(MavkDisplayService.this){
                         close(channel);channel=null;surface=null;owner=0;
+                        // Only shutdown relay lanes here; each UAVF-Mavk-lane thread owns
+                        // and closes its own laneFd in its finally block to avoid FD use-after-close.
                         for(ParcelFileDescriptor lane:lanes){
                             try{android.system.Os.shutdown(lane.getFileDescriptor(),android.system.OsConstants.SHUT_RDWR);}catch(Exception ignored){}
-                            close(lane);
                         }
                         lanes.clear();
                         target.release();running=false;

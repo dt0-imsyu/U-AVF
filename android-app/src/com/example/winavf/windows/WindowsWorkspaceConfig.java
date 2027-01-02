@@ -246,11 +246,26 @@ public final class WindowsWorkspaceConfig {
         return new File(filesDir, FILE_NAME);
     }
 
+    public static int safeRamGib(int requestedGib, long totalHostRamBytes) {
+        int clampedReq = Math.max(4, requestedGib);
+        if (totalHostRamBytes <= 0L) return Math.min(clampedReq, 6);
+        long hostGib = totalHostRamBytes / (1L << 30);
+        int safeMax;
+        if (hostGib <= 8L) {
+            safeMax = 4;
+        } else if (hostGib <= 12L) {
+            safeMax = 6;
+        } else {
+            safeMax = (int) Math.min(12L, Math.max(6L, hostGib / 2L));
+        }
+        return Math.max(4, Math.min(clampedReq, safeMax));
+    }
+
     public static Config load(File filesDir) {
         File f = file(filesDir);
         if (!f.isFile()) return Config.defaults();
         try {
-            return fromJson(Files.readString(f.toPath(), StandardCharsets.UTF_8));
+            return fromJson(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
         } catch (Exception ignored) {
             return Config.defaults();
         }
@@ -258,7 +273,7 @@ public final class WindowsWorkspaceConfig {
 
     public static void save(File filesDir, Config config) throws IOException {
         filesDir.mkdirs();
-        Files.writeString(file(filesDir).toPath(), toJson(config), StandardCharsets.UTF_8);
+        Files.write(file(filesDir).toPath(), toJson(config).getBytes(StandardCharsets.UTF_8));
     }
 
     public static String toJson(Config c) {

@@ -49,7 +49,7 @@ public final class DedupImageAssembler {
         Path rootCanonical = unpackDir.toPath().toAbsolutePath().normalize();
         JSONObject root;
         try {
-            root = new JSONObject(Files.readString(manifestFile.toPath(), StandardCharsets.UTF_8));
+            root = new JSONObject(new String(Files.readAllBytes(manifestFile.toPath()), StandardCharsets.UTF_8));
         } catch (Exception err) {
             throw new IOException("Invalid dedup/manifest.json: " + err.getMessage(), err);
         }

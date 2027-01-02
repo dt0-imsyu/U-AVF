@@ -305,11 +305,15 @@ struct windows_iso_payload *windows_iso_file_open(int fd, const char *path) {
 }
 
 int64_t windows_iso_payload_size(const struct windows_iso_payload *payload) {
+    if (!payload || !payload->file)
+        return -1;
     return udfread_file_size(payload->file);
 }
 
 int windows_iso_payload_read(struct windows_iso_payload *payload, int64_t offset,
                              void *buffer, int count) {
+    if (!payload || !payload->file || !buffer)
+        return -1;
     int64_t size = windows_iso_payload_size(payload);
     if (offset < 0 || count < 0 || offset > size)
         return -1;
@@ -324,6 +328,8 @@ int windows_iso_payload_read(struct windows_iso_payload *payload, int64_t offset
 }
 
 void windows_iso_payload_close(struct windows_iso_payload *payload) {
+    if (!payload)
+        return;
     if (payload->file) udfread_file_close(payload->file);
     if (payload->volume) udfread_close(payload->volume);
     close(payload->input.fd);

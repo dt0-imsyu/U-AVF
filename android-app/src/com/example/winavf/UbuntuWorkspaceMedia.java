@@ -145,9 +145,9 @@ final class UbuntuWorkspaceMedia {
         // An interrupted build must not look like an installed workspace.
         Files.deleteIfExists(pendingDisk.toPath());
         long available = files.getUsableSpace();
-        long required = PersistentUbuntuDisk.expectedDiskBytes(ISO_BYTES, rootBytes) + STORAGE_RESERVE;
+        long required = requiredSparseCreateBytes(ISO_BYTES);
         if (available < required) {
-            throw new IllegalStateException("Not enough Android storage for the selected Ubuntu disk and 2 GiB reserve"
+            throw new IllegalStateException("Not enough Android storage for the initial sparse Ubuntu disk and 2 GiB reserve"
                     + " (available " + IoUtil.formatBytes(available)
                     + ", required " + IoUtil.formatBytes(required) + ").");
         }
@@ -194,6 +194,14 @@ final class UbuntuWorkspaceMedia {
                 installer.espSha, new File(staging, "esp-backups"));
         prefs.edit().putString(PLATFORM_SHA, installer.prefixSha).apply();
         return result;
+    }
+
+    /**
+     * PersistentUbuntuDisk.create() writes a sparse file: only the 128 MiB ESP prefix,
+     * the untouched Ubuntu ISO, and GPT headers consume real storage upfront, plus a 2 GiB reserve.
+     */
+    static long requiredSparseCreateBytes(long isoBytes) {
+        return PREFIX_BYTES + Math.max(0L, isoBytes) + STORAGE_RESERVE;
     }
 
     private File stagePrefix(File staging, Installer installer) throws Exception {

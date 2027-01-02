@@ -171,6 +171,7 @@ final class UbuntuGuestServices implements AutoCloseable {
    }
 
    void disconnect(String status) {
+      this.ubuntuAudio.stop();
       GuestControl control = this.guestControl;
       this.guestControl = null;
       this.controlVm = null;

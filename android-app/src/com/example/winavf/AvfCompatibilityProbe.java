@@ -249,30 +249,76 @@ final class AvfCompatibilityProbe {
                 file.write(nonce);
                 file.getFD().sync();
             }
-            Object config = configuration(wrapper, boot);
+            boolean useHugepages = true;
+            Object config = configuration(wrapper, boot, useHugepages);
             creationAttempted = true;
-            vm = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(manager.getClass(),
-                    "create", String.class, config.getClass()), manager, VM_NAME, config);
-            created = true;
-            diagnostics.record(Stage.VM_CREATE, Status.PASS, "VM_CREATED",
-                    "Disposable " + (directKernel ? "direct-kernel localization" : "UEFI")
-                            + " probe created; requested memory=" + requestedMemory + " cpu=ONE_CPU.");
             try {
-                serial = (InputStream)invoke(vm, "getConsoleOutput");
-                if (serial == null) throw new IOException("AVF returned no UART output stream");
-            } catch (Exception uartFailure) {
-                diagnostics.record(Stage.LINUX_USERSPACE, Status.UNSUPPORTED, "UART_UNAVAILABLE",
-                        description(uartFailure));
+                vm = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(manager.getClass(),
+                        "create", String.class, config.getClass()), manager, VM_NAME, config);
+                created = true;
+                diagnostics.record(Stage.VM_CREATE, Status.PASS, "VM_CREATED",
+                        "Disposable " + (directKernel ? "direct-kernel localization" : "UEFI")
+                                + " probe created; requested memory=" + requestedMemory + " cpu=ONE_CPU.");
+                try {
+                    serial = (InputStream)invoke(vm, "getConsoleOutput");
+                    if (serial == null) throw new IOException("AVF returned no UART output stream");
+                } catch (Exception uartFailure) {
+                    diagnostics.record(Stage.LINUX_USERSPACE, Status.UNSUPPORTED, "UART_UNAVAILABLE",
+                            description(uartFailure));
+                    startGuest(vm);
+                    throw uartFailure;
+                }
+                final InputStream reader = serial;
+                consoleReadCancelled = false;
+                Thread thread = new Thread(() -> readConsole(reader), "UAVF-compat-console");
+                consoleThread = thread;
+                thread.setDaemon(true);
+                thread.start();
                 startGuest(vm);
-                throw uartFailure;
+            } catch (Exception firstFailure) {
+                if (!useHugepages) throw firstFailure;
+                android.util.Log.w("UAVF-Compat", "Probe VM create/start failed with hugepages=true; retrying with hugepages=false", firstFailure);
+                consoleReadCancelled = true;
+                if (serial != null) {
+                    try { serial.close(); } catch (IOException ignored) {}
+                    serial = null;
+                }
+                if (consoleThread != null) {
+                    try { consoleThread.join(500); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                    consoleThread = null;
+                }
+                if (vm != null) {
+                    try { if (!exited(vm)) invoke(vm, "stop"); awaitExited(vm, 3000); } catch (Exception ignored) {}
+                    try { invoke(manager, "delete", String.class, VM_NAME); } catch (Exception ignored) {}
+                    vm = null;
+                }
+                created = false;
+                synchronized (console) { console.setLength(0); }
+                useHugepages = false;
+                config = configuration(wrapper, boot, false);
+                vm = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(manager.getClass(),
+                        "create", String.class, config.getClass()), manager, VM_NAME, config);
+                created = true;
+                diagnostics.record(Stage.VM_CREATE, Status.PASS, "VM_CREATED",
+                        "Disposable " + (directKernel ? "direct-kernel localization" : "UEFI")
+                                + " probe created (hugepages=false fallback); requested memory=" + requestedMemory + " cpu=ONE_CPU.");
+                try {
+                    serial = (InputStream)invoke(vm, "getConsoleOutput");
+                    if (serial == null) throw new IOException("AVF returned no UART output stream");
+                } catch (Exception uartFailure) {
+                    diagnostics.record(Stage.LINUX_USERSPACE, Status.UNSUPPORTED, "UART_UNAVAILABLE",
+                            description(uartFailure));
+                    startGuest(vm);
+                    throw uartFailure;
+                }
+                final InputStream reader = serial;
+                consoleReadCancelled = false;
+                Thread thread = new Thread(() -> readConsole(reader), "UAVF-compat-console");
+                consoleThread = thread;
+                thread.setDaemon(true);
+                thread.start();
+                startGuest(vm);
             }
-            final InputStream reader = serial;
-            consoleReadCancelled = false;
-            Thread thread = new Thread(() -> readConsole(reader), "UAVF-compat-console");
-            consoleThread = thread;
-            thread.setDaemon(true);
-            thread.start();
-            startGuest(vm);
             long deadline = SystemClock.elapsedRealtime() + 95_000;
             long nextObservation = 0;
             var liveEvidence = new DiagnosticRun(java.time.Instant.now(), (stage, result) -> {
@@ -487,7 +533,7 @@ final class AvfCompatibilityProbe {
         return bytes >= 64L * 1024 * 1024 && bytes <= requested;
     }
 
-    private Object configuration(File wrapper, File boot) throws Exception {
+    private Object configuration(File wrapper, File boot, boolean useHugepages) throws Exception {
         Class<?> image = AvfConfigAdapter.imageType();
         Object custom = AvfConfigAdapter.imageBuilder(image, VM_NAME, VM_NAME, directKernel ? directKernelFile : wrapper);
         if (directKernel) {
@@ -498,7 +544,7 @@ final class AvfCompatibilityProbe {
         Class<?> disk = Class.forName(image.getName() + "$Disk");
         AvfConfigAdapter.addDisk(custom, disk, boot, false);
 
-        Object builder = AvfConfigAdapter.vmBuilder(context, requestedMemory, "CPU_TOPOLOGY_ONE_CPU");
+        Object builder = AvfConfigAdapter.vmBuilder(context, requestedMemory, "CPU_TOPOLOGY_ONE_CPU", useHugepages);
         AvfCapabilities.optional(builder, "setDebugLevel", int.class, 1);
         AvfCapabilities.optional(builder, "setVmOutputCaptured", boolean.class, true);
         AvfConfigAdapter.configureUart(builder);
@@ -727,18 +773,40 @@ final class AvfCompatibilityProbe {
         final boolean[] stopReader = {false};
         try {
             boolean matchHost = hostCpus > 1;
-            Object raw = WindowsAvfOwner.rawConfig(context, wrapper, boot, requestedMemory, matchHost, false, null, true);
-            owner = new WindowsAvfOwner(raw);
-            outPipe = ParcelFileDescriptor.createPipe();
-            inPipe = ParcelFileDescriptor.createPipe();
-            logPipe = ParcelFileDescriptor.createPipe();
-            winVm = owner.create(outPipe[1], inPipe[0], logPipe[1]);
-            // Close VM-side ends in host so EOF propagates on VM exit
-            closeQuietly(outPipe[1]); outPipe[1] = null;
-            closeQuietly(inPipe[0]); inPipe[0] = null;
-            closeQuietly(logPipe[1]); logPipe[1] = null;
-            closeQuietly(logPipe[0]); logPipe[0] = null;
-            binderOk = true;
+            boolean useHugepages = true;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    Object raw = WindowsAvfOwner.rawConfig(context, wrapper, boot, requestedMemory, matchHost, false, null, useHugepages);
+                    owner = new WindowsAvfOwner(raw);
+                    outPipe = ParcelFileDescriptor.createPipe();
+                    inPipe = ParcelFileDescriptor.createPipe();
+                    logPipe = ParcelFileDescriptor.createPipe();
+                    winVm = owner.create(outPipe[1], inPipe[0], logPipe[1]);
+                    // Close VM-side ends in host so EOF propagates on VM exit
+                    closeQuietly(outPipe[1]); outPipe[1] = null;
+                    closeQuietly(inPipe[0]); inPipe[0] = null;
+                    closeQuietly(logPipe[1]); logPipe[1] = null;
+                    closeQuietly(logPipe[0]); logPipe[0] = null;
+                    owner.start(winVm);
+                    binderOk = true;
+                    break;
+                } catch (Throwable startFailure) {
+                    if (!useHugepages || attempt > 0) throw startFailure;
+                    android.util.Log.w("UAVF-Compat", "Windows profile probe failed with hugepages=true; retrying with hugepages=false", startFailure);
+                    if (owner != null) {
+                        if (winVm != null) {
+                            try { owner.stop(winVm); } catch (Throwable ignored) {}
+                            winVm = null;
+                        }
+                        owner.close();
+                        owner = null;
+                    }
+                    if (outPipe != null) { closeQuietly(outPipe[0]); closeQuietly(outPipe[1]); outPipe = null; }
+                    if (inPipe != null) { closeQuietly(inPipe[0]); closeQuietly(inPipe[1]); inPipe = null; }
+                    if (logPipe != null) { closeQuietly(logPipe[0]); closeQuietly(logPipe[1]); logPipe = null; }
+                    useHugepages = false;
+                }
+            }
 
             final FileInputStream serialIn = new FileInputStream(outPipe[0].getFileDescriptor());
             readerThread = new Thread(() -> {
@@ -768,7 +836,6 @@ final class AvfCompatibilityProbe {
             readerThread.setDaemon(true);
             readerThread.start();
 
-            owner.start(winVm);
             long deadline = SystemClock.elapsedRealtime() + 45_000;
             while (SystemClock.elapsedRealtime() < deadline && !owner.hasExited(winVm)) {
                 boolean ready;
@@ -816,6 +883,14 @@ final class AvfCompatibilityProbe {
             explicitError = description(error);
         } finally {
             stopReader[0] = true;
+            if (owner != null) {
+                if (winVm != null) {
+                    try {
+                        if (!owner.hasExited(winVm)) owner.stop(winVm);
+                    } catch (Throwable ignored) {}
+                }
+                owner.close();
+            }
             if (outPipe != null) { closeQuietly(outPipe[0]); closeQuietly(outPipe[1]); }
             if (inPipe != null) { closeQuietly(inPipe[0]); closeQuietly(inPipe[1]); }
             if (logPipe != null) { closeQuietly(logPipe[0]); closeQuietly(logPipe[1]); }

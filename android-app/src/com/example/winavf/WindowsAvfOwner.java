@@ -50,7 +50,9 @@ final class WindowsAvfOwner {
         Class<?> custom = AvfConfigAdapter.imageType();
         Object customBuilder = AvfConfigAdapter.imageBuilder(custom, "VmRun", "", wrapper);
         AvfConfigAdapter.configureNetwork(customBuilder, networkEnabled);
-        AvfCapabilities.optional(customBuilder, "useAutoMemoryBalloon", boolean.class, true);
+        // Disable auto memory ballooning (same reason as UbuntuVmConfig: Android 17 / MT6991
+        // GenieZone ballooning can corrupt guest virtio-blk I/O).
+        AvfCapabilities.optional(customBuilder, "useAutoMemoryBalloon", boolean.class, false);
         Class<?> diskType = AvfCapabilities.type(custom.getName() + "$Disk");
         // Only the disposable QA recovery image accepts writes for a WinPE startup report.
         if (recovery != null) AvfConfigAdapter.addDisk(customBuilder, diskType, recovery, !isDebuggableQa(context));
@@ -85,17 +87,22 @@ final class WindowsAvfOwner {
 
     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
         rawConfig = raw;
-        Class<?> parcelType = AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineConfig");
-        parcel = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(parcelType, "rawConfig", raw.getClass()), null, raw);
-        Class<?> owner = AvfCapabilities.type("android.system.virtualmachine.VirtualizationService");
-        Method instance = AvfCapabilities.declaredMethod(owner, "getInstance");
-        serviceHolder = AvfCapabilities.invoke(instance, null);
-        Method binder = AvfCapabilities.declaredMethod(owner, "getBinder");
-        service = AvfCapabilities.invoke(binder, serviceHolder);
+        try {
+            Class<?> parcelType = AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineConfig");
+            parcel = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(parcelType, "rawConfig", raw.getClass()), null, raw);
+            Class<?> owner = AvfCapabilities.type("android.system.virtualmachine.VirtualizationService");
+            Method instance = AvfCapabilities.declaredMethod(owner, "getInstance");
+            serviceHolder = AvfCapabilities.invoke(instance, null);
+            Method binder = AvfCapabilities.declaredMethod(owner, "getBinder");
+            service = AvfCapabilities.invoke(binder, serviceHolder);
 
-        Class<?> serviceApi = AvfCapabilities.type("android.system.virtualizationservice.IVirtualizationService");
-        create = AvfCapabilities.requiredMethod(serviceApi, "createVm", parcelType, ParcelFileDescriptor.class,
-                ParcelFileDescriptor.class, ParcelFileDescriptor.class, ParcelFileDescriptor.class);
+            Class<?> serviceApi = AvfCapabilities.type("android.system.virtualizationservice.IVirtualizationService");
+            create = AvfCapabilities.requiredMethod(serviceApi, "createVm", parcelType, ParcelFileDescriptor.class,
+                    ParcelFileDescriptor.class, ParcelFileDescriptor.class, ParcelFileDescriptor.class);
+        } catch (ReflectiveOperationException | RuntimeException | Error failure) {
+            closeInputFds();
+            throw failure;
+        }
     }
 
     Object create(ParcelFileDescriptor serialOut, ParcelFileDescriptor serialIn,

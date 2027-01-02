@@ -560,7 +560,10 @@ public final class ComponentManager {
             if (release.url().isEmpty()) throw new IOException("Missing download URL for " + componentId);
 
             final String targetVer = release.version();
-            final String expectedSha = release.sha256();
+            final String expectedSha = release.sha256() == null ? "" : release.sha256().trim();
+            if (!expectedSha.matches("[A-Fa-f0-9]{64}")) {
+                throw new IOException("Component manifest is missing a valid SHA-256 checksum for " + componentId);
+            }
 
             // Validate any saved partial download against target version + expected SHA-256.
             File stageDir = storage.stagingDir(componentId);
@@ -693,15 +696,18 @@ public final class ComponentManager {
             if (onError != null) onError.accept("SAF import requires Android context");
             return;
         }
-        if (transfer.active()) {
-            if (onError != null) onError.accept("Another component operation is already in progress");
-            return;
-        }
         AtomicBoolean cancel = new AtomicBoolean(false);
-        activeCancel = cancel;
         String initialId = (fallbackComponentId != null && !fallbackComponentId.isEmpty())
                 ? fallbackComponentId : "import";
-        transfer = new TransferStatus(initialId, "", TransferStage.CHECKING_SPACE, 0L, 0L, 0L, "");
+        synchronized (queueLock) {
+            if (taskRunning || transfer.active()) {
+                if (onError != null) onError.accept("Another component operation is already in progress");
+                return;
+            }
+            taskRunning = true;
+            activeCancel = cancel;
+            transfer = new TransferStatus(initialId, "", TransferStage.CHECKING_SPACE, 0L, 0L, 0L, "");
+        }
         notifyChanged();
 
         executor.execute(() -> {
@@ -783,22 +789,36 @@ public final class ComponentManager {
                 if (onError != null) onError.accept(msg);
             } finally {
                 try { Files.deleteIfExists(tmpCopy.toPath()); } catch (IOException ignored) {}
+                synchronized (queueLock) {
+                    if (!pendingQueue.isEmpty()) {
+                        startNextQueuedLocked();
+                    } else {
+                        taskRunning = false;
+                    }
+                }
+                notifyChanged();
             }
         });
     }
 
     public void cancelActiveTransfer() {
-        activeCancel.set(true);
+        String id;
+        String ver;
+        boolean workerRunning;
+        synchronized (queueLock) {
+            activeCancel.set(true);
+            workerRunning = taskRunning;
+            id = transfer.componentId();
+            ver = transfer.version();
+            if (!workerRunning && !id.isEmpty()) {
+                storage.cleanStaging(id);
+            }
+            transfer = new TransferStatus(id, ver, TransferStage.CANCELLED, 0L, 0L, 0L, "");
+        }
         HttpURLConnection conn = activeConnection;
         if (conn != null) {
             try { conn.disconnect(); } catch (Throwable ignored) {}
         }
-        String id = transfer.componentId();
-        String ver = transfer.version();
-        if (!id.isEmpty()) {
-            storage.cleanStaging(id);
-        }
-        transfer = new TransferStatus(id, ver, TransferStage.CANCELLED, 0L, 0L, 0L, "");
         notifyChanged();
     }
 
@@ -946,10 +966,33 @@ public final class ComponentManager {
         }
     }
 
+    /**
+     * Resolves an HTTP redirect Location and blocks any protocol downgrade (https -> http)
+     * or non-HTTP(S) scheme.
+     */
+    static URL resolveRedirectUrl(URL currentUrl, String location) throws IOException {
+        if (location == null || location.isBlank()) {
+            throw new IOException("Redirect without Location header");
+        }
+        URL next = new URL(currentUrl, location.trim());
+        String nextProto = next.getProtocol();
+        if (!"https".equalsIgnoreCase(nextProto) && !"http".equalsIgnoreCase(nextProto)) {
+            throw new IOException("Blocked unsupported redirect scheme: " + nextProto);
+        }
+        if ("https".equalsIgnoreCase(currentUrl.getProtocol()) && !"https".equalsIgnoreCase(nextProto)) {
+            throw new IOException("Blocked insecure redirect downgrade from https to " + nextProto);
+        }
+        return next;
+    }
+
     private static HttpURLConnection openWithRedirects(String urlStr, long rangeStart) throws IOException {
-        String current = urlStr;
+        URL currentUrl = new URL(urlStr);
+        String initialProto = currentUrl.getProtocol();
+        if (!"https".equalsIgnoreCase(initialProto) && !"http".equalsIgnoreCase(initialProto)) {
+            throw new IOException("Unsupported download URL scheme: " + initialProto);
+        }
         for (int hops = 0; hops < MAX_REDIRECTS; hops++) {
-            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
@@ -962,8 +1005,7 @@ public final class ComponentManager {
                     || code == HttpURLConnection.HTTP_SEE_OTHER || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();
-                if (loc == null || loc.isEmpty()) throw new IOException("Redirect without Location header");
-                current = new URL(new URL(current), loc).toString();
+                currentUrl = resolveRedirectUrl(currentUrl, loc);
                 continue;
             }
             return conn;
@@ -991,7 +1033,8 @@ public final class ComponentManager {
         File f = new File(storage.rootDir(), CACHED_MANIFEST);
         if (!f.isFile()) return;
         try {
-            remoteManifest = ComponentCatalog.parseManifest(Files.readString(f.toPath(), StandardCharsets.UTF_8));
+            remoteManifest = ComponentCatalog.parseManifest(
+                    new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
             lastCheckedMs = f.lastModified();
         } catch (Exception ignored) {}
     }
@@ -999,7 +1042,8 @@ public final class ComponentManager {
     private void saveCachedManifest(String rawJson) {
         try {
             storage.rootDir().mkdirs();
-            Files.writeString(new File(storage.rootDir(), CACHED_MANIFEST).toPath(), rawJson, StandardCharsets.UTF_8);
+            Files.write(new File(storage.rootDir(), CACHED_MANIFEST).toPath(),
+                    rawJson.getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {}
     }
 

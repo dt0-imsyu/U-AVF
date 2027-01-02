@@ -38,6 +38,8 @@ public final class ComponentStorage {
     public static final String ACTIVE_VERSION_FILE = "active-version.txt";
     public static final String PARTIAL_META_FILE = "download.meta.json";
     public static final long SAFETY_MARGIN_BYTES = 64L << 20; // 64 MiB reserve
+    public static final int MAX_ARCHIVE_FILES = 4096;
+    public static final long MAX_ARCHIVE_UNPACKED_BYTES = 2L << 30; // 2 GiB safety cap
 
     public static final class InsufficientSpaceException extends IOException {
         public final long requiredBytes;
@@ -143,7 +145,7 @@ public final class ComponentStorage {
         File mf = partialMetaFile(id);
         if (!mf.isFile()) return null;
         try {
-            JSONObject o = new JSONObject(Files.readString(mf.toPath(), StandardCharsets.UTF_8));
+            JSONObject o = new JSONObject(new String(Files.readAllBytes(mf.toPath()), StandardCharsets.UTF_8));
             String ver = o.optString("version", "").trim();
             String sha = o.optString("expectedSha256", "").trim().toLowerCase(Locale.ROOT);
             long total = Math.max(bytes, o.optLong("totalBytes", 0L));
@@ -164,7 +166,7 @@ public final class ComponentStorage {
                     .put("expectedSha256", expectedSha256 == null ? "" : expectedSha256.trim().toLowerCase(Locale.ROOT))
                     .put("totalBytes", Math.max(0L, totalBytes))
                     .put("updatedAtMs", System.currentTimeMillis());
-            Files.writeString(partialMetaFile(id).toPath(), o.toString(2), StandardCharsets.UTF_8);
+            Files.write(partialMetaFile(id).toPath(), o.toString(2).getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             throw new IOException("Failed to write partial download metadata", e);
         }
@@ -207,7 +209,7 @@ public final class ComponentStorage {
         File f = activeVersionFile(id);
         if (!f.isFile()) return "";
         try {
-            return Files.readString(f.toPath(), StandardCharsets.UTF_8).trim();
+            return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
         } catch (IOException ignored) {
             return "";
         }
@@ -220,7 +222,7 @@ public final class ComponentStorage {
         if (version == null || version.isBlank()) {
             Files.deleteIfExists(f.toPath());
         } else {
-            Files.writeString(f.toPath(), version.trim(), StandardCharsets.UTF_8);
+            Files.write(f.toPath(), version.trim().getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -336,12 +338,17 @@ public final class ComponentStorage {
         }
 
         // 1. Strict SHA-256 check BEFORE touching any installed files.
+        // Remote manifests MUST supply a valid 64-hex SHA-256 (blank checksum is rejected).
         String actualSha = computeSha256(archiveFile, cancelled);
         checkCancelled(cancelled);
-        if (expectedSha256 != null && !expectedSha256.isBlank()
-                && !expectedSha256.trim().equalsIgnoreCase(actualSha)) {
+        boolean requireSha = !"local-import".equals(source);
+        String trimmedExpected = expectedSha256 == null ? "" : expectedSha256.trim();
+        if (requireSha && !trimmedExpected.matches("[A-Fa-f0-9]{64}")) {
+            throw new VerificationException("<missing-or-invalid-sha256>", actualSha);
+        }
+        if (!trimmedExpected.isEmpty() && !trimmedExpected.equalsIgnoreCase(actualSha)) {
             deleteQuietly(archiveFile);
-            throw new VerificationException(expectedSha256.trim().toLowerCase(Locale.ROOT), actualSha);
+            throw new VerificationException(trimmedExpected.toLowerCase(Locale.ROOT), actualSha);
         }
 
         // 2. Extract into isolated staging/unpack-tmp/
@@ -580,12 +587,17 @@ public final class ComponentStorage {
     }
 
     private static long extractArchive(File archive, File targetDir, AtomicBoolean cancelled) throws IOException {
+        return extractArchive(archive, targetDir, cancelled, MAX_ARCHIVE_FILES, MAX_ARCHIVE_UNPACKED_BYTES);
+    }
+
+    static long extractArchive(File archive, File targetDir, AtomicBoolean cancelled,
+                               int maxFiles, long maxUnpackedBytes) throws IOException {
         if (isZip(archive)) {
-            return extractZip(archive, targetDir, cancelled);
+            return extractZip(archive, targetDir, cancelled, maxFiles, maxUnpackedBytes);
         }
         if (isGzip(archive)) {
             try (InputStream in = new GZIPInputStream(new BufferedInputStream(new FileInputStream(archive)))) {
-                return extractTarStream(in, targetDir, cancelled);
+                return extractTarStream(in, targetDir, cancelled, maxFiles, maxUnpackedBytes);
             }
         }
         if (isZstd(archive)) {
@@ -594,7 +606,7 @@ public final class ComponentStorage {
                 Class<?> zstdClass = Class.forName("com.github.luben.zstd.ZstdInputStream");
                 try (InputStream raw = new BufferedInputStream(new FileInputStream(archive));
                      InputStream zin = (InputStream) zstdClass.getConstructor(InputStream.class).newInstance(raw)) {
-                    return extractTarStream(zin, targetDir, cancelled);
+                    return extractTarStream(zin, targetDir, cancelled, maxFiles, maxUnpackedBytes);
                 }
             } catch (ClassNotFoundException missing) {
                 throw new IOException("Zstd (.tar.zst) archive support is not bundled; please use a .zip or .tar.gz component package.");
@@ -607,13 +619,18 @@ public final class ComponentStorage {
         throw new IOException("Unsupported component archive format (expected .zip or .tar.gz)");
     }
 
-    private static long extractZip(File archive, File targetDir, AtomicBoolean cancelled) throws IOException {
+    private static long extractZip(File archive, File targetDir, AtomicBoolean cancelled,
+                                   int maxFiles, long maxUnpackedBytes) throws IOException {
         Path rootCanonical = targetDir.toPath().toAbsolutePath().normalize();
         long totalBytes = 0L;
+        int entryCount = 0;
         byte[] buf = new byte[1 << 17];
         try (ZipInputStream zin = new ZipInputStream(new BufferedInputStream(new FileInputStream(archive)))) {
             for (ZipEntry entry = zin.getNextEntry(); entry != null; entry = zin.getNextEntry()) {
                 checkCancelled(cancelled);
+                if (++entryCount > maxFiles) {
+                    throw new IOException("Archive entry count exceeded safety limit (" + maxFiles + ")");
+                }
                 String name = normalizeEntryName(entry.getName());
                 if (name == null || name.isEmpty()) continue;
                 Path outPath = rootCanonical.resolve(name).normalize();
@@ -627,8 +644,12 @@ public final class ComponentStorage {
                     try (FileOutputStream out = new FileOutputStream(outPath.toFile())) {
                         for (int n; (n = zin.read(buf)) != -1;) {
                             checkCancelled(cancelled);
-                            out.write(buf, 0, n);
                             totalBytes += n;
+                            if (totalBytes > maxUnpackedBytes) {
+                                throw new IOException("Archive unpacked size exceeded safety limit ("
+                                        + formatMiB(maxUnpackedBytes) + ")");
+                            }
+                            out.write(buf, 0, n);
                         }
                     }
                 }
@@ -639,19 +660,27 @@ public final class ComponentStorage {
     }
 
     /** Minimal POSIX/USTAR tar extractor for `.tar.gz` / `.tar.zst` imports. */
-    private static long extractTarStream(InputStream in, File targetDir, AtomicBoolean cancelled) throws IOException {
+    private static long extractTarStream(InputStream in, File targetDir, AtomicBoolean cancelled,
+                                         int maxFiles, long maxUnpackedBytes) throws IOException {
         Path rootCanonical = targetDir.toPath().toAbsolutePath().normalize();
         byte[] header = new byte[512];
         byte[] buf = new byte[1 << 16];
         long totalBytes = 0L;
+        int entryCount = 0;
         while (true) {
             checkCancelled(cancelled);
             int got = readFullyOrEof(in, header);
             if (got < 512 || isAllZero(header)) break;
+            if (++entryCount > maxFiles) {
+                throw new IOException("Archive entry count exceeded safety limit (" + maxFiles + ")");
+            }
             String rawName = readTarString(header, 0, 100);
             String prefix = readTarString(header, 345, 155);
             String fullName = prefix.isEmpty() ? rawName : prefix + "/" + rawName;
             long size = parseOctal(header, 124, 12);
+            if (size < 0 || size > maxUnpackedBytes) {
+                throw new IOException("Tar entry size exceeded safety limit: " + fullName);
+            }
             byte typeFlag = header[156];
             String name = normalizeEntryName(fullName);
             boolean isDir = typeFlag == '5' || fullName.endsWith("/");
@@ -671,9 +700,13 @@ public final class ComponentStorage {
                             int want = (int) Math.min(buf.length, remaining);
                             int n = in.read(buf, 0, want);
                             if (n <= 0) throw new IOException("Unexpected EOF in tar entry: " + fullName);
+                            totalBytes += n;
+                            if (totalBytes > maxUnpackedBytes) {
+                                throw new IOException("Archive unpacked size exceeded safety limit ("
+                                        + formatMiB(maxUnpackedBytes) + ")");
+                            }
                             out.write(buf, 0, n);
                             remaining -= n;
-                            totalBytes += n;
                         }
                     }
                 } else {
@@ -763,7 +796,7 @@ public final class ComponentStorage {
         File metaFile = new File(dir, META_FILE);
         if (!metaFile.isFile()) return null;
         try {
-            String text = Files.readString(metaFile.toPath(), StandardCharsets.UTF_8);
+            String text = new String(Files.readAllBytes(metaFile.toPath()), StandardCharsets.UTF_8);
             return parseMetaJson(text);
         } catch (Exception ignored) {
             return null;
@@ -798,7 +831,7 @@ public final class ComponentStorage {
                     .put("unpackedBytes", meta.unpackedBytes())
                     .put("installedAtMs", meta.installedAtMs())
                     .put("source", meta.source());
-            Files.writeString(new File(dir, META_FILE).toPath(), o.toString(2), StandardCharsets.UTF_8);
+            Files.write(new File(dir, META_FILE).toPath(), o.toString(2).getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             throw new IOException("Failed to write component metadata", e);
         }
