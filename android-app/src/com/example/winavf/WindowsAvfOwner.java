@@ -15,9 +15,10 @@ import java.util.function.IntConsumer;
 /** Shared AVF launch path for the verified Windows serial-console configuration. */
 final class WindowsAvfOwner {
     // Retain the platform owner for the lifetime of its Binder and VM.
-    private final Object serviceHolder;
-    private final Object service;
-    private final Object parcel;
+    private Object serviceHolder;
+    private Object service;
+    private Object rawConfig;
+    private Object parcel;
     private final Method create;
     private Binder lifecycleCallback;
 
@@ -83,6 +84,7 @@ final class WindowsAvfOwner {
     }
 
     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
+        rawConfig = raw;
         Class<?> parcelType = AvfCapabilities.type("android.system.virtualizationservice.VirtualMachineConfig");
         parcel = AvfCapabilities.invoke(AvfCapabilities.requiredMethod(parcelType, "rawConfig", raw.getClass()), null, raw);
         Class<?> owner = AvfCapabilities.type("android.system.virtualmachine.VirtualizationService");
@@ -98,7 +100,60 @@ final class WindowsAvfOwner {
 
     Object create(ParcelFileDescriptor serialOut, ParcelFileDescriptor serialIn,
                   ParcelFileDescriptor log) throws ReflectiveOperationException {
-        return AvfCapabilities.invoke(create, service, parcel, serialOut, serialIn, log, null);
+        try {
+            return AvfCapabilities.invoke(create, service, parcel, serialOut, serialIn, log, null);
+        } finally {
+            // Binder already duplicated the rawConfig FDs into virtmgr; close our client-side copies
+            // immediately so unlinking the disk image can never be pinned open by this Java process.
+            closeInputFds();
+        }
+    }
+
+    /** Closes all client-side ParcelFileDescriptors created by {@code VirtualMachineConfig.toVsRawConfig()}. */
+    void closeInputFds() {
+        Object raw = rawConfig;
+        rawConfig = null;
+        parcel = null;
+        if (raw == null) return;
+        closePfdField(raw, "kernel");
+        closePfdField(raw, "initrd");
+        closePfdField(raw, "bootloader");
+        try {
+            var disksField = raw.getClass().getField("disks");
+            Object disksObj = disksField.get(raw);
+            if (disksObj instanceof Object[] disks) {
+                for (Object disk : disks) {
+                    if (disk != null) closePfdField(disk, "image");
+                }
+            } else if (disksObj instanceof Iterable<?> iterable) {
+                for (Object disk : iterable) {
+                    if (disk != null) closePfdField(disk, "image");
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {}
+    }
+
+    private static void closePfdField(Object target, String fieldName) {
+        try {
+            var field = target.getClass().getField(fieldName);
+            Object val = field.get(target);
+            if (val instanceof ParcelFileDescriptor pfd) {
+                try { pfd.close(); } catch (java.io.IOException ignored) {}
+                field.set(target, null);
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {}
+    }
+
+    /** Releases all native/Binder handles owned by this VM session after it stops. */
+    void close() {
+        closeInputFds();
+        lifecycleCallback = null;
+        service = null;
+        Object holder = serviceHolder;
+        serviceHolder = null;
+        if (holder instanceof AutoCloseable closeable) {
+            try { closeable.close(); } catch (Exception ignored) {}
+        }
     }
 
     void start(Object vm) throws ReflectiveOperationException { callVm(vm, "start"); }

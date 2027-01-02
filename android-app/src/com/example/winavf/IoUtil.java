@@ -10,10 +10,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.net.Socket;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 
 /**
  * Small stream and file helpers used by the media and probe paths.
@@ -82,10 +86,34 @@ final class IoUtil {
             }
             if (!target.delete()) throw new IOException("Could not delete the workspace directory: " + target.getName());
         } else {
+            if (length >= (1L << 20)) {
+                truncateQuietly(target.toPath());
+            }
             if (!target.delete()) throw new IOException("Could not delete the workspace file: " + target.getName());
             released += length;
         }
         return released;
+    }
+
+    /**
+     * Truncates a regular file to 0 bytes before deleting it so the filesystem reclaims all
+     * data blocks immediately even if an external process or GC-pending FD still references the inode.
+     */
+    static void truncateAndDelete(Path path) throws IOException {
+        if (path == null || !Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return;
+        if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            truncateQuietly(path);
+        }
+        Files.deleteIfExists(path);
+    }
+
+    private static void truncateQuietly(Path path) {
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            ch.truncate(0L);
+            ch.force(false);
+        } catch (IOException | RuntimeException ignored) {
+            // Fall through to normal unlink if read-only or already removed.
+        }
     }
 
     static void publishFile(File staging, File target) throws IOException {

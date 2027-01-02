@@ -253,6 +253,10 @@ class WindowsHybridInstallerTest {
         WindowsSetupLayout.resetToFresh(disk)
         assertEquals(expected48, disk.toFile().length())
         assertEquals(WindowsSetupLayout.State.FRESH, WindowsSetupLayout.read(disk))
+
+        // Truncate-before-delete reclaims file blocks immediately even if an FD is held open
+        IoUtil.truncateAndDelete(disk)
+        assertFalse(disk.toFile().exists())
     }
 
     @Test

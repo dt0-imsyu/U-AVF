@@ -361,6 +361,10 @@ final class WindowsSetupRuntime {
                             try { avf.stop(vm); } catch (Exception ignored) {}
                             vm = null;
                         }
+                        if (avf != null) {
+                            avf.close();
+                            avf = null;
+                        }
                         useHugepages = false;
                         avf = new WindowsAvfOwner(WindowsAvfOwner.rawConfig(context, wrapper, disk,
                                 effectiveAvf.memoryBytes(), AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()),
@@ -419,6 +423,14 @@ final class WindowsSetupRuntime {
                     Log.w(TAG, "Windows Setup VM stop failed", failure);
                     synchronized (this) { retainedAfterStopFailure = stoppingVm; }
                 }
+            }
+            WindowsAvfOwner ownerToClose;
+            synchronized (this) {
+                ownerToClose = retainedAfterStopFailure == null ? avf : null;
+                if (ownerToClose != null) avf = null;
+            }
+            if (ownerToClose != null) {
+                ownerToClose.close();
             }
             if (recoveryStaging != null && retainedAfterStopFailure == null) {
                 if (WindowsAvfOwner.isDebuggableQa(context)) saveRecoveryReport(recoveryStaging);

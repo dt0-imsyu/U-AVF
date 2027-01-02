@@ -157,6 +157,12 @@ public final class VmRuntimeService extends Service {
         }
     }
 
+    static synchronized void clearStoppedWindows() {
+        if (windowsSetup != null && !windowsSetupBusy()) {
+            windowsSetup = null;
+        }
+    }
+
     private static synchronized void ended(Context context,Object vm) {
         if(activeVm==vm) {
             activeVm=null;

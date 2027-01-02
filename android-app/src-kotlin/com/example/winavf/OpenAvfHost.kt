@@ -2244,6 +2244,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
 
     override fun transitionWait() { activity.composeTransitionWait(); refresh() }
     override fun transitionStop() {
+        if (state.installActive || state.winInstall.active) {
+            cancelInstall()
+            return
+        }
         if (state.shuttingDown) activity.composeForceStopNow()
         else activity.composeTransitionStop()
         refresh()
@@ -2293,10 +2297,24 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     }
 
     override fun deleteComponentVersion(id: String, version: String) {
-        if (ComponentManager.get(activity).deleteVersion(id, version)) {
-            showMessage("${strings["comp_version_deleted"]}: v$version")
-        }
-        refresh()
+        val item = state.components.firstOrNull { it.id == id }
+        val compName = item?.name ?: id
+        dialogConfirm(
+            title = strings["comp_remove_title"],
+            body = if (langCode == "ru") {
+                "Удалить сохранённую версию v$version компонента «$compName»?"
+            } else {
+                "Delete saved version v$version of $compName?"
+            },
+            confirmLabel = strings["btn_delete"],
+            destructive = true,
+            onConfirm = Runnable {
+                if (ComponentManager.get(activity).deleteVersion(id, version)) {
+                    showMessage("${strings["comp_version_deleted"]}: v$version")
+                }
+                refresh()
+            },
+        )
     }
 
     override fun cancelQueuedComponent(id: String) {

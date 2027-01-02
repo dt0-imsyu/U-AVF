@@ -257,21 +257,24 @@ final class WindowsSetupFlow {
         refresh.run();
         new Thread(() -> {
             String failure = "";
+            long reclaimedBytes = 0L;
             try {
+                VmRuntimeService.clearStoppedWindows();
+                File root = activity.getFilesDir();
+                long freeBefore = root.getUsableSpace();
                 Path disk = WindowsSetupDisk.workspace(activity);
                 if (Files.exists(disk, LinkOption.NOFOLLOW_LINKS)
                         && !Files.isRegularFile(disk, LinkOption.NOFOLLOW_LINKS)) {
                     throw new IOException("Unexpected Windows workspace path");
                 }
                 WindowsSetupDisk.removeInterruptedPreparation(activity);
-                Files.deleteIfExists(disk);
+                IoUtil.truncateAndDelete(disk);
                 // The runtime directory holds the extracted wrapper, the UART helper
                 // and the KD logs. It survived deletion and kept the space allocated.
-                File root = activity.getFilesDir();
                 IoUtil.deleteTree(root, new File(root, "windows-setup-runtime"));
                 IoUtil.deleteTree(root, new File(root, "payload"));
                 WindowsSetupDisk.clearGeneratedTools(activity);
-                new File(root, "windows-driver-sync.img").delete();
+                IoUtil.truncateAndDelete(new File(root, "windows-driver-sync.img").toPath());
                 WindowsWorkspaceConfig.file(root).delete();
                 preparedBoot = null;
                 hybridInstallFlow = false;
@@ -282,15 +285,26 @@ final class WindowsSetupFlow {
                     activity.getPreferences(0).edit().remove("windows_workspace_title")
                             .remove("last_display_windows").apply();
                 }
+                reclaimedBytes = Math.max(0L, root.getUsableSpace() - freeBefore);
+                Log.i("UAVF-Windows-Setup", "Deleted Windows workspace; reclaimedBytes=" + reclaimedBytes);
             } catch (IOException error) {
                 failure = IoUtil.rootMessage(error);
             }
             String result = failure;
+            long freed = reclaimedBytes;
             resettingWorkspace = false;
             progress = new Progress(null, result);
             notifyCompose();
             activity.runOnUiThread(() -> {
                 notifyCompose();
+                OpenAvfHost host = OpenAvfHost.active();
+                if (result.isEmpty() && !reinstall && host != null) {
+                    String msg = freed >= (64L << 20)
+                            ? String.format(java.util.Locale.US, "Воркспейс удалён · освобождено %.1f ГБ",
+                                    freed / (double) (1L << 30))
+                            : "Воркспейс удалён";
+                    host.notifyUser(msg);
+                }
                 if (!screenActive.getAsBoolean()) return;
                 refresh.run();
                 if (!result.isEmpty()) notice(result);
