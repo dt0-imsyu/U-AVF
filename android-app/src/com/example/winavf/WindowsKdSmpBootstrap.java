@@ -76,7 +76,29 @@ final class WindowsKdSmpBootstrap {
     }
 
     private static final int PC = 264, SP = 256, PAGE = 4096;
+    private static final long GUEST_RAM_BASE = 0x80000000L;
+    // Allow up to 16 GiB of guest RAM above crosvm's 2 GiB base (covers 4/6/8+ GiB VMs).
+    private static final long GUEST_RAM_LIMIT = GUEST_RAM_BASE + (16L << 30);
     private static final int BRK = 0xd43e0000;
+
+    enum PmuDecision { SKIP_FALLBACK, PASS_NO_CAP, CAP_TO_20 }
+
+    /**
+     * Evaluates BSP PMCR_EL0 counter count across any ARM64 CPU (MT6899 / Cortex-A725,
+     * MT6991 / Cortex-X925, Tensor, Exynos, Snapdragon) without hardcoding MIDR_EL1.
+     */
+    static PmuDecision evaluateBspPmu(long rawCpuReg, long pmcr) {
+        int cpu = (int) rawCpuReg; // Windows HAL tests w<cpu> (lower 32 bits)
+        int counters = (int) ((pmcr >>> 11) & 31);
+        if (cpu != 0 || counters <= 0 || counters > 31) {
+            return PmuDecision.SKIP_FALLBACK;
+        }
+        return counters > 20 ? PmuDecision.CAP_TO_20 : PmuDecision.PASS_NO_CAP;
+    }
+
+    static boolean isValidGuestRamAddress(long address, long alignmentMask) {
+        return address >= GUEST_RAM_BASE && address < GUEST_RAM_LIMIT && (address & alignmentMask) == 0;
+    }
     private static final byte[] PUBLISH = HexFormat.of().parseHex(
             "307a0bd510820091307a0bd510820091307a0bd510820091307a0bd59f3f03d5df3f03d500003ed4");
     private final WindowsKdSession kd;
@@ -131,12 +153,14 @@ final class WindowsKdSmpBootstrap {
             case PMU -> {
                 long midr = x(registers, plan.pmuMidrReg());
                 long pmcr = x(registers, plan.pmuPmcrReg());
-                int cpu = (int) x(registers, plan.pmuCpuReg());
+                long rawCpu = x(registers, plan.pmuCpuReg());
+                int cpu = (int) rawCpu;
                 int counters = (int) ((pmcr >>> 11) & 31);
-                if (cpu != 0 || counters <= 0 || counters > 31) {
+                PmuDecision decision = evaluateBspPmu(rawCpu, pmcr);
+                if (decision == PmuDecision.SKIP_FALLBACK) {
                     // MT6899 / hypervisors hiding PMU counters report PMCR_EL0.N == 0
-                    // (or non-zero upper bits on w<cpu>). Skip the >20 counter cap safely
-                    // instead of aborting Windows SMP bootstrap.
+                    // (or non-BSP call). Skip the >20 counter cap safely instead of
+                    // aborting Windows SMP bootstrap.
                     android.util.Log.w("UAVF-Windows-Setup",
                             "BSP PMU fallback (skipping counter cap): cpu=" + cpu
                             + " midr=0x" + Long.toHexString(midr)
@@ -145,7 +169,7 @@ final class WindowsKdSmpBootstrap {
                 } else {
                     android.util.Log.i("UAVF-Windows-Setup", "BSP PMU midr=0x"
                             + Long.toHexString(midr) + " counters=" + counters);
-                    if (counters > 20) probe(Stop.ALLOCATE_PMU);
+                    if (decision == PmuDecision.CAP_TO_20) probe(Stop.ALLOCATE_PMU);
                 }
             }
             case ALLOCATE_PMU -> {
@@ -200,7 +224,7 @@ final class WindowsKdSmpBootstrap {
 
     private void mapRuntime(ByteBuffer registers, long pc) throws IOException {
         long candidate = x(registers, 19), mapped = x(registers, 20);
-        if (candidate < 0x80000000L || candidate > 0xffff8000L || (candidate & 4095) != 0) {
+        if (!isValidGuestRamAddress(candidate, 4095L)) {
             android.util.Log.w("UAVF-Windows-Setup", "EFI callback rejected: physical=0x"
                     + Long.toUnsignedString(candidate, 16)
                     + " pc=0x" + Long.toUnsignedString(pc, 16)
@@ -228,8 +252,8 @@ final class WindowsKdSmpBootstrap {
         int cpu = lastCpu + 1;
         require(runtime != 0 && cpu <= maxCpu() && cpuOnContext == null && x(registers, 0) == 0xc4000003L
                 && x(registers, 1) == cpu && x(registers, 15) == base + plan.psciHvcHandler()
-                && entry >= 0x80000000L && entry < 0x180000000L && (entry & 3) == 0
-                && context >= 0x80000000L && context < 0x180000000L && (context & 0xfffL) == 0,
+                && isValidGuestRamAddress(entry, 3L)
+                && isValidGuestRamAddress(context, 0xfffL),
                 "CPU_ON operands");
         long offset = cpu * PAGE;
         var template = littleEndian(new byte[64]);

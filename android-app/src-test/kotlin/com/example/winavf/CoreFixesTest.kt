@@ -133,4 +133,36 @@ class CoreFixesTest {
         }
         assertTrue(absent)
     }
+
+    @Test
+    fun windowsSmpBspPmuAndGuestRamBounds_issue8Regression() {
+        // Issue #8 (Xiaomi 24129RT7CC / MT6899): non-MT6991 CPUs must never fail BSP PMU validation.
+        // PMCR_EL0.N lives in bits [15:11].
+        fun pmcrWithCounters(n: Int): Long = (n.toLong() and 31L) shl 11
+
+        // 0 counters (hypervisor hides PMU) -> safe fallback, never abort
+        assertEquals(WindowsKdSmpBootstrap.PmuDecision.SKIP_FALLBACK,
+            WindowsKdSmpBootstrap.evaluateBspPmu(0L, pmcrWithCounters(0)))
+        // 6 or 20 counters (e.g. Cortex-A725 on MT6899, Tensor, Exynos) -> pass without cap
+        assertEquals(WindowsKdSmpBootstrap.PmuDecision.PASS_NO_CAP,
+            WindowsKdSmpBootstrap.evaluateBspPmu(0L, pmcrWithCounters(6)))
+        assertEquals(WindowsKdSmpBootstrap.PmuDecision.PASS_NO_CAP,
+            WindowsKdSmpBootstrap.evaluateBspPmu(0L, pmcrWithCounters(20)))
+        // Upper 32 bits non-zero in x<cpu> while w<cpu> == 0 -> still BSP (0)
+        assertEquals(WindowsKdSmpBootstrap.PmuDecision.PASS_NO_CAP,
+            WindowsKdSmpBootstrap.evaluateBspPmu(0xFFFF_0000_0000_0000UL.toLong(), pmcrWithCounters(6)))
+        // >20 counters (e.g. 31 on Cortex-X925) -> cap to 20
+        assertEquals(WindowsKdSmpBootstrap.PmuDecision.CAP_TO_20,
+            WindowsKdSmpBootstrap.evaluateBspPmu(0L, pmcrWithCounters(31)))
+        // Non-BSP CPU -> skip fallback
+        assertEquals(WindowsKdSmpBootstrap.PmuDecision.SKIP_FALLBACK,
+            WindowsKdSmpBootstrap.evaluateBspPmu(1L, pmcrWithCounters(31)))
+
+        // Guest RAM bounds must cover 6 GiB / 8 GiB VMs (e.g. 16 GiB RAM phones like Xiaomi 24129RT7CC)
+        assertTrue(WindowsKdSmpBootstrap.isValidGuestRamAddress(0x80000000L, 0xfffL))
+        assertTrue(WindowsKdSmpBootstrap.isValidGuestRamAddress(0x1C0000000L, 3L))     // inside 6 GiB VM
+        assertTrue(WindowsKdSmpBootstrap.isValidGuestRamAddress(0x27FFF0000L, 0xfffL)) // inside 8 GiB VM
+        assertFalse(WindowsKdSmpBootstrap.isValidGuestRamAddress(0x7FFFF000L, 0xfffL)) // below guest RAM
+        assertFalse(WindowsKdSmpBootstrap.isValidGuestRamAddress(0x1C0000001L, 3L))    // unaligned
+    }
 }
