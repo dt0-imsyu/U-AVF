@@ -19,11 +19,15 @@ import java.util.zip.CRC32;
 final class WindowsSetupLayout {
     static final int SECTOR = 512;
     static final int TABLE_BYTES = 128 * 128;
+    static final long GIB = 1024L * 1024 * 1024;
     static final long MEDIA_BYTES = 9126805504L;
-    static final long TARGET_BYTES = MEDIA_BYTES + 64L * 1024 * 1024 * 1024;
+    static final int MIN_DISK_GIB = 28;
+    static final int DEFAULT_DISK_GIB = 64;
+    static final int MAX_DISK_GIB = 256;
+    static final long TARGET_BYTES = MEDIA_BYTES + DEFAULT_DISK_GIB * GIB;
+    static final long MIN_TARGET_BYTES = MEDIA_BYTES + 24L * GIB;
     static final long RECOVERY_BYTES = 3L * 1024 * 1024 * 1024;
     private static final long LAST_LBA = TARGET_BYTES / SECTOR - 1;
-    private static final long LAST_USABLE = LAST_LBA - 33;
     private static final long TARGET_START = MEDIA_BYTES / SECTOR;
     private static final String FRESH_SHA =
             "5f364daa0d62768e0f46108973f743d1a3b9b5bd29e77ecb60cccd123f23e02e";
@@ -41,12 +45,132 @@ final class WindowsSetupLayout {
 
     private WindowsSetupLayout() {}
 
+    /** Total raw image size in bytes for a requested Windows C: capacity in GiB. */
+    static long totalBytesForDiskGib(int diskSizeGib) {
+        int clamped = Math.max(MIN_DISK_GIB, Math.min(MAX_DISK_GIB, diskSizeGib));
+        return MEDIA_BYTES + clamped * GIB;
+    }
+
+    /** Returns the Windows target capacity in GiB for an existing workspace raw file. */
+    static int diskGibForTotalBytes(long totalBytes) {
+        if (totalBytes <= MEDIA_BYTES) return 0;
+        return (int) Math.round((totalBytes - MEDIA_BYTES) / (double) GIB);
+    }
+
+    static boolean isSupportedDiskSize(long totalBytes) {
+        return totalBytes >= MIN_TARGET_BYTES
+                && totalBytes <= MEDIA_BYTES + MAX_DISK_GIB * GIB
+                && (totalBytes % SECTOR) == 0;
+    }
+
     /** Create the same GPT layout as the verified setup template, with a blank source and target. */
     static void createFresh(Path staging) throws IOException {
-        Geometry geometry = freshGeometry();
-        if (verify(geometry.prefix(), geometry.entries(), geometry.tail()) != 0)
+        createFresh(staging, DEFAULT_DISK_GIB);
+    }
+
+    /** Create a sparse fresh GPT disk with the requested Windows partition capacity in GiB. */
+    static void createFresh(Path staging, int diskSizeGib) throws IOException {
+        long totalBytes = totalBytesForDiskGib(diskSizeGib);
+        long lastLba = totalBytes / SECTOR - 1;
+        Geometry geometry = freshGeometry(lastLba);
+        if (verify(geometry.prefix(), geometry.entries(), geometry.tail(), lastLba) != 0)
             throw new IOException("Generated Windows Setup GPT is not fresh");
-        createDisk(staging, TARGET_BYTES, geometry);
+        createDisk(staging, totalBytes, geometry);
+    }
+
+    /**
+     * Safely expands an existing Windows sparse virtual disk to {@code newDiskSizeGib} GiB:
+     * validates current GPT, zeroes the old backup GPT, extends the sparse file, and writes
+     * updated primary and backup GPT headers with the expanded lastUsableLba.
+     */
+    static void expandDisk(Path disk, int newDiskSizeGib) throws IOException {
+        long newTotalBytes = totalBytesForDiskGib(newDiskSizeGib);
+        try (FileChannel ch = FileChannel.open(disk, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            long oldTotalBytes = ch.size();
+            if (!isSupportedDiskSize(oldTotalBytes)) {
+                throw new IOException("Unexpected Windows Setup disk size");
+            }
+            if (newTotalBytes <= oldTotalBytes) {
+                throw new IOException("New disk size must be larger than current size");
+            }
+            long oldLastLba = oldTotalBytes / SECTOR - 1;
+            byte[] prefix = readAt(ch, 0, 2 * SECTOR);
+            byte[] entries = readAt(ch, 2 * SECTOR, TABLE_BYTES);
+            byte[] oldTail = readAt(ch, oldTotalBytes - (TABLE_BYTES + SECTOR), TABLE_BYTES + SECTOR);
+            // Validate existing GPT before touching any byte.
+            verify(prefix, entries, oldTail, oldLastLba);
+
+            long newLastLba = newTotalBytes / SECTOR - 1;
+            Geometry updated = geometry(entries, newLastLba, DISK_GUID);
+            // Validate updated GPT in memory before writing.
+            verify(updated.prefix(), updated.entries(), updated.tail(), newLastLba);
+
+            // Clear old backup GPT table + header so Windows Disk Management sees clean unallocated space.
+            ch.position(oldTotalBytes - (TABLE_BYTES + SECTOR));
+            write(ch, new byte[TABLE_BYTES + SECTOR]);
+            // Write new backup GPT at the new end of the sparse file (extends file sparsely).
+            ch.position(newTotalBytes - updated.tail().length);
+            write(ch, updated.tail());
+            // Update protective MBR + primary GPT header + entries.
+            ch.position(0);
+            write(ch, updated.prefix());
+            write(ch, updated.entries());
+            ch.force(true);
+        }
+    }
+
+    /**
+     * Resets an interrupted Windows Setup disk back to {@link State#FRESH} while keeping Partition 1
+     * (the 8.5 GiB FAT32 Setup ESP containing WinPE and `sources/install*.swm`) 100% intact.
+     * This lets an interrupted WinPE/DISM installation resume cleanly in seconds without re-splitting
+     * the 7+ GiB `install.wim`.
+     */
+    static void resetToFresh(Path disk) throws IOException {
+        try (FileChannel ch = FileChannel.open(disk, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            long totalBytes = ch.size();
+            if (!isSupportedDiskSize(totalBytes)) {
+                throw new IOException("Unexpected Windows Setup disk size");
+            }
+            long lastLba = totalBytes / SECTOR - 1;
+            byte[] prefix = readAt(ch, 0, 2 * SECTOR);
+            byte[] entries = readAt(ch, 2 * SECTOR, TABLE_BYTES);
+            byte[] tail = readAt(ch, totalBytes - (TABLE_BYTES + SECTOR), TABLE_BYTES + SECTOR);
+            // Verify Partition 1 (Setup ESP) and disk GUID are valid before resetting target partitions.
+            long firstBasic = verify(prefix, entries, tail, lastLba);
+            if (firstBasic == 0) return; // Already FRESH
+
+            Geometry fresh = freshGeometry(lastLba);
+            if (verify(fresh.prefix(), fresh.entries(), fresh.tail(), lastLba) != 0) {
+                throw new IOException("Generated fresh GPT verification failed");
+            }
+            // Wipe any leftover NTFS/MSR boot header after the Setup ESP so WinPE DiskPart starts clean.
+            byte[] zeroBlock = new byte[64 * 1024];
+            if (firstBasic > 0 && firstBasic * SECTOR + zeroBlock.length <= totalBytes - fresh.tail().length) {
+                ch.position(firstBasic * SECTOR);
+                write(ch, zeroBlock);
+            }
+            long defaultNtfsPos = 8929280L * 1024L; // offset=8929280 KB used by INSTALL.CMD
+            if (defaultNtfsPos >= MEDIA_BYTES && defaultNtfsPos + zeroBlock.length <= totalBytes - fresh.tail().length) {
+                ch.position(defaultNtfsPos);
+                write(ch, zeroBlock);
+            }
+            ch.position(0);
+            write(ch, fresh.prefix());
+            write(ch, fresh.entries());
+            ch.position(totalBytes - fresh.tail().length);
+            write(ch, fresh.tail());
+            ch.force(true);
+        }
+    }
+
+    private static byte[] readAt(FileChannel ch, long pos, int len) throws IOException {
+        byte[] buf = new byte[len];
+        ByteBuffer bb = ByteBuffer.wrap(buf);
+        ch.position(pos);
+        while (bb.hasRemaining()) {
+            if (ch.read(bb) <= 0) throw new IOException("Unexpected EOF reading Windows Setup GPT");
+        }
+        return buf;
     }
 
     /** A second, uniquely identified disk containing only a Windows recovery ESP. */
@@ -84,9 +208,13 @@ final class WindowsSetupLayout {
     }
 
     static Geometry freshGeometry() {
+        return freshGeometry(LAST_LBA);
+    }
+
+    static Geometry freshGeometry(long lastLba) {
         byte[] entries = new byte[TABLE_BYTES];
         System.arraycopy(SOURCE_ENTRY, 0, entries, 0, SOURCE_ENTRY.length);
-        return geometry(entries, LAST_LBA, DISK_GUID);
+        return geometry(entries, lastLba, DISK_GUID);
     }
 
     private static Geometry geometry(byte[] entries, long lastLba, byte[] diskGuid) {
@@ -129,14 +257,16 @@ final class WindowsSetupLayout {
 
     static Inspection inspect(Path disk) throws IOException {
         try (RandomAccessFile file = new RandomAccessFile(disk.toFile(), "r")) {
-            if (file.length() != TARGET_BYTES) throw new IOException("Unexpected Windows Setup disk size");
+            long totalBytes = file.length();
+            if (!isSupportedDiskSize(totalBytes)) throw new IOException("Unexpected Windows Setup disk size");
+            long lastLba = totalBytes / SECTOR - 1;
             byte[] prefix = new byte[2 * SECTOR], tail = new byte[TABLE_BYTES + SECTOR];
             byte[] entries = new byte[TABLE_BYTES];
             file.readFully(prefix);
             file.readFully(entries);
-            file.seek(TARGET_BYTES - tail.length);
+            file.seek(totalBytes - tail.length);
             file.readFully(tail);
-            long firstBasic = verify(prefix, entries, tail);
+            long firstBasic = verify(prefix, entries, tail, lastLba);
             if (firstBasic == 0) return new Inspection(State.FRESH, null, null);
             if (firstBasic < 0) return new Inspection(State.PARTITIONED, null, null);
             byte[] sector = new byte[SECTOR];
@@ -162,29 +292,37 @@ final class WindowsSetupLayout {
                 && sector[510] == 0x55 && sector[511] == (byte) 0xaa;
     }
 
-    /** Returns zero for fresh GPT, -1 without a basic partition, or the basic partition LBA. */
+    /** Backwards-compatible verify for default 64 GiB geometry. */
     static long verify(byte[] prefix, byte[] entries, byte[] tail) throws IOException {
+        return verify(prefix, entries, tail, LAST_LBA);
+    }
+
+    /** Returns zero for fresh GPT, -1 without a basic partition, or the basic partition LBA. */
+    static long verify(byte[] prefix, byte[] entries, byte[] tail, long lastLba) throws IOException {
+        long lastUsable = lastLba - 33;
         if (Arrays.mismatch(entries, 0, TABLE_BYTES, tail, 0, TABLE_BYTES) != -1) {
             throw new IOException("Windows Setup primary and backup GPT tables differ");
         }
-        MessageDigest digest;
-        try { digest = MessageDigest.getInstance("SHA-256"); }
-        catch (NoSuchAlgorithmException absent) { throw new AssertionError(absent); }
-        digest.update(prefix);
-        digest.update(tail);
-        if (FRESH_SHA.equals(HexFormat.of().formatHex(digest.digest()))) return 0;
+        if (lastLba == LAST_LBA) {
+            MessageDigest digest;
+            try { digest = MessageDigest.getInstance("SHA-256"); }
+            catch (NoSuchAlgorithmException absent) { throw new AssertionError(absent); }
+            digest.update(prefix);
+            digest.update(tail);
+            if (FRESH_SHA.equals(HexFormat.of().formatHex(digest.digest()))) return 0;
+        }
 
         byte[] primary = Arrays.copyOfRange(prefix, SECTOR, 2 * SECTOR);
         byte[] backup = Arrays.copyOfRange(tail, TABLE_BYTES, TABLE_BYTES + SECTOR);
         var mbr = littleEndian(prefix);
         if (prefix[450] != (byte) 0xee || mbr.getInt(454) != 1
-                || Integer.toUnsignedLong(mbr.getInt(458)) != LAST_LBA
+                || Integer.toUnsignedLong(mbr.getInt(458)) != lastLba
                 || prefix[510] != 0x55 || prefix[511] != (byte) 0xaa) {
             throw new IOException("Invalid Windows Setup protective MBR");
         }
         int tableCrc = crc(entries, entries.length);
-        verifyHeader(primary, 1, LAST_LBA, 2, tableCrc);
-        verifyHeader(backup, LAST_LBA, 1, LAST_LBA - 32, tableCrc);
+        verifyHeader(primary, 1, lastLba, 2, lastUsable, tableCrc);
+        verifyHeader(backup, lastLba, 1, lastLba - 32, lastUsable, tableCrc);
         if (Arrays.mismatch(primary, 56, 72, DISK_GUID, 0, 16) != -1
                 || Arrays.mismatch(backup, 56, 72, DISK_GUID, 0, 16) != -1
                 || Arrays.mismatch(entries, 0, 128, SOURCE_ENTRY, 0, 128) != -1) {
@@ -200,7 +338,7 @@ final class WindowsSetupLayout {
             if (typeLo == 0 && typeHi == 0) continue;
             hasTarget = true;
             long start = table.getLong(offset + 32), end = table.getLong(offset + 40);
-            if (start <= previousEnd || end < start || end > LAST_USABLE) {
+            if (start <= previousEnd || end < start || end > lastUsable) {
                 throw new IOException("Windows Setup target partition escapes the approved space");
             }
             previousEnd = end;
@@ -211,17 +349,23 @@ final class WindowsSetupLayout {
                 default -> throw new IOException("Unexpected Windows Setup partition type");
             }
         }
-        if (!hasTarget) throw new IOException("Unexpected first-boot GPT identity");
+        if (!hasTarget) {
+            // Structurally valid fresh GPT for any supported disk size (only SOURCE_ENTRY present).
+            for (int i = 128; i < entries.length; i++) {
+                if (entries[i] != 0) throw new IOException("Unexpected first-boot GPT identity");
+            }
+            return 0;
+        }
         return firstBasic;
     }
 
     private static void verifyHeader(byte[] sector, long self, long alternate, long entries,
-                                     int tableCrc) throws IOException {
+                                     long lastUsable, int tableCrc) throws IOException {
         var header = littleEndian(sector);
         if (Arrays.mismatch(sector, 0, 8, GPT_SIGNATURE, 0, 8) != -1
                 || header.getInt(12) != 92 || header.getLong(24) != self
                 || header.getLong(32) != alternate || header.getLong(40) != 34
-                || header.getLong(48) != LAST_USABLE || header.getLong(72) != entries
+                || header.getLong(48) != lastUsable || header.getLong(72) != entries
                 || header.getInt(80) != 128 || header.getInt(84) != 128
                 || header.getInt(88) != tableCrc) {
             throw new IOException("Invalid Windows Setup GPT geometry");

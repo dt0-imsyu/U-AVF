@@ -138,6 +138,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       this.page.requestFocus();
       if (!this.windowsSetup.handleFirmwareControl(this.getIntent(), this.lifecycle))
          this.diagnosticCommands.handle(this.getIntent());
+      this.handleRemoteTestIsoIntent(this.getIntent());
       this.restoreProductNavigation(savedState);
       guestSession.reconnectRunningFrameVmIfPresent();
       if (savedState == null) {
@@ -145,10 +146,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
          var app = this.getApplicationContext();
          var prefs = this.getPreferences(0);
          boolean lastWin = this.selectedProfile == LaunchProfile.WINDOWS;
-         int lastRamMb = lastWin ? 4096 : Math.max(2, Math.min(6, prefs.getInt("linux_ram_gib", 4))) * 1024;
-         int lastCpu = lastWin ? Runtime.getRuntime().availableProcessors()
+         var lastWinCfg = com.example.winavf.windows.WindowsWorkspaceConfig.load(app.getFilesDir());
+         int lastRamMb = lastWin ? Math.max(4, lastWinCfg.ramGib()) * 1024
+               : Math.max(2, Math.min(6, prefs.getInt("linux_ram_gib", 4))) * 1024;
+         int lastCpu = lastWin ? (lastWinCfg.oneCpu() ? 1 : Runtime.getRuntime().availableProcessors())
                : (prefs.getBoolean("linux_one_cpu", false) ? 1 : Runtime.getRuntime().availableProcessors());
-         String lastGfx = lastWin ? "mavk" : prefs.getString(GraphicsProfile.PREFERENCE, "llvmpipe");
+         String lastGfx = lastWin ? (lastWinCfg.gpuAccelEnabled() ? "mavk" : "software")
+               : prefs.getString(GraphicsProfile.PREFERENCE, "llvmpipe");
          ProcessExitMonitor.checkPreviousExitAsync(app, this.compatibility.sharing(),
                lastWin ? "windows" : "ubuntu", lastGfx, lastCpu, lastRamMb, this.diagnostics);
          new Thread(() -> {
@@ -156,6 +160,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                WindowsSetupDisk.removeInterruptedPreparation(app);
             } catch (IOException error) {
                Log.w("UAVF-Windows-Setup", "Could not remove interrupted ISO preparation", error);
+            }
+            if (VmRuntimeService.runningVm() == null && !isManagedVmRunning()) {
+               cleanupTemporaryLiveCache(app);
             }
          }, "U-AVF-ISO-cleanup").start();
       }
@@ -224,15 +231,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       Context app = getApplicationContext();
       String reportId = CompatibilityReportSchema.testId(java.time.Instant.now());
       var prefs = this.getPreferences(0);
+      var winCfg = com.example.winavf.windows.WindowsWorkspaceConfig.load(app.getFilesDir());
       String graphicsProfile = windows
-            ? "mavk"
+            ? (winCfg.gpuAccelEnabled() ? "mavk" : "software")
             : (prefs.getBoolean("linux_current_boot_mavk", false) ? "mavk"
                : prefs.getString(GraphicsProfile.PREFERENCE, "llvmpipe"));
       int vcpuCount = windows
-            ? Runtime.getRuntime().availableProcessors()
+            ? (winCfg.oneCpu() ? 1 : Runtime.getRuntime().availableProcessors())
             : (prefs.getBoolean("linux_one_cpu", false) ? 1 : Runtime.getRuntime().availableProcessors());
       int vmRamMb = windows
-            ? 4096
+            ? Math.max(4, winCfg.ramGib()) * 1024
             : Math.max(2, Math.min(6, prefs.getInt("linux_ram_gib", 4))) * 1024;
       java.util.Set<String> observedEvents = new java.util.LinkedHashSet<>(this.transition.events().keySet());
       new Thread(() -> {
@@ -346,7 +354,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
          public void disconnectGuestControls(String detail) { ubuntuServices.disconnect(detail); }
          public void resetGuestFrameSurface() { MainActivity.this.resetGuestFrameSurface(); }
          public void hideStoppedGuestControls() { MainActivity.this.hideStoppedGuestControls(); }
-         public void showStoppedWorkspace(boolean temporary) { renderProductScreen(stoppedWorkspaceScreen(temporary)); }
+         public void showStoppedWorkspace(boolean temporary) {
+            renderProductScreen(stoppedWorkspaceScreen(temporary));
+            if (temporary) {
+               Context app = getApplicationContext();
+               new Thread(() -> {
+                  if (VmRuntimeService.runningVm() == null && !isManagedVmRunning() && lifecycle.beginStorageMutation()) {
+                     try {
+                        cleanupTemporaryLiveCache(app);
+                     } finally {
+                        lifecycle.endStorageMutation();
+                     }
+                  }
+               }, "U-AVF-live-cache-cleanup").start();
+            }
+         }
          public void showInstallHandoff() {
             MainActivity.this.hideStoppedGuestControls();
             status.setVisibility(View.VISIBLE);
@@ -753,6 +775,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
    }
 
    private void handleBackAction() {
+      if (this.composeHost != null && this.composeHost.handleBack()) return;
       if (this.sessionControls.isOpen()) {
          this.sessionControls.close();
       } else if(this.homePanel.getVisibility()==View.VISIBLE) this.navigateBack();
@@ -1754,6 +1777,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       Log.i("UAVF-H264", "New intent: encoded=" + intent.getBooleanExtra("encoded_display_probe", false));
       if (!this.windowsSetup.handleFirmwareControl(intent, this.lifecycle))
          this.diagnosticCommands.handle(intent);
+      this.handleRemoteTestIsoIntent(intent);
       this.resumePermissionCheck();
    }
 
@@ -1961,6 +1985,91 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
    public float composeUbuntuIsoProgress() { return GuestIsoPicker.ubuntuImportProgress(); }
    public boolean composeWindowsIsoLoading() {
       try { return this.windowsSetup.checkingIso(); } catch (RuntimeException error) { return false; }
+   }
+   public com.example.winavf.windows.WindowsIsoMetadata.IsoMetadata composeWindowsIsoMetadata() {
+      try { return this.windowsSetup.isoMetadata(); } catch (RuntimeException error) { return null; }
+   }
+   public String composeWindowsIsoDisplayName() {
+      try { return this.windowsSetup.selectedIsoDisplayName(); } catch (RuntimeException error) { return ""; }
+   }
+   public void composeEnsureWindowsIsoMetadata() {
+      try { this.windowsSetup.ensureIsoMetadataLoaded(); } catch (RuntimeException ignored) {}
+   }
+   public boolean composeWindowsPreparing() {
+      try { return this.windowsSetup.preparing(); } catch (RuntimeException error) { return false; }
+   }
+   public String composeWindowsPrepPhase() {
+      try {
+         var p = this.windowsSetup.progress().phase();
+         return p == null ? "" : p.name();
+      } catch (RuntimeException error) { return ""; }
+   }
+   public String composeWindowsPrepError() {
+      try { return this.windowsSetup.progress().error(); } catch (RuntimeException error) { return ""; }
+   }
+   public boolean composeWindowsHybridActive() {
+      try { return this.windowsSetup.hybridFlowActive(); } catch (RuntimeException error) { return false; }
+   }
+   public void composeClearWindowsHybrid() {
+      try { this.windowsSetup.clearHybridFlow(); } catch (RuntimeException ignored) {}
+   }
+   public void composeCancelWindowsHybrid() {
+      try { this.windowsSetup.cancelHybridPreparation(); } catch (RuntimeException ignored) {}
+   }
+   private static void cleanupTemporaryLiveCache(Context app) {
+      File root = app.getFilesDir();
+      File liveDir = new File(root, "frame-bridge-test-payload");
+      if (!liveDir.exists()) return;
+      try {
+         long freeBefore = root.getUsableSpace();
+         IoUtil.deleteTree(root, liveDir);
+         Log.i("UAVF-Storage", "Cleared temporary Ubuntu Live cache; reclaimed="
+                 + Math.max(0L, root.getUsableSpace() - freeBefore) + " bytes");
+      } catch (IOException error) {
+         Log.w("UAVF-Storage", "Could not clear temporary Ubuntu Live cache", error);
+      }
+   }
+   WindowsSetupRuntime composeWindowsRuntime() {
+      return VmRuntimeService.windowsSetup();
+   }
+   public void composeStartHybridWindowsInstall(com.example.winavf.windows.WindowsWorkspaceConfig.Config config) {
+      this.composeSelectWorkspace(true);
+      this.windowsSetup.startHybridInstall(config);
+   }
+   public void composeExpandWindowsDisk(int newDiskSizeGib, Runnable onDone, java.util.function.Consumer<String> onError) {
+      this.windowsSetup.expandDisk(newDiskSizeGib, onDone, onError);
+   }
+   public int[] composeHostDisplayMetrics() {
+      int w = 1920, h = 1080, maxHz = 60;
+      try {
+         android.view.Display display = this.getDisplay();
+         if (display != null) {
+            android.view.Display.Mode mode = display.getMode();
+            if (mode != null) {
+               w = Math.max(mode.getPhysicalWidth(), mode.getPhysicalHeight());
+               h = Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
+            }
+            for (android.view.Display.Mode m : display.getSupportedModes()) {
+               int r = Math.round(m.getRefreshRate());
+               if (r > maxHz) maxHz = r;
+            }
+         }
+      } catch (RuntimeException ignored) {}
+      return new int[]{w, h, maxHz};
+   }
+   private void handleRemoteTestIsoIntent(Intent intent) {
+      if (intent == null) return;
+      boolean debugRemote = (this.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            && this.getPackageName().endsWith(".remote");
+      if (!debugRemote) return;
+      String path = intent.getStringExtra("test_windows_iso_path");
+      if (path != null && !path.isEmpty()) {
+         intent.removeExtra("test_windows_iso_path");
+         File f = new File(path);
+         if (f.isFile() && f.canRead()) {
+            this.windowsSetup.selectIso(android.net.Uri.fromFile(f));
+         }
+      }
    }
    public boolean composeHasAvfPermissions() { return hasAvfPermissions(); }
    public boolean composeTransitionVisible() { return transition.visible(); }

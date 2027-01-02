@@ -23,12 +23,12 @@ internal object Stages {
         Stage("GNOME", "GNOME", "Запуск сессии Ubuntu", "Starting Ubuntu Session", "Ожидание первого кадра GNOME", "Waiting for the first GNOME frame", 100),
     )
     val INSTALL = listOf(
-        Stage("Образ ISO", "ISO Check", "Проверка установочного ISO", "Verifying ISO Image", "Валидация контрольных сумм и архитектуры ARM64…", "Validating checksums and ARM64 architecture…", 14),
-        Stage("Диск GPT", "GPT Disk", "Разметка виртуального диска", "Partitioning Virtual Disk", "Создание разделов EFI (ESP) и NTFS…", "Creating EFI (ESP) and NTFS volumes…", 32),
-        Stage("Система", "System", "Распаковка install.wim", "Applying install.wim", "Развёртывание системных файлов через wimlib…", "Deploying system files via wimlib…", 58),
-        Stage("Драйверы", "Drivers", "Интеграция драйверов", "Injecting Drivers", "uavfgpu, VHF HID, UavfQaClock, Z:\\…", "uavfgpu, VHF HID, UavfQaClock, Z:\\…", 76),
-        Stage("Профиль", "Profile", "Настройка autounattend.xml", "Applying autounattend.xml", "Локализация и облегчённый профиль служб…", "Localization and lightweight service profile…", 92),
-        Stage("Финал", "Finalize", "Завершение установки", "Finalizing Workspace", "Образ готов к первому запуску", "Image ready for first boot", 100),
+        Stage("Образ ISO", "ISO Check", "Подготовка установочного образа", "Preparing install image", "Проверка ISO и создание sparse-диска…", "Checking ISO and creating sparse disk…", 20),
+        Stage("Диск GPT", "GPT Disk", "Разметка виртуального диска", "Partitioning virtual disk", "Создание разделов MSR и NTFS…", "Creating MSR and NTFS partitions…", 28),
+        Stage("Система", "System", "Установка Windows 11", "Installing Windows 11", "Развёртывание образа через DISM…", "Deploying Windows image via DISM…", 82),
+        Stage("Драйверы", "Drivers", "Драйверы и служба синхронизации", "Drivers & sync service", "Интеграция VirtIO, брокера и openavf-driver-sync…", "Injecting VirtIO, broker & openavf-driver-sync…", 92),
+        Stage("Загрузка", "Bootloader", "Настройка загрузчика UEFI", "Configuring UEFI bootloader", "Запись конфигурации BCD…", "Writing UEFI BCD store…", 96),
+        Stage("Запуск", "First Boot", "Первый запуск Windows 11", "First boot of Windows 11", "Настройка локального профиля и драйверов…", "Applying local profile and drivers…", 100),
     )
 
     fun forOs(os: OsKind) = if (os == OsKind.WINDOWS) WINDOWS else UBUNTU
@@ -64,6 +64,36 @@ data class DiagItem(
     val status: String, // pass | partial | fail | wait | scan
     val icon: String,
     val items: List<DiagSub>,
+)
+
+/** One parsed Windows edition from install.wim/install.esd. */
+data class WinEditionOption(
+    val index: Int,
+    val label: String,
+    val languages: List<String>,
+)
+
+/** Real-time telemetry from the hybrid WinPE installer. */
+data class WinInstallLiveState(
+    val active: Boolean = false,
+    val stageKey: String = "PREP",
+    val detail: String = "",
+    val percent: Int = 0,
+    val dismPercent: Float = -1f,
+    val elapsedSeconds: Long = 0L,
+    val errorMessage: String = "",
+    val consoleLines: List<String> = emptyList(),
+    val editionLabel: String = "",
+    val language: String = "en-US",
+    val diskSizeGib: Int = 32,
+)
+
+/** Explicit live status of the Windows GPU bridge & driver-sync pipeline (never silent on failure). */
+data class WinGpuBridgeBanner(
+    val severity: String = "none", // none | ok | warn | error
+    val title: String = "",
+    val detail: String = "",
+    val logText: String = "",
 )
 
 /** One selectable / downloadable / cached version inside a component card's version dropdown. */
@@ -223,9 +253,50 @@ data class AppUiState(
     val ubuntuIsoLoading: Boolean = false,
     val ubuntuIsoProgress: Float = -1f,
     val windowsIsoLoading: Boolean = false,
+    // Windows hybrid create draft
+    val winIsoEditions: List<WinEditionOption> = emptyList(),
+    val winIsoEsd: Boolean = false,
+    val createWinEditionIndex: Int = 1,
+    val createWinLanguages: List<String> = emptyList(),
+    val createWinLanguage: String = "en-US",
+    val winDriverVersions: List<String> = emptyList(),
+    val createWinDriverVersion: String = "",
+    val winResolutionPresets: List<String> = listOf("1920×1200 (16:10)", "1440×900 (16:10)", "1920×1080 (16:9)"),
+    val createWinResolution: String = "1920×1200 (16:10)",
+    val hostSupports120Hz: Boolean = true,
+    val createWinRefreshHz: Int = 120,
+    val winDiskSizeOptions: List<Int> = listOf(28, 32, 48, 64, 128),
+    val createWinDiskGib: Int = 32,
+    val winRamPresets: List<Int> = listOf(4, 6, 8),
+    val createWinRamGib: Int = 4,
+    val createWinOneCpu: Boolean = false,
+    val createWinGpuAccel: Boolean = true,
+    val createWinStep: Int = 0,
+    val createWinAudio: Boolean = true,
+    val createWinNetwork: Boolean = true,
+    val createWinMouseCapture: Boolean = false,
+    val createWinCaptureHotkeys: Boolean = true,
+    val freeStorageGib: Double = 0.0,
+    // Windows workspace settings (existing workspace)
+    val winWsTab: Int = 0,
+    val winTargetDriverVersion: String = "",
+    val winAppliedDriverVersion: String = "",
+    val winGpuAccelEnabled: Boolean = true,
+    val winDriverSyncPending: Boolean = false,
+    val winDiskLogicalGib: Int = 0,
+    val winDiskActualUsedLabel: String = "",
+    val winResolution: String = "1920×1200 (16:10)",
+    val winPendingDiskExpand: Boolean = false,
+    val winAudioEnabled: Boolean = true,
+    val winNetworkEnabled: Boolean = true,
+    val winMouseCaptureEnabled: Boolean = false,
+    val winCaptureHotkeysEnabled: Boolean = true,
+    val winOneCpu: Boolean = false,
+    val winGpuBridge: WinGpuBridgeBanner = WinGpuBridgeBanner(),
     // installer
     val installActive: Boolean = false,
     val installProgress: Int = 0,
+    val winInstall: WinInstallLiveState = WinInstallLiveState(),
     // misc
     val message: String? = null,
     val dialog: DialogState? = null,
@@ -307,6 +378,25 @@ interface OpenAvfActions {
     fun setCreateRam(gib: Int)
     fun pickCreateIso()
     fun createWorkspace()
+    fun setCreateWinEdition(index: Int)
+    fun setCreateWinLanguage(lang: String)
+    fun setCreateWinDriverVersion(version: String)
+    fun setCreateWinResolution(res: String)
+    fun setCreateWinRefreshHz(hz: Int)
+    fun setCreateWinDiskGib(gib: Int)
+    fun setCreateWinRamGib(gib: Int)
+    fun setCreateWinOneCpu(one: Boolean)
+    fun setCreateWinGpuAccel(enabled: Boolean)
+    fun setCreateWinStep(step: Int)
+    fun setCreateWinDeviceToggle(key: String, enabled: Boolean)
+    fun setWinWsTab(index: Int)
+    fun setWinTargetDriverVersion(version: String)
+    fun setWinGpuAccel(enabled: Boolean)
+    fun setWinResolution(res: String)
+    fun setWinOneCpu(one: Boolean)
+    fun setWinDeviceToggle(key: String, enabled: Boolean)
+    fun showWinDriverLog()
+    fun expandWinDisk(newDiskGib: Int)
     fun cancelInstall()
     fun finishInstall()
 

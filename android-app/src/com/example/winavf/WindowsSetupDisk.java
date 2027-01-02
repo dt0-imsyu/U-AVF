@@ -4,11 +4,15 @@ package com.example.winavf;
 import java.io.File;
 
 import com.example.winavf.ui.UiLanguage;
+import com.example.winavf.windows.WindowsInstallerProgress;
+import com.example.winavf.windows.WindowsUnattendGenerator;
+import com.example.winavf.windows.WindowsWorkspaceConfig;
 
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -139,6 +143,12 @@ final class WindowsSetupDisk {
 
     static synchronized void prepare(Context context, ParcelFileDescriptor iso, Consumer<Phase> phase)
             throws IOException {
+        prepare(context, iso, WindowsWorkspaceConfig.load(context.getFilesDir()), phase);
+    }
+
+    static synchronized void prepare(Context context, ParcelFileDescriptor iso,
+                                     WindowsWorkspaceConfig.Config config, Consumer<Phase> phase)
+            throws IOException {
         if (!isoSetupAvailable(context)) throw new IOException("The packaged Windows Setup runtime is unavailable.");
         phase.accept(Phase.CHECKING);
         Path root = context.getFilesDir().toPath().toRealPath();
@@ -150,14 +160,23 @@ final class WindowsSetupDisk {
         if (root.toFile().getUsableSpace() < requiredFreeBytes())
             throw new IOException("Not enough space to assemble Windows Setup and preserve the device reserve.");
 
+        // Persist customized INSTALL.CMD and OFFLINE.XML for this workspace so both staging and
+        // subsequent pre-boot verification audit the exact generated files.
+        writeGeneratedTools(context, config);
+
         Path staging = Files.createTempDirectory(root, ".windows-iso-");
         try {
+            checkNotCancelled();
             phase.accept(Phase.COPYING);
             Path boot = Files.createDirectory(staging.resolve("winpe"));
             var runtime = WindowsIsoBootRuntime.prepare(context, iso, boot);
+            checkNotCancelled();
             Path candidate = staging.resolve("workspace.raw");
             Path parts = Files.createDirectory(staging.resolve("parts"));
-            buildIsoSource(context, iso, candidate, parts);
+            buildIsoSource(context, iso, candidate, parts, config.diskSizeGib());
+            // Immediately reclaim ~7.1 GiB of temporary SWM parts before staging boot runtime.
+            IoUtil.deleteTree(staging.toFile(), parts.toFile());
+            checkNotCancelled();
             phase.accept(Phase.FINALIZING);
             stageBootRuntime(candidate, runtime);
             verifyInstallTools(context, candidate, true);
@@ -175,6 +194,7 @@ final class WindowsSetupDisk {
                 throw new IOException("Generated Windows Setup boot files failed readback.");
             if (root.toFile().getUsableSpace() < RESERVE_BYTES)
                 throw new IOException("The storage reserve changed during Windows preparation.");
+            checkNotCancelled();
 
             var provenance = context.getSharedPreferences("windows_setup_provenance", Context.MODE_PRIVATE);
             if (!provenance.edit().putString(GENERATED_BOOT_HASH, hashes[1]).commit())
@@ -186,6 +206,95 @@ final class WindowsSetupDisk {
             } catch (IOException cleanup) {
                 Log.w("UAVF-Windows-Setup", "Could not clear ISO staging", cleanup);
             }
+        }
+    }
+
+    private static void checkNotCancelled() throws java.io.InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new java.io.InterruptedIOException("Windows preparation cancelled");
+        }
+    }
+
+    private static File generatedToolsDir(Context context) {
+        return new File(context.getFilesDir(), "windows-setup-generated");
+    }
+
+    static void writeGeneratedTools(Context context, WindowsWorkspaceConfig.Config config) throws IOException {
+        File dir = generatedToolsDir(context);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new IOException("Could not create generated Windows tool directory");
+        }
+        byte[] installCmd = WindowsUnattendGenerator.generateInstallCmd(config).getBytes(StandardCharsets.UTF_8);
+        byte[] offlineXml = WindowsUnattendGenerator.generateOfflineUnattendXml(config).getBytes(StandardCharsets.UTF_8);
+        if (installCmd.length > MAX_TOOL_BYTES || offlineXml.length > MAX_TOOL_BYTES) {
+            throw new IOException("Generated Windows installation scripts exceed FAT tool limit");
+        }
+        Files.write(new File(dir, "INSTALL.CMD").toPath(), installCmd);
+        Files.write(new File(dir, "OFFLINE.XML").toPath(), offlineXml);
+    }
+
+    static void clearGeneratedTools(Context context) {
+        File dir = generatedToolsDir(context);
+        if (dir.isDirectory()) {
+            try {
+                IoUtil.deleteTree(context.getFilesDir(), dir);
+            } catch (IOException ignored) {}
+        }
+    }
+
+    /** Estimates live bytes written inside `.windows-iso-*` staging directory during COPYING. */
+    static long stagingBytesWritten(Context context) {
+        long total = 0L;
+        File root = context.getFilesDir();
+        try (var dirs = Files.newDirectoryStream(root.toPath(), ".windows-iso-*")) {
+            for (Path dir : dirs) {
+                if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) continue;
+                Path parts = dir.resolve("parts");
+                if (Files.isDirectory(parts)) {
+                    try (var files = Files.list(parts)) {
+                        for (Path p : files.toList()) {
+                            try { total += Files.size(p); } catch (IOException ignored) {}
+                        }
+                    }
+                }
+                Path cand = dir.resolve("workspace.raw");
+                if (Files.isRegularFile(cand)) {
+                    try {
+                        total += android.system.Os.stat(cand.toString()).st_blocks * 512L;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (IOException ignored) {}
+        return total;
+    }
+
+    /** Reads live WinPE `S:\UAVF\PROGRESS.LOG` and `S:\UAVF\CONSOLE.LOG` from the setup ESP. */
+    static WindowsInstallerProgress.Snapshot readLiveProgress(Path disk, int floorPercent) {
+        try (var volume = Fat32Volume.open(disk.toFile())) {
+            String prog = "";
+            String cons = "";
+            if (volume.exists("UAVF", "PROGRESS.LOG")) {
+                byte[] pBytes = volume.readFile(64 * 1024L, "UAVF", "PROGRESS.LOG");
+                if (pBytes != null) prog = new String(pBytes, StandardCharsets.UTF_8);
+            }
+            if (volume.exists("UAVF", "CONSOLE.LOG")) {
+                byte[] cBytes = volume.readFile(256 * 1024L, "UAVF", "CONSOLE.LOG");
+                if (cBytes != null) cons = new String(cBytes, StandardCharsets.UTF_8);
+            }
+            return WindowsInstallerProgress.parse(prog, cons, floorPercent);
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    /** Reads `S:\UAVF\SYNC-REPORT.JSON` written by `openavf-driver-sync.ps1` inside Windows. */
+    static String readSyncReport(Path disk) {
+        try (var volume = Fat32Volume.open(disk.toFile())) {
+            if (!volume.exists("UAVF", "SYNC-REPORT.JSON")) return "";
+            byte[] data = volume.readFile(64 * 1024L, "UAVF", "SYNC-REPORT.JSON");
+            return data == null ? "" : new String(data, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
         }
     }
 
@@ -350,10 +459,16 @@ final class WindowsSetupDisk {
     }
 
     static void verifyInstallTools(Context context, Path disk, boolean stage) throws IOException {
+        File genDir = generatedToolsDir(context);
         byte[][] tools = new byte[INSTALL_TOOLS.length + 2][];
         for (int i = 0; i < INSTALL_TOOLS.length; i++) {
-            try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/" + INSTALL_TOOLS[i])) {
-                tools[i] = input.readNBytes(MAX_TOOL_BYTES + 1);
+            File override = new File(genDir, INSTALL_TOOLS[i]);
+            if (override.isFile()) {
+                tools[i] = Files.readAllBytes(override.toPath());
+            } else {
+                try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/" + INSTALL_TOOLS[i])) {
+                    tools[i] = input.readNBytes(MAX_TOOL_BYTES + 1);
+                }
             }
             if (tools[i].length == 0 || tools[i].length > MAX_TOOL_BYTES) {
                 throw new IOException("Invalid Windows installation command asset");
@@ -369,13 +484,21 @@ final class WindowsSetupDisk {
             tools = Arrays.copyOf(tools, INSTALL_TOOLS.length);
         }
         if (tools.length > INSTALL_TOOLS.length) {
-            try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/OFFLINE.XML")) {
-                byte[] answer = input.readNBytes(MAX_TOOL_BYTES + 1);
+            File overrideXml = new File(genDir, "OFFLINE.XML");
+            if (overrideXml.isFile()) {
+                byte[] answer = Files.readAllBytes(overrideXml.toPath());
                 if (answer.length == 0 || answer.length > MAX_TOOL_BYTES)
                     throw new IOException("Invalid Windows offline OOBE answer file");
                 tools[INSTALL_TOOLS.length + 1] = answer;
-            } catch (java.io.FileNotFoundException absent) {
-                tools = Arrays.copyOf(tools, INSTALL_TOOLS.length + 1);
+            } else {
+                try (var input = com.example.winavf.components.ComponentAssetStore.open(context, "windows-setup/OFFLINE.XML")) {
+                    byte[] answer = input.readNBytes(MAX_TOOL_BYTES + 1);
+                    if (answer.length == 0 || answer.length > MAX_TOOL_BYTES)
+                        throw new IOException("Invalid Windows offline OOBE answer file");
+                    tools[INSTALL_TOOLS.length + 1] = answer;
+                } catch (java.io.FileNotFoundException absent) {
+                    tools = Arrays.copyOf(tools, INSTALL_TOOLS.length + 1);
+                }
             }
         }
         try (var descriptor = ParcelFileDescriptor.open(disk.toFile(), stage
@@ -400,9 +523,14 @@ final class WindowsSetupDisk {
     /** Assemble only into an empty staging path. The caller still has to stage and audit the boot runtime. */
     static void buildIsoSource(Context context, ParcelFileDescriptor iso, Path candidate, Path partsDirectory)
             throws IOException {
+        buildIsoSource(context, iso, candidate, partsDirectory, WindowsSetupLayout.DEFAULT_DISK_GIB);
+    }
+
+    static void buildIsoSource(Context context, ParcelFileDescriptor iso, Path candidate, Path partsDirectory,
+                               int diskSizeGib) throws IOException {
         try (var payload = WindowsInstallIso.openPayload(context, iso, false)) {
             List<Path> parts = WindowsWimPayload.split(payload, partsDirectory, SPLIT_WIM_PART_BYTES);
-            WindowsSetupLayout.createFresh(candidate);
+            WindowsSetupLayout.createFresh(candidate, diskSizeGib);
             try (var destination = ParcelFileDescriptor.open(candidate.toFile(),
                     ParcelFileDescriptor.MODE_READ_WRITE)) {
                 int result = createSource(iso.getFd(), destination.getFd(), ESP_OFFSET, SOURCE_PARTITION_BYTES);

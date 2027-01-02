@@ -3,7 +3,14 @@ package com.example.winavf;
 
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
+import com.example.winavf.components.ComponentCatalog;
+import com.example.winavf.components.ComponentManager;
+import com.example.winavf.windows.WindowsDriverManifest;
+import com.example.winavf.windows.WindowsDriverSyncImage;
+import com.example.winavf.windows.WindowsInstallerProgress;
+import com.example.winavf.windows.WindowsWorkspaceConfig;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
@@ -56,6 +63,11 @@ final class WindowsSetupRuntime {
     private WindowsKdUart transport;
     private Object vm;
     private volatile Object retainedAfterStopFailure;
+    private volatile WindowsInstallerProgress.Snapshot liveProgress;
+    private volatile WindowsDriverManifest.Manifest activeDriverManifest;
+    private volatile String mavkBridgeState = "idle"; // idle | starting | connected | failed | disabled
+    private volatile String mavkBridgeError = "";
+    private final long startedElapsedMs = SystemClock.elapsedRealtime();
 
     WindowsSetupRuntime(Context context, Boot boot) {
         this(context, boot, false);
@@ -84,6 +96,18 @@ final class WindowsSetupRuntime {
     boolean setupEnvironment() { return boot != Boot.INSTALLED; }
     boolean postInstallStart() { return postInstallStart; }
     boolean hasRetainedVm() { return retainedAfterStopFailure != null; }
+    WindowsInstallerProgress.Snapshot installerSnapshot() { return liveProgress; }
+    long elapsedSeconds() { return Math.max(0L, (SystemClock.elapsedRealtime() - startedElapsedMs) / 1000L); }
+    WindowsDriverManifest.Manifest activeDriverManifest() { return activeDriverManifest; }
+    String mavkBridgeState() { return mavkBridgeState; }
+    String mavkBridgeError() { return mavkBridgeError; }
+
+    void reportMavkBridgeState(String state, String errorDetail) {
+        this.mavkBridgeState = state == null ? "idle" : state;
+        this.mavkBridgeError = errorDetail == null ? "" : errorDetail;
+        OpenAvfHost host = OpenAvfHost.active();
+        if (host != null) host.onJavaStateChanged();
+    }
 
     private android.content.SharedPreferences startupPreferences() {
         return context.getSharedPreferences("windows_startup", Context.MODE_PRIVATE);
@@ -261,8 +285,10 @@ final class WindowsSetupRuntime {
             boolean setupMedia = boot != Boot.INSTALLED && !recovery;
             boolean guided = setupMedia && profile.guided();
             if (setupMedia) WindowsSetupDisk.verifyInstallTools(context, disk.toPath(), false);
+            WindowsWorkspaceConfig.Config wsCfg = WindowsWorkspaceConfig.load(context.getFilesDir());
+            boolean useMatchHost = profile.matchHostCpus() && !wsCfg.oneCpu();
             int hostCpus = Runtime.getRuntime().availableProcessors();
-            if (profile.matchHostCpus() && (hostCpus < 2 || hostCpus > 16))
+            if (useMatchHost && (hostCpus < 2 || hostCpus > 16))
                 throw new IOException("The verified Windows SMP profile requires 2..16 host CPUs (found " + hostCpus + ")");
             long available = context.getFilesDir().getUsableSpace();
             if (available <= WindowsSetupDisk.RESERVE_BYTES) {
@@ -292,13 +318,16 @@ final class WindowsSetupRuntime {
                 }
             }
             File nativeDir = new File(context.getApplicationInfo().nativeLibraryDir);
-            var baseline = new AvfLaunchProfile(4L << 30,
-                    profile.matchHostCpus() ? AvfLaunchProfile.MATCH_HOST : AvfLaunchProfile.ONE_CPU);
+            long configuredRamBytes = Math.max(4, wsCfg.ramGib()) * (1L << 30);
+            var baseline = new AvfLaunchProfile(boot == Boot.INSTALLED ? configuredRamBytes : (4L << 30),
+                    useMatchHost ? AvfLaunchProfile.MATCH_HOST : AvfLaunchProfile.ONE_CPU);
             effectiveAvf = boot == Boot.INSTALLED ? AvfLaunchProfile.windows(context, diskFirmware, baseline) : baseline;
+            boolean networkEnabled = boot == Boot.INSTALLED && wsCfg.networkEnabled();
+            File driverSyncDisk = prepareDriverSyncDiskIfNeeded(wsCfg);
             boolean useHugepages = true;
             avf = new WindowsAvfOwner(WindowsAvfOwner.rawConfig(context, wrapper, disk,
                     effectiveAvf.memoryBytes(), AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()),
-                    boot == Boot.READ_ONLY_SETUP, recoveryDisk, useHugepages));
+                    boot == Boot.READ_ONLY_SETUP, recoveryDisk, useHugepages, driverSyncDisk, networkEnabled));
             try (var uart = new WindowsKdUart(nativeDir, directory)) {
                 synchronized (this) {
                     if (stopRequested) return;
@@ -335,7 +364,7 @@ final class WindowsSetupRuntime {
                         useHugepages = false;
                         avf = new WindowsAvfOwner(WindowsAvfOwner.rawConfig(context, wrapper, disk,
                                 effectiveAvf.memoryBytes(), AvfLaunchProfile.MATCH_HOST.equals(effectiveAvf.topology()),
-                                boot == Boot.READ_ONLY_SETUP, recoveryDisk, false));
+                                boot == Boot.READ_ONLY_SETUP, recoveryDisk, false, driverSyncDisk, networkEnabled));
                         vm = uart.createVm(avf);
                         try {
                             avf.observeDeath(vm, reason -> {
@@ -349,6 +378,11 @@ final class WindowsSetupRuntime {
                     phase = Phase.BOOTING;
                 }
                 watchdog.scheduleWithFixedDelay(this::checkGuest, 1, 1, TimeUnit.SECONDS);
+                if (boot == Boot.INSTALL) {
+                    watchdog.scheduleWithFixedDelay(this::pollInstallerProgress, 2, 2, TimeUnit.SECONDS);
+                } else if (boot == Boot.INSTALLED) {
+                    watchdog.scheduleWithFixedDelay(this::pollDriverSyncReport, 6, 8, TimeUnit.SECONDS);
+                }
                 watchdog.schedule(this::checkBootDeadline,
                         postInstallStart ? 600_000 : WindowsKdUart.BOOT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 uart.serve(() -> {
@@ -395,6 +429,9 @@ final class WindowsSetupRuntime {
                 }
             }
             boolean installedVerified = false;
+            if (boot == Boot.INSTALLED) {
+                pollDriverSyncReport();
+            }
             if (auditInstalled) {
                 try {
                     var disk = WindowsSetupDisk.workspace(context);
@@ -419,6 +456,74 @@ final class WindowsSetupRuntime {
                 phase = error.isEmpty() ? Phase.STOPPED : Phase.FAILED;
             }
         }
+    }
+
+    private File prepareDriverSyncDiskIfNeeded(WindowsWorkspaceConfig.Config cfg) {
+        try {
+            ComponentManager cm = ComponentManager.get(context);
+            String ver = cfg.targetDriverVersion();
+            File driverDir = null;
+            if (ver != null && !ver.isEmpty()) {
+                File candidate = cm.storage().versionDir(ComponentCatalog.ID_WINDOWS_DRIVERS, ver);
+                if (candidate.isDirectory()) driverDir = candidate;
+            }
+            if (driverDir == null) {
+                driverDir = cm.storage().activeDir(ComponentCatalog.ID_WINDOWS_DRIVERS);
+            }
+            if (ver == null || ver.isEmpty()) {
+                ver = cm.storage().readActiveVersion(ComponentCatalog.ID_WINDOWS_DRIVERS);
+            }
+            WindowsDriverManifest.Manifest manifest = WindowsDriverManifest.buildFromDriverDirectory(
+                    ver == null || ver.isEmpty() ? "31.0.179.6" : ver, driverDir);
+            activeDriverManifest = manifest;
+            if (boot != Boot.INSTALL && (boot != Boot.INSTALLED || (!cfg.needsDriverSync() && manifest.isComplete()))) {
+                return null;
+            }
+            File syncImg = new File(context.getFilesDir(), "windows-driver-sync.img");
+            WindowsDriverSyncImage.build(syncImg, cfg, manifest, driverDir);
+            Log.i(TAG, "Built read-only driver-sync.img (" + syncImg.length()
+                    + " bytes, driverPack=" + manifest.packVersion()
+                    + ", completeness=" + manifest.completeness()
+                    + ", missingFiles=" + manifest.missingFiles().size()
+                    + ", modules=" + manifest.modules().size()
+                    + ", gpuAccel=" + cfg.gpuAccelEnabled()
+                    + ", audio=" + cfg.audioEnabled()
+                    + ", net=" + cfg.networkEnabled()
+                    + ", expand=" + cfg.pendingDiskExpand() + ")");
+            return syncImg;
+        } catch (Exception e) {
+            Log.w(TAG, "Could not build driver-sync.img; continuing without sync volume", e);
+            return null;
+        }
+    }
+
+    private void pollInstallerProgress() {
+        try {
+            int floor = liveProgress != null ? liveProgress.overallPercent() : 22;
+            WindowsInstallerProgress.Snapshot snap = WindowsSetupDisk.readLiveProgress(
+                    WindowsSetupDisk.workspace(context), floor);
+            if (snap != null) {
+                liveProgress = snap;
+                OpenAvfHost host = OpenAvfHost.active();
+                if (host != null) host.onJavaStateChanged();
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void pollDriverSyncReport() {
+        try {
+            String report = WindowsSetupDisk.readSyncReport(WindowsSetupDisk.workspace(context));
+            if (report == null || report.isBlank()) return;
+            WindowsWorkspaceConfig.Config cur = WindowsWorkspaceConfig.load(context.getFilesDir());
+            WindowsWorkspaceConfig.Config updated = WindowsDriverManifest.applyGuestReport(cur, report);
+            if (updated != cur) {
+                WindowsWorkspaceConfig.save(context.getFilesDir(), updated);
+                Log.i(TAG, "Updated Windows workspace sync state from guest report: driver="
+                        + updated.appliedDriverVersion() + " gpu=" + updated.appliedGpuAccelEnabled());
+                OpenAvfHost host = OpenAvfHost.active();
+                if (host != null) host.onJavaStateChanged();
+            }
+        } catch (Exception ignored) {}
     }
 
     private void checkBootDeadline() {

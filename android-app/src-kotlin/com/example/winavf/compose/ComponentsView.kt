@@ -259,7 +259,9 @@ private fun ComponentCard(
         item.status == "queued" -> LedMode.QUEUED
         else -> LedMode.IDLE
     }
-    val ledAnimate = isDownloading || item.status == "update_available" || item.status == "queued"
+    var iconTick by remember { mutableIntStateOf(0) }
+    var versionsOpen by remember { mutableStateOf(false) }
+    val ledAnimate = isDownloading || item.status == "update_available" || item.status == "queued" || versionsOpen
     val progressFraction = if (isDownloading) {
         when {
             transfer.stage == "downloading" && transfer.totalBytes > 0L ->
@@ -270,12 +272,35 @@ private fun ComponentCard(
         }
     } else 0f
     val ledProgress100 = if (isDownloading) transfer.percent.toFloat().coerceIn(0f, 100f) else 0f
-    var iconTick by remember { mutableIntStateOf(0) }
-    var versionsOpen by remember { mutableStateOf(false) }
     val chevronRot by animateFloatAsState(
         targetValue = if (versionsOpen) 180f else 0f,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
         label = "ver-chevron",
+    )
+    // Keep the exact same dot pitch/resolution when expanding a card, smoothly flowing the
+    // icon size & center with a gentle dot-matrix ripple instead of snapping to a different grid.
+    val animatedLogoRadiusDp by animateFloatAsState(
+        targetValue = when {
+            versionsOpen -> 76f
+            isDownloading -> 62f
+            else -> 46f
+        },
+        animationSpec = tween(360, easing = FastOutSlowInEasing),
+        label = "card-logo-radius",
+    )
+    val animatedCenterX by animateFloatAsState(
+        targetValue = when {
+            isDownloading -> 0.74f
+            versionsOpen -> 0.82f
+            else -> 0.86f
+        },
+        animationSpec = tween(360, easing = FastOutSlowInEasing),
+        label = "card-logo-cx",
+    )
+    val animatedCenterY by animateFloatAsState(
+        targetValue = if (versionsOpen) 0.56f else 0.50f,
+        animationSpec = tween(360, easing = FastOutSlowInEasing),
+        label = "card-logo-cy",
     )
     val savedCount = item.versions.count { it.installed }
 
@@ -320,17 +345,19 @@ private fun ComponentCard(
                 cardShape,
             ),
     ) {
-        // Default dot-matrix silhouette on every card matching its icon (0% idle load when static;
-        // pure white left->right wave while downloading; calm green radar pulse on updates!)
+        // Default dot-matrix silhouette on every card matching its icon (fixed dot pitch so
+        // expanding a card smoothly morphs/scales the icon in place without jumping the grid).
         LedMatrix(
             shape = ledShape,
             mode = ledMode,
             progress = ledProgress100,
             interactive = false,
-            logoScale = if (isDownloading) 0.62f else 0.58f,
-            centerXFraction = if (isDownloading) 0.72f else 0.85f,
-            dotStepDp = 6.dp,
-            dotRadiusDp = 1.35.dp,
+            centerXFraction = animatedCenterX,
+            centerYFraction = animatedCenterY,
+            fixedLogoRadiusDp = animatedLogoRadiusDp.dp,
+            anchorTopLeft = true,
+            dotStepDp = 5.5.dp,
+            dotRadiusDp = 1.25.dp,
             accentColor = if (item.status == "update_available") p.ok else p.text,
             animate = ledAnimate,
             modifier = Modifier.matchParentSize(),

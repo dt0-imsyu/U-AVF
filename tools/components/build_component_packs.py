@@ -74,7 +74,38 @@ UBUNTU_NON_IMAGE_ASSETS = [
 WINDOWS_RUNTIME_PREFIX = "windows-setup/"
 WINDOWS_RUNTIME_EXTRA = ["u-boot-wrapper-v24.Image"]
 
-DRIVER_EXTENSIONS = {".inf", ".cat", ".sys", ".dll", ".exe", ".conf", ".sha256", ".json", ".md"}
+# Strictly runtime driver/package files only — exclude markdown notes (e.g. heaven/submit-handoff.md),
+# build/test scripts (.py), and source (.c/.inc) from windows-driver-pack.
+DRIVER_EXTENSIONS = {".inf", ".cat", ".sys", ".dll", ".exe", ".conf", ".json", ".cer"}
+EXCLUDED_DRIVER_FILENAMES = {"submit-handoff.md", "driver-manifest.json"}
+
+
+def parse_inf_requirements(inf_text: str) -> tuple[list[str], str]:
+    """Parse `[SourceDisksFiles]` and `CatalogFile=` from a Windows `.inf` file."""
+    required: list[str] = []
+    catalog = ""
+    in_source_files = False
+    for raw in inf_text.splitlines():
+        line = raw.split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip().lower()
+            in_source_files = sec.startswith("sourcedisksfiles")
+            continue
+        if "=" in line:
+            lhs, rhs = line.split("=", 1)
+            key = lhs.strip()
+            val = rhs.strip().strip('"')
+            if key.lower() == "catalogfile" and val:
+                catalog = val
+            elif in_source_files and key:
+                fname = key.strip('"')
+                if fname and fname not in required:
+                    required.append(fname)
+    if catalog and catalog not in required:
+        required.append(catalog)
+    return required, catalog
 
 
 def sha256_file(path: Path) -> str:
@@ -273,24 +304,95 @@ def build_driver_pack(driver_dir: Path, dest: Path, version: str) -> tuple[int, 
     if not driver_dir.is_dir():
         raise RuntimeError(f"Driver directory not found: {driver_dir}")
     entries: list[tuple[str, bytes]] = []
-    manifest_info = {
-        "driverVersion": version,
-        "architecture": "ARM64",
-        "files": [],
-    }
+    present_by_lower: dict[str, str] = {}
+    inf_files: list[tuple[str, str]] = []
+    file_records: list[dict[str, Any]] = []
+
     for path in sorted(driver_dir.rglob("*")):
         if not path.is_file():
+            continue
+        if path.name.lower() in EXCLUDED_DRIVER_FILENAMES:
             continue
         if path.suffix.lower() not in DRIVER_EXTENSIONS:
             continue
         rel = "windows-drivers/" + path.relative_to(driver_dir).as_posix()
         data = path.read_bytes()
         entries.append((rel, data))
-        manifest_info["files"].append({
+        present_by_lower[path.name.lower()] = rel
+        file_records.append({
             "path": rel,
+            "name": path.name,
             "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         })
+        if path.suffix.lower() == ".inf":
+            inf_files.append((rel, data.decode("utf-8", errors="replace")))
+
+    required_all: list[str] = []
+    missing_all: list[str] = []
+    present_required: list[str] = []
+    modules: list[dict[str, Any]] = []
+
+    for inf_rel, inf_text in inf_files:
+        req, _ = parse_inf_requirements(inf_text)
+        mod_missing = []
+        mod_present = []
+        for fname in req:
+            if fname not in required_all:
+                required_all.append(fname)
+            if fname.lower() in present_by_lower:
+                mod_present.append(fname)
+                if fname not in present_required:
+                    present_required.append(fname)
+            else:
+                mod_missing.append(fname)
+                if fname not in missing_all:
+                    missing_all.append(fname)
+        inf_lower = inf_rel.lower()
+        category = (
+            "gpu" if "gpu" in inf_lower
+            else "input" if ("vhf" in inf_lower or "hid" in inf_lower or "input" in inf_lower)
+            else "audio" if ("snd" in inf_lower or "audio" in inf_lower)
+            else "network" if ("net" in inf_lower or "kvm" in inf_lower)
+            else "gpu"
+        )
+        mod_completeness = (
+            "complete" if (req and not mod_missing)
+            else "manifest_only" if not mod_present
+            else "incomplete"
+        )
+        modules.append({
+            "id": f"{category}-{Path(inf_rel).stem.lower()}",
+            "category": category,
+            "type": "inf",
+            "version": version,
+            "infPath": inf_rel,
+            "completeness": mod_completeness,
+            "requiredFiles": req,
+            "presentFiles": mod_present,
+            "missingFiles": mod_missing,
+        })
+
+    if not required_all:
+        completeness = "manifest_only"
+    elif not missing_all:
+        completeness = "complete"
+    elif not present_required:
+        completeness = "manifest_only"
+    else:
+        completeness = "incomplete"
+
+    manifest_info = {
+        "schemaVersion": 2,
+        "driverVersion": version,
+        "architecture": "ARM64",
+        "completeness": completeness,
+        "requiredFiles": required_all,
+        "presentFiles": present_required,
+        "missingFiles": missing_all,
+        "modules": modules,
+        "files": file_records,
+    }
     entries.append((
         "windows-drivers/driver-manifest.json",
         (json.dumps(manifest_info, indent=2) + "\n").encode("utf-8"),
@@ -298,10 +400,16 @@ def build_driver_pack(driver_dir: Path, dest: Path, version: str) -> tuple[int, 
     meta = {
         "id": "windows-driver-pack",
         "version": version,
+        "completeness": completeness,
+        "missingFilesCount": len(missing_all),
         "builtAtUtc": dt.datetime.now(tz=dt.timezone.utc).isoformat(),
         "source": "build_component_packs.py",
     }
     arch, unp, sha = write_zip_from_entries(dest, meta, entries, compresslevel=9)
+    print(
+        f"  [driver-audit] completeness={completeness} present={len(present_required)}/{len(required_all)} "
+        f"missing={len(missing_all)}"
+    )
     return arch, unp, sha, len(entries)
 
 

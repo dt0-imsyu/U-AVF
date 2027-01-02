@@ -11,6 +11,7 @@ import android.os.ProxyFileDescriptorCallback;
 import android.os.storage.StorageManager;
 import android.system.ErrnoException;
 import android.system.OsConstants;
+import com.example.winavf.windows.WindowsIsoMetadata;
 import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -47,6 +48,41 @@ final class WindowsInstallIso {
         int status = (int) result[0];
         if (status != 0) throw statusFailure(status);
         return new Inspection(result[1], result[2], result[3], result[4] != 0);
+    }
+
+    /**
+     * Reads real Windows editions and available languages directly from `sources/install.wim`
+     * or `sources/install.esd` inside the selected ISO without copying or extracting the ISO.
+     */
+    static WindowsIsoMetadata.IsoMetadata readMetadata(ContentResolver resolver, Uri uri, String displayName)
+            throws IOException {
+        try (ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "r")) {
+            if (file == null) throw new IOException("Unable to open the selected ISO.");
+            return readMetadata(file, displayName);
+        }
+    }
+
+    static WindowsIsoMetadata.IsoMetadata readMetadata(ParcelFileDescriptor iso, String displayName)
+            throws IOException {
+        Inspection inspection = inspect(iso);
+        long handle = openPayloadFd(iso.getFd(), false);
+        if (handle == 0) throw new IOException("Could not open install image inside the ISO.");
+        try {
+            long size = payloadSize(handle);
+            if (size <= 0) throw new IOException("Invalid install image size inside ISO.");
+            return WindowsIsoMetadata.parseWimOrEsd(
+                    (offset, dst, destOffset, length) -> {
+                        if (destOffset == 0) return readPayload(handle, offset, length, dst);
+                        byte[] tmp = new byte[length];
+                        int n = readPayload(handle, offset, length, tmp);
+                        if (n > 0) System.arraycopy(tmp, 0, dst, destOffset, n);
+                        return n;
+                    },
+                    size,
+                    inspection.esd());
+        } finally {
+            closePayload(handle);
+        }
     }
 
     /** Maps a native probe status to the message shown to the user. */

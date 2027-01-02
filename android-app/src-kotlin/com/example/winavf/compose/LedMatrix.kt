@@ -74,27 +74,29 @@ internal fun sampleShapeMask(shape: LedShape, nx: Float, ny: Float): Float {
             return 0f
         }
         LedShape.SHIELD -> {
-            // Symmetric shield outline matching PixelIcon("shield") for Diagnostics Probe.
+            // Crisp symmetric shield matching PixelIcon("shield") for Diagnostics Probe.
             val ax = abs(nx)
-            if (ny < -0.64f || ny > 0.68f) return 0f
-            val maxW = if (ny <= 0.02f) 0.56f else (0.56f * (1f - ((ny - 0.02f) / 0.66f))).coerceAtLeast(0f)
+            if (ny < -0.62f || ny > 0.66f) return 0f
+            val maxW = if (ny <= 0.04f) 0.56f else (0.56f * (1f - ((ny - 0.04f) / 0.62f))).coerceAtLeast(0f)
             if (ax > maxW) return 0f
-            val thickness = 0.145f
-            val onTop = ny <= -0.64f + thickness
+            val thickness = 0.14f
+            val onTop = ny <= -0.62f + thickness
             val onEdge = ax >= maxW - thickness
-            return if (onTop || onEdge) 1f else 0f
+            // Inner check/core dot inside the shield for balanced silhouette
+            val inCore = ax <= 0.13f && ny >= -0.22f && ny <= 0.16f
+            return if (onTop || onEdge || inCore) 1f else 0f
         }
         LedShape.GPU -> {
-            // Crisp symmetric GPU chip matching PixelIcon("gpu"): square frame + center core + 2 pins per side.
+            // Graphics card silhouette matching PixelIcon("gpu"): wide shroud, center fan diamond, bottom PCIe edge connector.
             val ax = abs(nx)
-            val ay = abs(ny)
-            val inBody = ax <= 0.46f && ay <= 0.46f
-            val inCore = ax <= 0.16f && ay <= 0.16f
-            val inFrame = inBody && (ax >= 0.32f || ay >= 0.32f)
-            if (inFrame || inCore) return 1f
-            val pinH = ax > 0.46f && ax <= 0.68f && abs(ay - 0.19f) < 0.075f
-            val pinV = ay > 0.46f && ay <= 0.68f && abs(ax - 0.19f) < 0.075f
-            return if (pinH || pinV) 1f else 0f
+            val inBody = ax <= 0.68f && ny >= -0.44f && ny <= 0.34f
+            val inFrame = inBody && (ax >= 0.53f || ny <= -0.29f || ny >= 0.19f)
+            // Center fan diamond (matches PixelIcon("gpu") inner fan)
+            val fanY = ny + 0.05f
+            val inFan = (abs(nx) + abs(fanY)) <= 0.24f
+            // Bottom PCIe edge connector teeth (two asymmetric segments just like PixelIcon("gpu"))
+            val inPcie = ny > 0.34f && ny <= 0.56f && ((nx >= -0.44f && nx <= 0.12f) || (nx >= 0.24f && nx <= 0.48f))
+            return if (inFrame || inFan || inPcie) 1f else 0f
         }
     }
     return 0f
@@ -125,11 +127,16 @@ private class LedState {
     var width = 0f
     var height = 0f
     var scaleFactor = 0.44f
+    var fixedScalePx = 0f
     var centerXFrac = 0.5f
+    var centerYFrac = 0.5f
     var stepCached = 0f
+    var anchorTopLeftCached = false
     var shape = LedShape.WINDOWS
     var prevShape = LedShape.WINDOWS
     var transition = 1f
+    var morphRipple = 0f
+    var lastEffectiveScale = 0f
     var grid: List<LedDot> = emptyList()
     var cols = 0
     var rows = 0
@@ -161,25 +168,54 @@ private class LedState {
     val counts = IntArray(48)
     var points = emptyArray<FloatArray>()
 
-    fun ensure(widthPx: Float, heightPx: Float, shape: LedShape, stepPx: Float, logoScale: Float = 0.44f, centerXFraction: Float = 0.5f) {
-        if (width == widthPx && height == heightPx && cols > 0 && this.shape == shape && this.scaleFactor == logoScale && this.centerXFrac == centerXFraction && this.stepCached == stepPx) return
+    fun ensure(
+        widthPx: Float,
+        heightPx: Float,
+        shape: LedShape,
+        stepPx: Float,
+        logoScale: Float = 0.44f,
+        centerXFraction: Float = 0.5f,
+        centerYFraction: Float = 0.5f,
+        fixedLogoRadiusPx: Float = 0f,
+        anchorTopLeft: Boolean = false,
+    ) {
+        val effectiveScale = if (fixedLogoRadiusPx > 0f) fixedLogoRadiusPx else min(widthPx, heightPx) * logoScale
+        if (width == widthPx && height == heightPx && cols > 0 && this.shape == shape
+            && this.scaleFactor == logoScale && this.fixedScalePx == fixedLogoRadiusPx
+            && this.centerXFrac == centerXFraction && this.centerYFrac == centerYFraction
+            && this.stepCached == stepPx && this.anchorTopLeftCached == anchorTopLeft
+        ) return
+
+        val sizeChangedOnly = cols > 0 && this.shape == shape && this.stepCached == stepPx
+            && abs(effectiveScale - lastEffectiveScale) > 1.5f
         if (this.shape != shape && cols > 0) {
             prevShape = this.shape
             transition = 0f
+        } else if (sizeChangedOnly) {
+            // Trigger a subtle smooth dot-matrix ripple when a card expands/collapses
+            morphRipple = 1f
         }
         this.shape = shape
         this.scaleFactor = logoScale
+        this.fixedScalePx = fixedLogoRadiusPx
+        this.lastEffectiveScale = effectiveScale
         this.centerXFrac = centerXFraction
+        this.centerYFrac = centerYFraction
         this.stepCached = stepPx
+        this.anchorTopLeftCached = anchorTopLeft
         width = widthPx
         height = heightPx
-        cols = (width / stepPx).toInt()
-        rows = (height / stepPx).toInt()
-        val ox = (width - (cols - 1) * stepPx) / 2f
-        val oy = (height - (rows - 1) * stepPx) / 2f
-        val scale = min(width, height) * logoScale
-        val cx = width * centerXFraction
-        val cy = height / 2f
+        cols = max(1, (width / stepPx).toInt())
+        rows = max(1, (height / stepPx).toInt())
+        val ox = if (anchorTopLeft) stepPx * 0.5f else (width - (cols - 1) * stepPx) / 2f
+        val oy = if (anchorTopLeft) stepPx * 0.5f else (height - (rows - 1) * stepPx) / 2f
+        val scale = max(12f, effectiveScale)
+        // Snap icon center to half-step grid symmetry so symmetric shapes (Windows 4 panes, GPU, Shield)
+        // ALWAYS have perfectly equal dot counts on left/right and top/bottom!
+        val rawCx = width * centerXFraction
+        val rawCy = height * centerYFraction
+        val cx = ox + (kotlin.math.floor((rawCx - ox) / stepPx) + 0.5f) * stepPx
+        val cy = oy + (kotlin.math.floor((rawCy - oy) / stepPx) + 0.5f) * stepPx
         val dots = ArrayList<LedDot>(rows * cols)
         for (r in 0 until rows) for (c in 0 until cols) {
             val x = ox + c * stepPx
@@ -212,6 +248,9 @@ fun LedMatrix(
     interactive: Boolean = true,
     logoScale: Float = 0.44f,
     centerXFraction: Float = 0.5f,
+    centerYFraction: Float = 0.5f,
+    fixedLogoRadiusDp: Dp = 0.dp,
+    anchorTopLeft: Boolean = false,
     dotStepDp: Dp = 10.dp,
     dotRadiusDp: Dp = 2.15.dp,
     accentColor: Color? = null,
@@ -264,9 +303,14 @@ fun LedMatrix(
 
             val step = dotStepDp.toPx()
             val dotR = dotRadiusDp.toPx()
-            state.ensure(w.toFloat(), h.toFloat(), shape, step, logoScale, centerXFraction)
+            val fixedRad = fixedLogoRadiusDp.toPx()
+            state.ensure(
+                w.toFloat(), h.toFloat(), shape, step,
+                logoScale, centerXFraction, centerYFraction, fixedRad, anchorTopLeft,
+            )
 
             if (state.transition < 1f) state.transition = min(1f, state.transition + dt * 1.9f)
+            if (state.morphRipple > 0f) state.morphRipple = max(0f, state.morphRipple - dt * 2.2f)
             val trail = state.trail
             val waves = state.waves
             for (i in 2 until trail.size step 3) trail[i] = max(0f, trail[i] - dt * 2.2f)
@@ -440,7 +484,14 @@ fun LedMatrix(
                             target = max(target, baseLit * (0.68f + 0.24f * wave))
                         }
                     }
-                    LedMode.IDLE -> Unit
+                    LedMode.IDLE -> {
+                        if (state.morphRipple > 0.01f) {
+                            val rFront = (1f - state.morphRipple) * 1.85f
+                            val rd = (p.dist - rFront) * 5.2f
+                            val ring = exp(-(rd * rd)) * state.morphRipple * 0.42f
+                            target = max(target, offAlpha + ring)
+                        }
+                    }
                 }
                 for (i in trail.indices step 3) {
                     val life = trail[i + 2]
@@ -485,6 +536,411 @@ fun LedMatrix(
                 paint.alpha = (max(offAlpha, (bin % 24) / 23f) * 255).toInt()
                 drawContext.canvas.nativeCanvas.drawPoints(state.points[bin], 0, state.counts[bin], paint)
             }
+        }
+    }
+}
+
+/**
+ * Dedicated 6-stage 120 Hz dot-matrix choreography for the fullscreen Windows 11 installer.
+ *
+ * Zero per-frame allocations (pre-allocated point arrays + single Paint, batched drawPoints),
+ * smooth 400 ms cross-fade when advancing stages, strict Nothing palette (dark grid, crisp white
+ * geometry, pinpoint orange-red accent only on scanlines, active printing frontier & pulses).
+ *
+ * Stages:
+ *   0 = ОБРАЗ ISO  (rotating concentric disc rings + thin radial scanner + inward packets)
+ *   1 = ДИСК GPT   (sector grid + left->right vertical scanline carving EFI / MSR / NTFS blocks)
+ *   2 = СИСТЕМА    (4-pane Windows logo physically assembling 0..100% DISM + orthogonal packets + 1-2 dot laser line)
+ *   3 = ДРАЙВЕРЫ   (central dot-matrix chip + orthogonal 4-side traces + pulses to pins)
+ *   4 = ЗАГРУЗКА   (ascending dot-matrix chevrons '^' rising through central UEFI gate)
+ *   5 = ЗАПУСК     (assembled logo pulse + concentric waves radiating to screen edges)
+ */
+private class InstallerMatrixState {
+    var width = 0f
+    var height = 0f
+    var stepCached = 0f
+    var cols = 0
+    var rows = 0
+    var count = 0
+    var xArr = FloatArray(0)
+    var yArr = FloatArray(0)
+    var nxArr = FloatArray(0)
+    var nyArr = FloatArray(0)
+    var distArr = FloatArray(0)
+    var angArr = FloatArray(0)
+    var winMask = FloatArray(0)
+    var prevStage = -1
+    var curStage = 0
+    var blend = 1f
+    var lastNanos = 0L
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = android.graphics.Paint.Cap.ROUND
+    }
+    val binCounts = IntArray(48)
+    var binPoints = emptyArray<FloatArray>()
+
+    fun ensure(w: Float, h: Float, step: Float) {
+        if (width == w && height == h && stepCached == step && count > 0) return
+        width = w
+        height = h
+        stepCached = step
+        cols = max(1, (w / step).toInt())
+        rows = max(1, (h / step).toInt())
+        val total = cols * rows
+        count = total
+        val ox = (w - (cols - 1) * step) / 2f
+        val oy = (h - (rows - 1) * step) / 2f
+        // Center slightly above vertical midpoint to sit gracefully above the bottom progress card
+        val rawCx = w * 0.5f
+        val rawCy = h * 0.44f
+        val cx = ox + (kotlin.math.floor((rawCx - ox) / step) + 0.5f) * step
+        val cy = oy + (kotlin.math.floor((rawCy - oy) / step) + 0.5f) * step
+        val scale = max(48f, min(w, h) * 0.34f)
+        xArr = FloatArray(total)
+        yArr = FloatArray(total)
+        nxArr = FloatArray(total)
+        nyArr = FloatArray(total)
+        distArr = FloatArray(total)
+        angArr = FloatArray(total)
+        winMask = FloatArray(total)
+        var i = 0
+        for (r in 0 until rows) {
+            val y = oy + r * step
+            val ny = (y - cy) / scale
+            for (c in 0 until cols) {
+                val x = ox + c * step
+                val nx = (x - cx) / scale
+                xArr[i] = x
+                yArr[i] = y
+                nxArr[i] = nx
+                nyArr[i] = ny
+                distArr[i] = hypot(nx, ny)
+                angArr[i] = ((atan2(ny, nx) + Math.PI * 2.0) % (Math.PI * 2.0)).toFloat()
+                winMask[i] = sampleShapeMask(LedShape.WINDOWS, nx, ny)
+                i++
+            }
+        }
+        if (binPoints.isEmpty() || binPoints[0].size < total * 2) {
+            binPoints = Array(48) { FloatArray(total * 2) }
+        }
+    }
+}
+
+@Composable
+fun InstallerLedMatrix(
+    stageIndex: Int,
+    stageProgress: Float, // 0..1 within current stage (e.g. real DISM 0..100% for stage 2)
+    hasError: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalPalette.current
+    val st = remember { InstallerMatrixState() }
+    var frame by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            withFrameNanos { ns ->
+                if (st.lastNanos == 0L) st.lastNanos = ns
+                frame = ns
+            }
+        }
+    }
+
+    Canvas(modifier.fillMaxSize()) {
+        frame
+        val w = size.width
+        val h = size.height
+        if (w < 16f || h < 16f) return@Canvas
+        val ns = frame
+        val dt = if (st.lastNanos == 0L) 0.008f else min(0.05f, (ns - st.lastNanos) / 1_000_000_000f)
+        st.lastNanos = ns
+        val tSec = ns / 1_000_000_000f
+
+        val clampedStage = stageIndex.coerceIn(0, 5)
+        if (st.prevStage < 0) {
+            st.prevStage = clampedStage
+            st.curStage = clampedStage
+            st.blend = 1f
+        } else if (clampedStage != st.curStage) {
+            st.prevStage = st.curStage
+            st.curStage = clampedStage
+            st.blend = 0f
+        }
+        if (st.blend < 1f) {
+            // Smooth 400 ms cross-fade between stages
+            st.blend = min(1f, st.blend + dt / 0.40f)
+        }
+
+        val step = 10.dp.toPx()
+        val dotR = 2.05.dp.toPx()
+        st.ensure(w, h, step)
+        st.binCounts.fill(0)
+
+        val isLight = palette.isLight
+        val onColor = (if (isLight) Color(0xFF0C0C0F) else Color(0xFFF5F5F7)).toArgb()
+        val accentColor = Color(0xFFFF3B1F).toArgb()
+        val offAlpha = if (isLight) 0.065f else 0.042f
+        val pStage = stageProgress.coerceIn(0f, 1f)
+        val blend = st.blend
+        val twoPi = (Math.PI * 2.0).toFloat()
+
+        // Inline zero-alloc evaluator: packs white luminance & accent mix into a single Float
+        // (lower bits aren't needed; we evaluate into local vars via helper function returning packed Long).
+        fun evalStage(stage: Int, nx: Float, ny: Float, dist: Float, ang: Float, wMask: Float): Long {
+            var lum = offAlpha
+            var acc = 0f
+            when (stage) {
+                0 -> {
+                    // 1. ОБРАЗ ISO: rotating concentric optical disc rings + thin radial scanner + inward packets
+                    val inOuter = abs(dist - 0.88f) < 0.055f
+                    val inMid = abs(dist - 0.60f) < 0.050f
+                    val inHub = abs(dist - 0.24f) < 0.050f || dist < 0.08f
+                    val rot1 = (ang - tSec * 1.15f + twoPi * 10f) % twoPi
+                    val rot2 = (ang + tSec * 0.85f + twoPi * 10f) % twoPi
+                    if (inOuter) {
+                        val dash = if ((rot1 * 4f / twoPi) % 1f < 0.72f) 0.72f else 0.18f
+                        lum = max(lum, dash)
+                    }
+                    if (inMid) {
+                        val dash = if ((rot2 * 6f / twoPi) % 1f < 0.62f) 0.62f else 0.16f
+                        lum = max(lum, dash)
+                    }
+                    if (inHub) lum = max(lum, 0.88f)
+                    // Thin radial scanner beam
+                    val beamAng = (tSec * 1.7f) % twoPi
+                    var dAng = abs(ang - beamAng)
+                    if (dAng > Math.PI.toFloat()) dAng = twoPi - dAng
+                    if (dist > 0.12f && dist < 0.96f && dAng < 0.09f) {
+                        val intensity = (1f - dAng / 0.09f)
+                        lum = max(lum, 0.35f + intensity * 0.65f)
+                        if (dAng < 0.042f) acc = max(acc, intensity)
+                    }
+                    // Inward data packets converging from perimeter along 4 cardinal axes
+                    val onCardinal = (abs(nx) < 0.055f || abs(ny) < 0.055f) && dist > 0.26f && dist < 1.55f
+                    if (onCardinal) {
+                        val pktPhase = (dist + tSec * 1.15f) % 0.55f
+                        if (pktPhase < 0.11f) {
+                            lum = max(lum, 0.82f)
+                            if (pktPhase < 0.05f) acc = max(acc, 0.85f)
+                        }
+                    }
+                }
+                1 -> {
+                    // 2. ДИСК GPT: rectangular disk sector grid; vertical accent scanline sweeps L->R carving EFI / MSR / NTFS
+                    val ax = abs(nx)
+                    val ay = abs(ny)
+                    val inBox = ax <= 1.25f && ay <= 0.54f
+                    if (inBox) {
+                        val onBorder = ax >= 1.17f || ay >= 0.46f
+                        val efiEnd = -0.78f
+                        val msrEnd = -0.62f
+                        val scanX = -1.25f + ((tSec * 0.55f) % 1.0f) * 2.50f
+                        val carved = nx <= scanX
+                        val onDivider = abs(nx - efiEnd) < 0.045f || abs(nx - msrEnd) < 0.045f
+                        if (onBorder) {
+                            lum = max(lum, 0.78f)
+                        } else if (onDivider && carved) {
+                            lum = max(lum, 0.95f)
+                        } else {
+                            // Subtle sector cells
+                            val sectorGrid = ((kotlin.math.floor((nx + 2f) * 5f).toInt() + kotlin.math.floor((ny + 2f) * 5f).toInt()) and 1) == 0
+                            if (carved) {
+                                val regionBase = when {
+                                    nx < efiEnd -> 0.55f
+                                    nx < msrEnd -> 0.35f
+                                    else -> if (sectorGrid) 0.30f else 0.18f
+                                }
+                                lum = max(lum, regionBase)
+                            } else {
+                                lum = max(lum, 0.09f)
+                            }
+                        }
+                        // Thin vertical accent scanline
+                        val dScan = abs(nx - scanX)
+                        if (dScan < 0.065f) {
+                            val sInt = 1f - dScan / 0.065f
+                            lum = max(lum, 0.45f + sInt * 0.55f)
+                            acc = max(acc, sInt)
+                        }
+                    }
+                }
+                2 -> {
+                    // 3. СИСТЕМА (DISM /Apply-Image): 4-pane Windows logo physically assembles bottom->top by real % (0..100%)
+                    val fillFrac = pStage.coerceIn(0.02f, 1f)
+                    // Logo spans ny in [-0.64, +0.64]; fill advances bottom (+0.64) -> top (-0.64)
+                    val frontierY = 0.64f - fillFrac * 1.28f
+                    if (wMask > 0f) {
+                        if (ny > frontierY + 0.045f) {
+                            // Assembled portion: solid crisp white
+                            lum = max(lum, 0.90f + 0.08f * sin(tSec * 2.2f - nx * 2.5f))
+                        } else if (abs(ny - frontierY) <= 0.055f) {
+                            // Active printing frontier: razor-thin 1-2 dot accent laser line gliding horizontally
+                            val laserX = sin(tSec * 3.8f) * 0.64f
+                            val dLaser = abs(nx - laserX)
+                            val beam = exp(-(dLaser * 4.2f) * (dLaser * 4.2f))
+                            lum = max(lum, 0.58f + 0.42f * beam)
+                            acc = max(acc, 0.58f + 0.42f * beam)
+                        } else {
+                            // Unfilled portion: dim structural wireframe/skeleton
+                            val edge = (abs(abs(nx) - 0.64f) < 0.08f || abs(abs(ny) - 0.64f) < 0.08f
+                                || abs(abs(nx) - 0.085f) < 0.06f || abs(abs(ny) - 0.085f) < 0.06f)
+                            lum = max(lum, if (edge) 0.22f else 0.11f)
+                        }
+                    } else {
+                        // Laser beam also stays visible when frontier crosses the thin horizontal pane gap
+                        if (abs(ny - frontierY) <= 0.048f && abs(nx) <= 0.64f) {
+                            val laserX = sin(tSec * 3.8f) * 0.64f
+                            val dLaser = abs(nx - laserX)
+                            val beam = exp(-(dLaser * 4.0f) * (dLaser * 4.0f))
+                            lum = max(lum, 0.45f + 0.55f * beam)
+                            acc = max(acc, 0.55f + 0.45f * beam)
+                        }
+                        // Orthogonal data packets flying from screen edges into the active frontier
+                        val onHorizTrack = abs(ny - frontierY) < 0.055f && abs(nx) > 0.68f && abs(nx) < 1.95f
+                        val onVertTrack = (abs(nx + 0.36f) < 0.055f || abs(nx - 0.36f) < 0.055f) && abs(ny) > 0.68f && abs(ny) < 1.55f
+                        if (onHorizTrack) {
+                            val dEdge = abs(nx) - 0.68f
+                            val pulse = (dEdge + tSec * 1.45f) % 0.52f
+                            if (pulse < 0.12f) {
+                                lum = max(lum, 0.78f)
+                                if (pulse < 0.05f) acc = max(acc, 0.90f)
+                            } else {
+                                lum = max(lum, 0.10f)
+                            }
+                        } else if (onVertTrack) {
+                            val dEdge = abs(ny) - 0.68f
+                            val pulse = (dEdge + tSec * 1.25f) % 0.58f
+                            if (pulse < 0.11f) {
+                                lum = max(lum, 0.64f)
+                            } else {
+                                lum = max(lum, 0.08f)
+                            }
+                        }
+                    }
+                }
+                3 -> {
+                    // 4. ДРАЙВЕРЫ: dot-matrix chip/crystal in center with orthogonal traces to 4 sides & pulsing signals
+                    val ax = abs(nx)
+                    val ay = abs(ny)
+                    val inBody = ax <= 0.44f && ay <= 0.44f
+                    val inFrame = inBody && (ax >= 0.31f || ay >= 0.31f)
+                    val inCore = (ax + ay) <= 0.20f
+                    if (inFrame) {
+                        lum = max(lum, 0.88f)
+                    } else if (inCore) {
+                        val pulse = 0.65f + 0.35f * sin(tSec * 4.2f)
+                        lum = max(lum, pulse)
+                        if (pulse > 0.86f) acc = max(acc, (pulse - 0.86f) * 6f)
+                    }
+                    // 3 parallel orthogonal traces on each of the 4 sides
+                    val traceOffsets = (abs(ay) < 0.048f || abs(ay - 0.24f) < 0.048f)
+                    val traceOffsetsV = (abs(ax) < 0.048f || abs(ax - 0.24f) < 0.048f)
+                    val onHTrace = traceOffsets && ax > 0.44f && ax < 1.55f
+                    val onVTrace = traceOffsetsV && ay > 0.44f && ay < 1.25f
+                    if (onHTrace || onVTrace) {
+                        val coord = if (onHTrace) ax - 0.44f else ay - 0.44f
+                        val wave = ((coord - tSec * 1.1f) % 0.48f + 0.48f) % 0.48f
+                        lum = max(lum, 0.20f)
+                        if (wave < 0.11f) {
+                            val intensity = 1f - wave / 0.11f
+                            lum = max(lum, 0.48f + intensity * 0.52f)
+                            if (wave < 0.052f) acc = max(acc, intensity)
+                        }
+                    }
+                }
+                4 -> {
+                    // 5. ЗАГРУЗКА (UEFI): ascending stream of crisp dot-matrix chevrons '^' through central UEFI gate
+                    val ax = abs(nx)
+                    val ay = abs(ny)
+                    // Central UEFI gate pillars
+                    val onPillar = abs(ax - 0.72f) < 0.06f && ay <= 0.62f
+                    val onCap = (abs(ay - 0.62f) < 0.055f) && ax >= 0.50f && ax <= 0.76f
+                    if (onPillar || onCap) {
+                        lum = max(lum, 0.74f)
+                    }
+                    // Ascending chevrons '^' inside the gate
+                    if (ax <= 0.58f && ay <= 0.85f) {
+                        val chevPhase = ((ny - ax * 0.72f + tSec * 0.95f) % 0.44f + 0.44f) % 0.44f
+                        if (chevPhase < 0.085f) {
+                            val env = 1f - (ay / 0.85f) * 0.35f
+                            lum = max(lum, 0.88f * env)
+                            // Pinpoint accent right as a chevron crosses the center threshold (ny ~ 0)
+                            if (abs(ny) < 0.14f) acc = max(acc, (1f - abs(ny) / 0.14f) * 0.92f)
+                        }
+                    }
+                }
+                else -> {
+                    // 6. ЗАПУСК (First Boot): assembled logo pulse + concentric dot-matrix waves radiating outward
+                    if (wMask > 0f) {
+                        val breathe = 0.82f + 0.18f * sin(tSec * 3.0f - dist * 2.5f)
+                        lum = max(lum, breathe)
+                    } else if (dist > 0.74f) {
+                        val r1 = ((tSec * 0.72f) % 1.65f) + 0.72f
+                        val r2 = (((tSec * 0.72f) + 0.825f) % 1.65f) + 0.72f
+                        val w1 = exp(-((dist - r1) * 5.2f).let { it * it })
+                        val w2 = exp(-((dist - r2) * 5.2f).let { it * it })
+                        val wMax = max(w1, w2)
+                        val fade = (1f - ((dist - 0.72f) / 1.75f).coerceIn(0f, 1f))
+                        lum = max(lum, offAlpha + wMax * 0.62f * fade)
+                        if (w1 > 0.72f && dist < 1.25f) acc = max(acc, (w1 - 0.72f) * 3.2f)
+                    }
+                }
+            }
+            val lBits = java.lang.Float.floatToRawIntBits(lum).toLong() and 0xFFFFFFFFL
+            val aBits = java.lang.Float.floatToRawIntBits(acc).toLong() and 0xFFFFFFFFL
+            return (lBits shl 32) or aBits
+        }
+
+        val count = st.count
+        for (i in 0 until count) {
+            val nx = st.nxArr[i]
+            val ny = st.nyArr[i]
+            val dist = st.distArr[i]
+            val ang = st.angArr[i]
+            val wMask = st.winMask[i]
+
+            var lum: Float
+            var acc: Float
+            if (hasError) {
+                val scanY = 1.15f - ((tSec * 0.85f) % 2.3f)
+                val sd = (ny - scanY) * 8f
+                val sw = exp(-(sd * sd))
+                lum = if (wMask > 0f) 0.55f else offAlpha
+                acc = if (wMask > 0f) 0.85f else 0f
+                if (sw > 0.25f) { lum = max(lum, sw * 0.92f); acc = 1f }
+            } else if (blend >= 0.999f || st.prevStage == st.curStage) {
+                val packed = evalStage(st.curStage, nx, ny, dist, ang, wMask)
+                lum = java.lang.Float.intBitsToFloat((packed ushr 32).toInt())
+                acc = java.lang.Float.intBitsToFloat((packed and 0xFFFFFFFFL).toInt())
+            } else {
+                val p0 = evalStage(st.prevStage, nx, ny, dist, ang, wMask)
+                val p1 = evalStage(st.curStage, nx, ny, dist, ang, wMask)
+                val l0 = java.lang.Float.intBitsToFloat((p0 ushr 32).toInt())
+                val a0 = java.lang.Float.intBitsToFloat((p0 and 0xFFFFFFFFL).toInt())
+                val l1 = java.lang.Float.intBitsToFloat((p1 ushr 32).toInt())
+                val a1 = java.lang.Float.intBitsToFloat((p1 and 0xFFFFFFFFL).toInt())
+                lum = l0 + (l1 - l0) * blend
+                acc = a0 + (a1 - a0) * blend
+            }
+
+            val alpha = max(offAlpha, min(1f, lum))
+            val bin = (if (acc > 0.30f) 24 else 0) + (alpha * 23f + 0.5f).toInt()
+            val pos = st.binCounts[bin]
+            val arr = st.binPoints[bin]
+            arr[pos] = st.xArr[i]
+            arr[pos + 1] = st.yArr[i]
+            st.binCounts[bin] = pos + 2
+        }
+
+        val paint = st.paint
+        paint.strokeWidth = dotR * 2f
+        val canvas = drawContext.canvas.nativeCanvas
+        for (bin in 0 until 48) {
+            val cnt = st.binCounts[bin]
+            if (cnt == 0) continue
+            paint.color = if (bin >= 24) accentColor else onColor
+            paint.alpha = (max(offAlpha, (bin % 24) / 23f) * 255).toInt()
+            canvas.drawPoints(st.binPoints[bin], 0, cnt, paint)
         }
     }
 }

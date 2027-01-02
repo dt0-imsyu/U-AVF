@@ -34,14 +34,29 @@ final class WindowsAvfOwner {
     static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
                             boolean matchHostCpus, boolean readOnly, File recovery,
                             boolean useHugepages) throws ReflectiveOperationException {
+        return rawConfig(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly, recovery, useHugepages, null);
+    }
+
+    static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
+                            boolean matchHostCpus, boolean readOnly, File recovery,
+                            boolean useHugepages, File driverSyncDisk) throws ReflectiveOperationException {
+        return rawConfig(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly, recovery, useHugepages, driverSyncDisk, false);
+    }
+
+    static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
+                            boolean matchHostCpus, boolean readOnly, File recovery,
+                            boolean useHugepages, File driverSyncDisk, boolean networkEnabled) throws ReflectiveOperationException {
         Class<?> custom = AvfConfigAdapter.imageType();
         Object customBuilder = AvfConfigAdapter.imageBuilder(custom, "VmRun", "", wrapper);
-        AvfConfigAdapter.configureNetwork(customBuilder, false);
+        AvfConfigAdapter.configureNetwork(customBuilder, networkEnabled);
         AvfCapabilities.optional(customBuilder, "useAutoMemoryBalloon", boolean.class, true);
         Class<?> diskType = AvfCapabilities.type(custom.getName() + "$Disk");
         // Only the disposable QA recovery image accepts writes for a WinPE startup report.
         if (recovery != null) AvfConfigAdapter.addDisk(customBuilder, diskType, recovery, !isDebuggableQa(context));
         AvfConfigAdapter.addDisk(customBuilder, diskType, disk, readOnly);
+        if (driverSyncDisk != null && driverSyncDisk.isFile() && driverSyncDisk.length() > 0) {
+            AvfConfigAdapter.addDisk(customBuilder, diskType, driverSyncDisk, true);
+        }
         if ((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             File gpuStaging = new File(context.getFilesDir(), "uavf-gpu-staging.img");
             if (gpuStaging.isFile() && gpuStaging.length() > 0) {

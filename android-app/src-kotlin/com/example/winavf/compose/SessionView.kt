@@ -12,6 +12,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,6 +65,7 @@ fun SessionView(
     val open = state.drawerOpen
     val fabBg = Color(0xE60E0E12)
     val fabBorder = Color(0x33FFFFFF)
+    var gpuBannerDismissed by remember(state.winGpuBridge.title) { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         if (!state.desktopVisible) {
@@ -92,6 +94,50 @@ fun SessionView(
             ) {
                 StatusDot(p.ok, size = 7.dp, glow = true)
                 Text(state.fpsLabel, color = Color.White, style = OpenAvfType.mono.copy(fontSize = 12.sp))
+            }
+        }
+
+        // Explicit GPU bridge warning/error banner in the VM window (never silent when GPU accel is ON!)
+        val showFloatingBanner = state.selectedOs == OsKind.WINDOWS
+            && !open
+            && !gpuBannerDismissed
+            && (state.winGpuBridge.severity == "warn" || state.winGpuBridge.severity == "error")
+            && state.winGpuBridge.title.isNotEmpty()
+        if (showFloatingBanner) {
+            val dotColor = if (state.winGpuBridge.severity == "error") p.accent else p.warn
+            Row(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 16.dp, start = 110.dp, end = 180.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xE60E0E12))
+                    .border(1.dp, dotColor.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                StatusDot(dotColor, size = 7.dp, glow = true)
+                Text(
+                    text = state.winGpuBridge.title,
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                SecondaryButton(
+                    text = s["gpu_bridge_log_btn"],
+                    onClick = { actions.showWinDriverLog() },
+                    small = true,
+                )
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .pressClick({ gpuBannerDismissed = true })
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text("×", color = Color(0xAAFFFFFF), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
@@ -193,6 +239,14 @@ private fun ControlDrawer(
                 Text(s["ctrl_sub"], color = Color(0xFF8A8A9A), style = OpenAvfType.mono.copy(fontSize = 11.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             SecondaryButton(s["btn_close"], { actions.setDrawerOpen(false) }, small = true)
+        }
+
+        if (windows && (state.winGpuBridge.severity == "warn" || state.winGpuBridge.severity == "error")) {
+            GpuBridgeBannerCard(
+                banner = state.winGpuBridge,
+                onShowLog = { actions.showWinDriverLog() },
+                compact = true,
+            )
         }
 
         DrawerSection(s["ctrl_sec_disp"]) {

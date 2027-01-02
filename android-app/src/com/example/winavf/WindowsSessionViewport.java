@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.view.SurfaceView;
 import android.view.View;
 import com.example.winavf.runtime.RuntimeTransition;
+import com.example.winavf.windows.WindowsWorkspaceConfig;
 import java.io.File;
 
 /** Connects the Windows Setup lifecycle to the embedded H.264 viewport. */
@@ -60,11 +61,16 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     @Override public void attached(WindowsSetupRuntime setup) {
         // A signaled AHB fence does not prove that the producer submitted the final DWM desktop.
         // Keep the complete H.264 output usable while testing the experimental producer.
-        directEnabled = (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        WindowsWorkspaceConfig.Config wsCfg = WindowsWorkspaceConfig.load(activity.getFilesDir());
+        directEnabled = wsCfg.gpuAccelEnabled()
+                && (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
                 && new File(activity.getFilesDir(), "enable-windows-ahb-qa").isFile();
         directPresented = false;
         directFailed = false;
         host.selectWindows();
+        if (setup.installing() && activity instanceof MainActivity ma) {
+            ma.applySessionRefreshRate(120);
+        }
         if (setup.rebootSuccessor()) showReboot();
         else host.begin(RuntimeTransition.Mode.BOOT);
     }
@@ -139,7 +145,12 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
     private void ensureWindowsMaliBridge(WindowsSetupRuntime setup) {
         if (!setup.installedBoot() || directFailed
                 || surfaces.renderer() != null || activity.isDestroyed()) return;
+        if (!WindowsWorkspaceConfig.load(activity.getFilesDir()).gpuAccelEnabled()) {
+            setup.reportMavkBridgeState("disabled", "");
+            return;
+        }
         if (setup.vm() == null) return;
+        setup.reportMavkBridgeState("starting", "");
         SurfaceView mavkView = surfaces.openMavk();
         mavkView.setZOrderMediaOverlay(true);
         // A display choice must not disconnect the Vulkan ICD already used by Windows.
@@ -148,6 +159,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
         int hz = activity instanceof MainActivity ma ? ma.requestedWindowsRefreshHz() : 120;
         if (activity instanceof MainActivity ma) ma.applySessionRefreshRate(hz);
         var renderer = new MavkDisplayRuntime(activity, setup, hz, null, () -> {
+            setup.reportMavkBridgeState("connected", "");
             if (!directEnabled || !surfaces.ownsMavk(mavkView)
                     || !session.viewing(setup) || activity.isDestroyed()) return;
             if (setup.phase() == WindowsSetupRuntime.Phase.DISPLAY_UNAVAILABLE) setup.retryDisplay();
@@ -171,6 +183,7 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
             android.util.Log.i("UAVF-WinMali", "Switched Windows viewport to direct 3-AHB MaliBridge SurfaceControl");
         }, reason -> {
             android.util.Log.w("UAVF-WinMali", "Windows MaliBridge inactive/fallback: " + reason);
+            setup.reportMavkBridgeState("failed", reason == null ? "MaliBridge disconnected" : reason);
             if (!surfaces.ownsMavk(mavkView) || !session.viewing(setup) || activity.isDestroyed()) return;
             directPresented = false;
             directFailed = true;
@@ -254,6 +267,13 @@ final class WindowsSessionViewport implements WindowsSetupSession.View {
         displayLossGeneration++;
         updateGeometry(surface, decoder);
         if (setup.setupEnvironment()) event("Windows setup frame", "Validated WinPE Surface frame");
+        // During hybrid unattended installation, keep the 120 Hz dot-matrix InstallerView visible
+        // instead of exposing raw WinPE console windows.
+        if (setup.installing()) {
+            OpenAvfHost compose = OpenAvfHost.active();
+            if (compose != null) compose.onJavaStateChanged();
+            return;
+        }
         if (!directPresented) host.present(decoder.streamWidth(), decoder.streamHeight());
         ensureWindowsMaliBridge(setup);
     }

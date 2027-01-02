@@ -4,6 +4,8 @@ package com.example.winavf;
 import com.example.winavf.ui.ProductDialog;
 import com.example.winavf.ui.UiLanguage;
 import com.example.winavf.runtime.VmLifecycle;
+import com.example.winavf.windows.WindowsIsoMetadata;
+import com.example.winavf.windows.WindowsWorkspaceConfig;
 import android.content.Intent;
 import android.content.ActivityNotFoundException;
 
@@ -61,7 +63,13 @@ final class WindowsSetupFlow {
 
     // The workspace screen reads process-wide progress after Activity recreation.
     private static volatile Progress progress = new Progress(null, "");
+    private static volatile boolean resettingWorkspace;
+    private static volatile Thread activePrepareThread;
+    private static volatile boolean cancelPrepareRequested;
     private static volatile WindowsSetupRuntime.Boot preparedBoot;
+    private static volatile WindowsIsoMetadata.IsoMetadata cachedIsoMetadata;
+    private static volatile Uri cachedIsoUri;
+    private static volatile boolean hybridInstallFlow;
     private final Activity activity;
     private final WindowsWorkspaceMedia media;
     private final BooleanSupplier screenActive;
@@ -89,6 +97,80 @@ final class WindowsSetupFlow {
         return progress.phase() == WindowsSetupDisk.Phase.CHECKING_ISO;
     }
 
+    boolean preparing() {
+        if (resettingWorkspace) return false;
+        WindowsSetupDisk.Phase p = progress.phase();
+        return p == WindowsSetupDisk.Phase.CHECKING
+                || p == WindowsSetupDisk.Phase.COPYING
+                || p == WindowsSetupDisk.Phase.FINALIZING;
+    }
+
+    boolean hybridFlowActive() {
+        return hybridInstallFlow;
+    }
+
+    void clearHybridFlow() {
+        hybridInstallFlow = false;
+    }
+
+    /** Cancels an active hybrid preparation immediately and reclaims `.windows-iso-*` staging. */
+    void cancelHybridPreparation() {
+        cancelPrepareRequested = true;
+        hybridInstallFlow = false;
+        Thread t = activePrepareThread;
+        if (t != null) t.interrupt();
+        progress = new Progress(null, "");
+        notifyCompose();
+        var app = activity.getApplicationContext();
+        new Thread(() -> {
+            try {
+                if (t != null) {
+                    try { t.join(3500L); } catch (InterruptedException ignored) {}
+                }
+                WindowsSetupDisk.removeInterruptedPreparation(app);
+            } catch (IOException error) {
+                Log.w("UAVF-Windows-Setup", "Cleanup after cancelled preparation failed", error);
+            }
+            notifyCompose();
+        }, "U-AVF-windows-cancel-cleanup").start();
+    }
+
+    WindowsIsoMetadata.IsoMetadata isoMetadata() {
+        Uri current = media.selectedIso();
+        if (current == null) return null;
+        if (cachedIsoMetadata != null && current.equals(cachedIsoUri)) {
+            return cachedIsoMetadata;
+        }
+        return null;
+    }
+
+    String selectedIsoDisplayName() {
+        Uri uri = media.selectedIso();
+        return uri == null ? "" : media.displayName(uri);
+    }
+
+    void ensureIsoMetadataLoaded() {
+        Uri current = media.selectedIso();
+        if (current == null || checkingIso()) return;
+        if (cachedIsoMetadata != null && current.equals(cachedIsoUri)) return;
+        progress = new Progress(WindowsSetupDisk.Phase.CHECKING_ISO, "");
+        notifyCompose();
+        new Thread(() -> {
+            try {
+                WindowsIsoMetadata.IsoMetadata meta = media.readIsoMetadata(current);
+                cachedIsoUri = current;
+                cachedIsoMetadata = meta;
+                progress = new Progress(null, "");
+                Log.i("UAVF-Windows-ISO", "Parsed ISO metadata: " + meta.editions().size()
+                        + " editions, langs=" + meta.allLanguages() + ", esd=" + meta.esd());
+            } catch (IOException | RuntimeException | LinkageError e) {
+                Log.w("UAVF-Windows-ISO", "Could not parse ISO metadata", e);
+                progress = new Progress(null, IoUtil.rootMessage(e));
+            }
+            notifyCompose();
+        }, "U-AVF-windows-iso-meta").start();
+    }
+
     private static void notifyCompose() {
         OpenAvfHost host = OpenAvfHost.active();
         if (host != null) host.onJavaStateChanged();
@@ -96,7 +178,7 @@ final class WindowsSetupFlow {
 
     boolean diskReady() {
         var disk = WindowsSetupDisk.workspace(activity).toFile();
-        return disk.isFile() && disk.length() == WindowsSetupDisk.TARGET_BYTES;
+        return disk.isFile() && WindowsSetupLayout.isSupportedDiskSize(disk.length());
     }
 
     boolean isoSelected() {
@@ -169,7 +251,9 @@ final class WindowsSetupFlow {
 
     private void reset(boolean reinstall) {
         if (vmRunning.getAsBoolean() || VmLifecycle.compatibilityProbeActive() || progress.phase() != null) return;
+        resettingWorkspace = true;
         progress = new Progress(WindowsSetupDisk.Phase.FINALIZING, "");
+        notifyCompose();
         refresh.run();
         new Thread(() -> {
             String failure = "";
@@ -186,9 +270,15 @@ final class WindowsSetupFlow {
                 File root = activity.getFilesDir();
                 IoUtil.deleteTree(root, new File(root, "windows-setup-runtime"));
                 IoUtil.deleteTree(root, new File(root, "payload"));
+                WindowsSetupDisk.clearGeneratedTools(activity);
+                new File(root, "windows-driver-sync.img").delete();
+                WindowsWorkspaceConfig.file(root).delete();
                 preparedBoot = null;
+                hybridInstallFlow = false;
                 if (!reinstall) {
                     media.forgetIso();
+                    cachedIsoMetadata = null;
+                    cachedIsoUri = null;
                     activity.getPreferences(0).edit().remove("windows_workspace_title")
                             .remove("last_display_windows").apply();
                 }
@@ -196,8 +286,11 @@ final class WindowsSetupFlow {
                 failure = IoUtil.rootMessage(error);
             }
             String result = failure;
+            resettingWorkspace = false;
             progress = new Progress(null, result);
+            notifyCompose();
             activity.runOnUiThread(() -> {
+                notifyCompose();
                 if (!screenActive.getAsBoolean()) return;
                 refresh.run();
                 if (!result.isEmpty()) notice(result);
@@ -254,6 +347,14 @@ final class WindowsSetupFlow {
         long startedNs = System.nanoTime();
         try {
             var result = media.selectIso(source);
+            WindowsIsoMetadata.IsoMetadata meta = null;
+            try {
+                meta = media.readIsoMetadata(source);
+                cachedIsoUri = source;
+                cachedIsoMetadata = meta;
+            } catch (IOException | RuntimeException metaErr) {
+                Log.w("UAVF-Windows-ISO", "Metadata XML parse warning", metaErr);
+            }
             long elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L;
             if (elapsedMs < 550L) {
                 try { Thread.sleep(550L - elapsedMs); } catch (InterruptedException ignored) {}
@@ -261,8 +362,10 @@ final class WindowsSetupFlow {
             progress = new Progress(null, "");
             notifyCompose();
             Log.i("UAVF-Windows-ISO", "ARM64_EFI=PASS BOOT_WIM_BYTES=" + result.bootWimBytes()
-                    + " INSTALL_IMAGE=" + (result.esd() ? "ESD" : "WIM") + " INSTALL_BYTES=" + result.installBytes());
+                    + " INSTALL_IMAGE=" + (result.esd() ? "ESD" : "WIM") + " INSTALL_BYTES=" + result.installBytes()
+                    + " EDITIONS=" + (meta == null ? 0 : meta.editions().size()));
             activity.runOnUiThread(() -> {
+                notifyCompose();
                 if (!screenActive.getAsBoolean()) return;
                 refresh.run();
                 if (WindowsSetupDisk.isoSetupAvailable(activity)) open();
@@ -274,11 +377,188 @@ final class WindowsSetupFlow {
             notifyCompose();
             Log.w("UAVF-Windows-ISO", "ISO check failed: " + error.getClass().getSimpleName() + ": " + detail, error);
             activity.runOnUiThread(() -> {
+                notifyCompose();
+                OpenAvfHost host = OpenAvfHost.active();
+                if (host != null) host.notifyUser(detail);
                 if (!screenActive.getAsBoolean()) return;
                 refresh.run();
                 notice(detail);
             });
         }
+    }
+
+    /**
+     * One-click hybrid installer entry from the Compose Create screen:
+     * saves {@link WindowsWorkspaceConfig}, prepares the sparse disk with customized
+     * `INSTALL.CMD` + `OFFLINE.XML` (or resumes an already-prepared / interrupted disk
+     * without re-splitting the 7+ GiB `install.wim`), and automatically launches WinPE (`Boot.INSTALL`).
+     */
+    void startHybridInstall(WindowsWorkspaceConfig.Config config) {
+        Path existingDisk = WindowsSetupDisk.workspace(activity);
+        boolean hasExistingDisk = Files.isRegularFile(existingDisk, LinkOption.NOFOLLOW_LINKS);
+        Uri iso = media.selectedIso();
+        if (iso == null && !hasExistingDisk) {
+            OpenAvfHost host = OpenAvfHost.active();
+            if (host != null) host.notifyUser("Выберите установочный ISO Windows 11 ARM64");
+            return;
+        }
+        if (progress.phase() != null || vmRunning.getAsBoolean()) return;
+        try {
+            AvfCapabilities.windowsPreflight(activity).requireAvailable();
+        } catch (ReflectiveOperationException error) {
+            OpenAvfHost host = OpenAvfHost.active();
+            String msg = "Windows AVF API unavailable: " + IoUtil.rootMessage(error);
+            if (host != null) host.notifyUser(msg);
+            else notice(msg);
+            return;
+        }
+        try {
+            WindowsWorkspaceConfig.save(activity.getFilesDir(), config);
+            activity.getPreferences(0).edit()
+                    .putString("windows_workspace_title", config.workspaceName())
+                    .putInt("windows_refresh_hz", config.refreshHz())
+                    .putInt("windows_ram_gib", config.ramGib())
+                    .apply();
+        } catch (IOException e) {
+            OpenAvfHost host = OpenAvfHost.active();
+            if (host != null) host.notifyUser(IoUtil.rootMessage(e));
+            return;
+        }
+        cancelPrepareRequested = false;
+        hybridInstallFlow = true;
+        progress = new Progress(WindowsSetupDisk.Phase.CHECKING, "");
+        notifyCompose();
+        Thread worker = new Thread(() -> {
+            try {
+                if (hasExistingDisk && tryResumeExistingDisk(existingDisk, config)) {
+                    progress = new Progress(null, "");
+                    notifyCompose();
+                    if (!cancelPrepareRequested) {
+                        activity.runOnUiThread(() -> {
+                            if (!cancelPrepareRequested && !vmRunning.getAsBoolean()) {
+                                boot.accept(WindowsSetupRuntime.Boot.INSTALL);
+                            }
+                            notifyCompose();
+                        });
+                    }
+                    return;
+                }
+                if (iso == null) {
+                    throw new IOException("Выберите установочный ISO Windows 11 ARM64");
+                }
+                media.prepare(iso, config, phase -> {
+                    if (!cancelPrepareRequested) {
+                        progress = new Progress(phase, "");
+                        notifyCompose();
+                    }
+                });
+                if (cancelPrepareRequested) {
+                    WindowsSetupDisk.removeInterruptedPreparation(activity);
+                    progress = new Progress(null, "");
+                    notifyCompose();
+                    return;
+                }
+                progress = new Progress(null, "");
+                notifyCompose();
+                activity.runOnUiThread(() -> {
+                    if (!cancelPrepareRequested && !vmRunning.getAsBoolean()) {
+                        boot.accept(WindowsSetupRuntime.Boot.INSTALL);
+                    }
+                    notifyCompose();
+                });
+            } catch (java.io.InterruptedIOException cancelled) {
+                Log.i("UAVF-Windows-Setup", "Hybrid preparation cancelled by user");
+                hybridInstallFlow = false;
+                progress = new Progress(null, "");
+                notifyCompose();
+            } catch (IOException | RuntimeException | LinkageError error) {
+                if (cancelPrepareRequested) {
+                    hybridInstallFlow = false;
+                    progress = new Progress(null, "");
+                } else {
+                    Log.w("UAVF-Windows-Setup", "Hybrid preparation failed", error);
+                    progress = new Progress(null, IoUtil.rootMessage(error));
+                }
+                notifyCompose();
+            } finally {
+                if (activePrepareThread == Thread.currentThread()) {
+                    activePrepareThread = null;
+                }
+            }
+        }, "U-AVF-windows-hybrid-prepare");
+        activePrepareThread = worker;
+        worker.start();
+    }
+
+    /**
+     * Attempts to resume an interrupted Windows installation on an existing disk whose
+     * Partition 1 (Setup ESP with WinPE + `sources/install*.swm`) is still intact.
+     * Resets any half-written MSR/NTFS target partitions back to FRESH in milliseconds
+     * and re-stages the updated `INSTALL.CMD` + `OFFLINE.XML`.
+     */
+    private boolean tryResumeExistingDisk(Path disk, WindowsWorkspaceConfig.Config config) throws IOException {
+        if (!WindowsSetupDisk.available() || !WindowsSetupDisk.installToolsAvailable(activity)) {
+            return false;
+        }
+        WindowsSetupLayout.Inspection layout = WindowsSetupLayout.inspect(disk);
+        if (layout.state() == WindowsSetupLayout.State.NTFS_TARGET) {
+            try {
+                WindowsSetupDisk.verifyInstalledBcd(disk, layout);
+                // Already installed and verified; caller should boot INSTALLED instead.
+                throw new IOException("Windows уже установлена на этом виртуальном диске.");
+            } catch (IOException unverified) {
+                // Interrupted mid-install before BCD was written; safe to reset target partitions.
+            }
+        }
+        // Verify Partition 1 WinPE + boot.wim integrity before touching GPT.
+        var verified = WindowsSetupDisk.verifyBootFiles(activity, disk);
+        if (!verified.guided()) return false;
+        if (layout.state() != WindowsSetupLayout.State.FRESH) {
+            Log.i("UAVF-Windows-Setup", "Resetting interrupted Windows target partitions ("
+                    + layout.state() + ") back to FRESH for seamless resume");
+            WindowsSetupLayout.resetToFresh(disk);
+        }
+        WindowsSetupDisk.writeGeneratedTools(activity, config);
+        WindowsSetupDisk.verifyInstallTools(activity, disk, true);
+        WindowsSetupDisk.verifyFreshGpt(disk);
+        Log.i("UAVF-Windows-Setup", "Resuming Windows WinPE installation without re-splitting ISO");
+        return true;
+    }
+
+    /** Resumes an interrupted hybrid installation using the persisted workspace config. */
+    void resumeInterruptedHybridInstall() {
+        WindowsWorkspaceConfig.Config cfg = WindowsWorkspaceConfig.load(activity.getFilesDir());
+        startHybridInstall(cfg);
+    }
+
+    /** Safely expands an existing Windows sparse virtual disk when the VM is stopped. */
+    void expandDisk(int newDiskSizeGib, Runnable onDone, Consumer<String> onError) {
+        if (vmRunning.getAsBoolean() || progress.phase() != null) {
+            onError.accept("Остановите Windows перед увеличением диска");
+            return;
+        }
+        Path disk = WindowsSetupDisk.workspace(activity);
+        if (!Files.isRegularFile(disk, LinkOption.NOFOLLOW_LINKS)) {
+            onError.accept("Диск Windows не найден");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                WindowsSetupLayout.expandDisk(disk, newDiskSizeGib);
+                WindowsWorkspaceConfig.Config cur = WindowsWorkspaceConfig.load(activity.getFilesDir());
+                WindowsWorkspaceConfig.Config updated = cur.withDiskSize(newDiskSizeGib, true);
+                WindowsWorkspaceConfig.save(activity.getFilesDir(), updated);
+                Log.i("UAVF-Windows-Setup", "Expanded Windows sparse disk to " + newDiskSizeGib + " GiB (pending guest extend)");
+                activity.runOnUiThread(() -> {
+                    onDone.run();
+                    notifyCompose();
+                });
+            } catch (IOException | RuntimeException e) {
+                String msg = IoUtil.rootMessage(e);
+                Log.w("UAVF-Windows-Setup", "Disk expansion failed", e);
+                activity.runOnUiThread(() -> onError.accept(msg));
+            }
+        }, "U-AVF-windows-expand").start();
     }
 
     private void prepare(Uri iso, WindowsSetupRuntime.Boot selectedBoot) {
@@ -343,14 +623,19 @@ final class WindowsSetupFlow {
         }
         switch (options) {
             case INSTALLED -> offerInstalledBoot();
-            case PREVIEW_AND_INSTALL -> offerSetup(true);
+            case PREVIEW_AND_INSTALL -> resumeInterruptedHybridInstall();
             case PREVIEW -> offerSetup(false);
-            case PENDING_INSTALL -> ProductDialog.show(activity, "Диск Windows сохранён",
-                    "Найден раздел NTFS. Завершение установки не подтверждено. Если установка прервалась, её можно начать заново.",
-                    "Начать заново", false, () -> confirmReset(true));
-            case PARTITIONED -> ProductDialog.show(activity, "Диск Windows сохранён",
-                    "Диск уже размечен. Если установка прервалась, её можно начать заново.",
-                    "Начать заново", false, () -> confirmReset(true));
+            case PENDING_INSTALL, PARTITIONED -> ProductDialog.choosePrimary(
+                    activity,
+                    "Установка Windows прервана",
+                    "Подготовленный установочный образ на диске сохранился. Можно сразу продолжить установку Windows без повторного разбора ISO или удалить диск и начать заново.",
+                    new String[]{"Продолжить установку", "Начать заново"},
+                    0,
+                    false,
+                    choice -> {
+                        if (choice == 0) resumeInterruptedHybridInstall();
+                        else confirmReset(true);
+                    });
             case UNAVAILABLE -> ProductDialog.notice(activity, "Диск Windows подготовлен",
                     "Диск сохранён в U-AVF. Запуск Windows Setup с этого диска пока недоступен.");
         }

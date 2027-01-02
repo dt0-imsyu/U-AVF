@@ -29,11 +29,18 @@ import com.example.winavf.compose.OsKind
 import com.example.winavf.compose.ReadinessItem
 import com.example.winavf.compose.StringsData
 import com.example.winavf.compose.UiTheme
+import com.example.winavf.compose.WinEditionOption
+import com.example.winavf.compose.WinGpuBridgeBanner
+import com.example.winavf.compose.WinInstallLiveState
 import com.example.winavf.compose.WorkspaceItem
 import com.example.winavf.diagnostics.CompatibilityChecks
 import com.example.winavf.navigation.ProductScreen
 import com.example.winavf.ui.ProductDialog
 import com.example.winavf.ui.UiLanguage
+import com.example.winavf.windows.AdaptiveDisplayPresets
+import com.example.winavf.windows.WindowsDriverManifest
+import com.example.winavf.windows.WindowsInstallerProgress
+import com.example.winavf.windows.WindowsWorkspaceConfig
 import com.example.winavf.workspace.DisplaySettings
 import java.io.File
 import java.text.DateFormat
@@ -64,6 +71,23 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     private var onDialogSave: ((String) -> Unit)? = null
     private var createName: String = ""
     private var createOs: OsKind? = null
+    private var createWinEditionIndex: Int = -1
+    private var createWinLanguage: String = ""
+    private var createWinDriverVersion: String = ""
+    private var createWinResolution: String = ""
+    private var createWinRefreshHz: Int = -1
+    private var createWinDiskGib: Int = 32
+    private var createWinRamGib: Int = -1
+    private var createWinOneCpu: Boolean = false
+    private var createWinGpuAccel: Boolean = true
+    private var createWinStep: Int = 0
+    private var createWinAudio: Boolean = true
+    private var createWinNetwork: Boolean = true
+    private var createWinMouseCapture: Boolean = false
+    private var createWinCaptureHotkeys: Boolean = true
+    private var winWsTab: Int = 0
+    private var winInstallStartedWallMs: Long = 0L
+    private var lastAppliedInstallerHz: Boolean = false
     private var liveRam: Int? = null
     private var liveOneCpu: Boolean? = null
     private var liveGfx: Int? = null
@@ -138,6 +162,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     fun handleBack(): Boolean {
         if (dialog != null) { dismissDialog(); return true }
         if (state.drawerOpen) { setDrawerOpen(false); return true }
+        // Never allow accidental Back/swipe dismissal during fullscreen installation.
+        if (state.view == AppView.INSTALLER && state.winInstall.active) {
+            return true
+        }
         if (onboardingActive) {
             if (onboardingStep > 0) { onboardingBack(); return true }
             return false
@@ -364,12 +392,45 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         }
         val previewDrawer = isDebugRemote
             && activity.intent?.getBooleanExtra("preview_session_drawer", false) == true
+        val previewSessionBanner = isDebugRemote
+            && activity.intent?.getBooleanExtra("preview_session_banner", false) == true
+        val previewInstStage = if (isDebugRemote) {
+            activity.intent?.getIntExtra("preview_installer_stage", -1) ?: -1
+        } else -1
+        val previewInstPct = if (isDebugRemote) {
+            activity.intent?.getIntExtra("preview_installer_pct", 52) ?: 52
+        } else 52
+        val winRuntime = activity.composeWindowsRuntime()
+        val winPreparing = activity.composeWindowsPreparing()
+        val winPrepError = activity.composeWindowsPrepError()
+        val winHybridActive = activity.composeWindowsHybridActive()
+        if (desktop && winHybridActive) {
+            activity.composeClearWindowsHybrid()
+            winInstallStartedWallMs = 0L
+        }
+        val winInstallActive = previewInstStage >= 0
+            || winPreparing
+            || (winRuntime != null && winRuntime.installing() && winRuntime.active())
+            || (winHybridActive && !desktop && (winRuntime != null && (winRuntime.active() || winRuntime.continueInstalled()) || winPrepError.isNotEmpty()))
+        if (winInstallActive && !lastAppliedInstallerHz) {
+            lastAppliedInstallerHz = true
+            activity.applySessionRefreshRate(120)
+        } else if (!winInstallActive && lastAppliedInstallerHz) {
+            lastAppliedInstallerHz = false
+            if (!desktop) activity.applySessionRefreshRate(0)
+        }
+
         val view = when {
-            previewDrawer -> AppView.SESSION
+            previewDrawer || previewSessionBanner -> AppView.SESSION
             desktop -> AppView.SESSION
+            winInstallActive -> AppView.INSTALLER
             errorMode || booting || shuttingDown -> AppView.HOME
             onboardingActive -> AppView.ONBOARDING
-            else -> overrideView ?: mappedView
+            else -> {
+                val candidate = overrideView ?: mappedView
+                // Never show an idle/stale InstallerView when no installation is active.
+                if (candidate == AppView.INSTALLER && !running) AppView.HOME else candidate
+            }
         }
 
         val lang = langCode
@@ -392,6 +453,7 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         }
         val javaSelected = if (activity.composeWindowsSelected()) OsKind.WINDOWS else OsKind.UBUNTU
         val selectedOs: OsKind? = when {
+            previewSessionBanner || previewDrawer -> OsKind.WINDOWS
             booting || desktop || shuttingDown || running -> javaSelected
             workspaces.any { it.os == javaSelected } -> javaSelected
             workspaces.isNotEmpty() -> workspaces.first().os
@@ -418,12 +480,87 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         val hasUbuntuIso = activity.composeHasUbuntuIso()
         val hasWindowsIso = activity.composeWindowsIsoSelected()
         val buildOs = createOs ?: if (p.getString("create_workspace_os", "windows") == "ubuntu") OsKind.UBUNTU else OsKind.WINDOWS
+        if (view == AppView.CREATE && buildOs == OsKind.WINDOWS && hasWindowsIso && activity.composeWindowsIsoMetadata() == null && !activity.composeWindowsIsoLoading()) {
+            activity.composeEnsureWindowsIsoMetadata()
+        }
+        val winMeta = activity.composeWindowsIsoMetadata()
+        val winEditions = winMeta?.editions()?.map { ed ->
+            WinEditionOption(ed.index(), ed.label(), ed.languages())
+        }.orEmpty()
+        val selectedEdition = winEditions.firstOrNull { it.index == createWinEditionIndex }
+            ?: winEditions.firstOrNull { it.label.contains("Pro", ignoreCase = true) && !it.label.contains("Pro N", ignoreCase = true) }
+            ?: winEditions.firstOrNull()
+        val effectiveWinEdIndex = selectedEdition?.index ?: 1
+        val availableWinLangs = (selectedEdition?.languages?.takeIf { it.isNotEmpty() }
+            ?: winMeta?.allLanguages()).orEmpty().ifEmpty { listOf("en-US") }
+        val effectiveWinLang = if (createWinLanguage in availableWinLangs) createWinLanguage else availableWinLangs.first()
+
+        val displayMetrics = activity.composeHostDisplayMetrics()
+        val displayProfile = AdaptiveDisplayPresets.compute(displayMetrics[0], displayMetrics[1], displayMetrics[2].toFloat())
+        val winResLabels = displayProfile.presets().map { it.displayLabel() }
+        val defaultWinRes = displayProfile.defaultPreset().displayLabel()
+        val supports120Hz = displayProfile.refreshRates().contains(120)
+        val effectiveCreateWinRes = if (createWinResolution in winResLabels) createWinResolution else defaultWinRes
+        val effectiveCreateWinHz = if (createWinRefreshHz > 0) {
+            if (supports120Hz && createWinRefreshHz >= 90) 120 else 60
+        } else {
+            displayProfile.defaultRefreshHz()
+        }
+
+        val memInfo = android.app.ActivityManager.MemoryInfo()
+        runCatching { activity.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memInfo) }
+        val winRamPresets = AdaptiveDisplayPresets.safeRamPresetsGib(memInfo.totalMem)
+        val defaultWinRam = AdaptiveDisplayPresets.defaultRamGib(memInfo.totalMem)
+        val effectiveCreateWinRam = if (createWinRamGib in winRamPresets) createWinRamGib else defaultWinRam
+
+        val freeBytes = activity.filesDir.usableSpace
+        val freeStorageGib = freeBytes.toDouble() / (1L shl 30)
+
+        val wsWinConfig = WindowsWorkspaceConfig.load(activity.filesDir)
         val createIsoPresent = if (buildOs == OsKind.WINDOWS) hasWindowsIso else hasUbuntuIso
         val createIso = if (buildOs == OsKind.WINDOWS) {
-            if (hasWindowsIso) "Windows ISO" else ""
+            if (hasWindowsIso) activity.composeWindowsIsoDisplayName().ifEmpty { "Windows ISO" } else ""
         } else if (hasUbuntuIso) UbuntuIsoImport.NAME else ""
 
         val cm = ComponentManager.get(activity)
+        val installedDriverVersions = cm.storage()
+            .listInstalledVersions(ComponentCatalog.ID_WINDOWS_DRIVERS)
+            .map { it.meta().version() }
+        val activeDriverVer = cm.storage().readActiveVersion(ComponentCatalog.ID_WINDOWS_DRIVERS)
+        val effectiveCreateDrvVer = when {
+            createWinDriverVersion in installedDriverVersions -> createWinDriverVersion
+            activeDriverVer.isNotEmpty() && activeDriverVer in installedDriverVersions -> activeDriverVer
+            installedDriverVersions.isNotEmpty() -> installedDriverVersions.first()
+            else -> ""
+        }
+        val winDiskFile = activity.composeWindowsDiskFile()
+        val winDiskLogicalGib = if (winDiskFile != null && winDiskFile.isFile) {
+            WindowsSetupLayout.diskGibForTotalBytes(winDiskFile.length()).takeIf { it > 0 } ?: wsWinConfig.diskSizeGib()
+        } else 0
+        val winDiskActualBytes = if (winDiskFile != null && winDiskFile.isFile) {
+            runCatching { android.system.Os.stat(winDiskFile.absolutePath).st_blocks * 512L }.getOrDefault(winDiskFile.length())
+        } else 0L
+        val winDiskActualLabel = if (winDiskActualBytes > 0L) {
+            String.format(java.util.Locale.US, "%.1f %s", winDiskActualBytes.toDouble() / (1L shl 30), gb)
+        } else ""
+        val savedWinResLabel = winResLabels.firstOrNull {
+            it.startsWith("${wsWinConfig.resolutionWidth()}×${wsWinConfig.resolutionHeight()}")
+        } ?: defaultWinRes
+
+        val winInstallLive = if (previewInstStage >= 0) {
+            buildPreviewWinInstallState(previewInstStage, previewInstPct, s)
+        } else {
+            buildWinInstallState(
+                active = winInstallActive,
+                preparing = winPreparing,
+                prepPhase = activity.composeWindowsPrepPhase(),
+                prepError = winPrepError,
+                runtime = winRuntime,
+                config = wsWinConfig,
+                s = s,
+            )
+        }
+        val winGpuBridgeBanner = buildWinGpuBridgeBanner(wsWinConfig, cm, winRuntime, effectiveCreateDrvVer)
         val previewUpdate = isDebugRemote
             && activity.intent?.getBooleanExtra("preview_component_update", false) == true
         val compEntries = cm.entries()
@@ -624,8 +761,48 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             },
             windowsIsoLoading = activity.composeWindowsIsoLoading()
                 || (isDebugRemote && activity.intent?.getBooleanExtra("preview_iso_loading", false) == true),
-            installActive = running && screen == "INSTALL_STATUS",
-            installProgress = if (screen == "INSTALL_STATUS") bootProgress(events, if (booting) mode else "BOOT", false) else 100,
+            winIsoEditions = winEditions,
+            winIsoEsd = winMeta?.esd() == true,
+            createWinEditionIndex = effectiveWinEdIndex,
+            createWinLanguages = availableWinLangs,
+            createWinLanguage = effectiveWinLang,
+            winDriverVersions = installedDriverVersions,
+            createWinDriverVersion = effectiveCreateDrvVer,
+            winResolutionPresets = winResLabels,
+            createWinResolution = effectiveCreateWinRes,
+            hostSupports120Hz = supports120Hz,
+            createWinRefreshHz = effectiveCreateWinHz,
+            winDiskSizeOptions = WindowsWorkspaceConfig.DISK_SIZE_OPTIONS_GIB,
+            createWinDiskGib = createWinDiskGib,
+            winRamPresets = winRamPresets,
+            createWinRamGib = effectiveCreateWinRam,
+            createWinOneCpu = createWinOneCpu,
+            createWinGpuAccel = createWinGpuAccel,
+            createWinStep = createWinStep,
+            createWinAudio = createWinAudio,
+            createWinNetwork = createWinNetwork,
+            createWinMouseCapture = createWinMouseCapture,
+            createWinCaptureHotkeys = createWinCaptureHotkeys,
+            freeStorageGib = freeStorageGib,
+            winWsTab = winWsTab,
+            winTargetDriverVersion = wsWinConfig.targetDriverVersion().ifEmpty { effectiveCreateDrvVer },
+            winAppliedDriverVersion = wsWinConfig.appliedDriverVersion(),
+            winGpuAccelEnabled = wsWinConfig.gpuAccelEnabled(),
+            winDriverSyncPending = wsWinConfig.needsDriverSync(),
+            winDiskLogicalGib = winDiskLogicalGib,
+            winDiskActualUsedLabel = winDiskActualLabel,
+            winResolution = savedWinResLabel,
+            winPendingDiskExpand = wsWinConfig.pendingDiskExpand(),
+            winAudioEnabled = wsWinConfig.audioEnabled(),
+            winNetworkEnabled = wsWinConfig.networkEnabled(),
+            winMouseCaptureEnabled = wsWinConfig.mouseCaptureEnabled(),
+            winCaptureHotkeysEnabled = wsWinConfig.captureHotkeysEnabled(),
+            winOneCpu = wsWinConfig.oneCpu(),
+            winGpuBridge = winGpuBridgeBanner,
+            installActive = winInstallActive || (running && screen == "INSTALL_STATUS"),
+            installProgress = if (winInstallActive) winInstallLive.percent
+                else if (screen == "INSTALL_STATUS") bootProgress(events, if (booting) mode else "BOOT", false) else 100,
+            winInstall = winInstallLive,
             message = message,
             dialog = dialog,
             recentLabel = buildRecentLabel(),
@@ -634,16 +811,22 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
             storageLabel = storageLabel,
             diskCapacity = if (view == AppView.WS_SETTINGS) {
-                val disk = if (selectedOs == OsKind.WINDOWS) activity.composeWindowsDiskFile() else activity.composeUbuntuDiskFile()
-                disk?.takeIf { it.isFile }?.let { String.format("%.1f %s", it.length().toDouble() / (1L shl 30), gb) }.orEmpty()
+                if (selectedOs == OsKind.WINDOWS && winDiskLogicalGib > 0) {
+                    "$winDiskLogicalGib $gb"
+                } else {
+                    val disk = if (selectedOs == OsKind.WINDOWS) activity.composeWindowsDiskFile() else activity.composeUbuntuDiskFile()
+                    disk?.takeIf { it.isFile }?.let { String.format("%.1f %s", it.length().toDouble() / (1L shl 30), gb) }.orEmpty()
+                }
             } else "",
             availableSpace = if (view == AppView.WS_SETTINGS)
                 String.format("%.1f %s", activity.filesDir.usableSpace.toDouble() / (1L shl 30), gb) else "",
-            windowsRamOptions = windowsRamOptions,
-            windowsMemory = if (view == AppView.WS_SETTINGS && selectedOs == OsKind.WINDOWS)
-                runCatching { windowsResources?.getMethod("windowsRamGib", android.content.Context::class.java)
-                    ?.invoke(null, activity) as? Int }.getOrNull() ?: 0 else 0,
-            windowsRefreshHz = if (p.getInt("windows_refresh_hz", 120) >= 90) 120 else 60,
+            windowsRamOptions = if (windowsRamOptions.isNotEmpty()) windowsRamOptions else winRamPresets,
+            windowsMemory = if (view == AppView.WS_SETTINGS && selectedOs == OsKind.WINDOWS) {
+                val fromQa = runCatching { windowsResources?.getMethod("windowsRamGib", android.content.Context::class.java)
+                    ?.invoke(null, activity) as? Int }.getOrNull() ?: 0
+                if (fromQa > 0) fromQa else wsWinConfig.ramGib()
+            } else 0,
+            windowsRefreshHz = if (p.getInt("windows_refresh_hz", wsWinConfig.refreshHz()) >= 90) 120 else 60,
             platform = "Android " + android.os.Build.VERSION.RELEASE + " · AVF",
             componentsChecked = cm.lastCheckedMs() > 0L,
             components = compUiItems,
@@ -1116,6 +1299,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         if (state.selectedOs == OsKind.WINDOWS) {
             if (gib !in state.windowsRamOptions) return
             prefs.edit().putInt("windows_ram_gib", gib).apply()
+            runCatching {
+                val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+                WindowsWorkspaceConfig.save(activity.filesDir, cfg.withRam(gib))
+            }
         } else prefs.edit().putInt("linux_ram_gib", gib).apply()
         refresh()
     }
@@ -1123,6 +1310,10 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
     override fun setWindowsRefreshHz(hz: Int) {
         val clamped = if (hz >= 90) 120 else 60
         prefs.edit().putInt("windows_refresh_hz", clamped).apply()
+        runCatching {
+            val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+            WindowsWorkspaceConfig.save(activity.filesDir, cfg.withDisplay(cfg.resolutionWidth(), cfg.resolutionHeight(), clamped))
+        }
         if (activity.composeRunning() && state.selectedOs == OsKind.WINDOWS) {
             activity.applySessionRefreshRate(clamped)
         }
@@ -1467,7 +1658,52 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
             }
             activity.composeSelectWorkspace(os == OsKind.WINDOWS)
             if (os == OsKind.WINDOWS) {
-                activity.composeCreateWindows(title)
+                if (!state.createIsoPresent) {
+                    showMessage(strings["live_iso_missing"])
+                    return@requireComponentThen
+                }
+                if (state.winIsoEsd) {
+                    showMessage(strings["win_esd_unsupported"])
+                    return@requireComponentThen
+                }
+                val edition = state.winIsoEditions.firstOrNull { it.index == state.createWinEditionIndex }
+                val resPair = parseResolutionLabel(state.createWinResolution)
+                val cfg = WindowsWorkspaceConfig.Config(
+                    title,
+                    state.createIso,
+                    state.createWinEditionIndex,
+                    edition?.label ?: "Windows 11",
+                    state.createWinLanguage,
+                    state.createWinDriverVersion,
+                    "",
+                    emptyMap(),
+                    resPair.first,
+                    resPair.second,
+                    state.createWinRefreshHz,
+                    state.createWinDiskGib,
+                    false,
+                    state.createWinRamGib,
+                    state.createWinGpuAccel,
+                    state.createWinGpuAccel,
+                    0,
+                    0,
+                    0,
+                    "",
+                    0L,
+                    state.createWinAudio,
+                    state.createWinNetwork,
+                    state.createWinMouseCapture,
+                    state.createWinCaptureHotkeys,
+                    "",
+                    state.createWinOneCpu,
+                )
+                // Persist audio / network / input preferences so the VM session honors them immediately.
+                prefs.edit()
+                    .putBoolean("linux_audio_output_enabled", state.createWinAudio)
+                    .putBoolean("linux_internet_enabled", state.createWinNetwork)
+                    .apply()
+                winInstallStartedWallMs = System.currentTimeMillis()
+                activity.composeStartHybridWindowsInstall(cfg)
             } else {
                 activity.composeCreateUbuntu(title)
             }
@@ -1475,8 +1711,485 @@ class OpenAvfHost(private val activity: MainActivity) : OpenAvfActions {
         }
     }
 
-    override fun cancelInstall() { activity.composeStop(); refresh() }
-    override fun finishInstall() { navigate(AppView.HOME) }
+    override fun setCreateWinEdition(index: Int) {
+        createWinEditionIndex = index
+        refresh()
+    }
+
+    override fun setCreateWinLanguage(lang: String) {
+        createWinLanguage = lang
+        refresh()
+    }
+
+    override fun setCreateWinDriverVersion(version: String) {
+        createWinDriverVersion = version
+        refresh()
+    }
+
+    override fun setCreateWinResolution(res: String) {
+        createWinResolution = res
+        refresh()
+    }
+
+    override fun setCreateWinRefreshHz(hz: Int) {
+        createWinRefreshHz = if (hz >= 90) 120 else 60
+        refresh()
+    }
+
+    override fun setCreateWinDiskGib(gib: Int) {
+        createWinDiskGib = gib
+        refresh()
+    }
+
+    override fun setCreateWinRamGib(gib: Int) {
+        createWinRamGib = gib
+        refresh()
+    }
+
+    override fun setCreateWinOneCpu(one: Boolean) {
+        createWinOneCpu = one
+        refresh()
+    }
+
+    override fun setCreateWinGpuAccel(enabled: Boolean) {
+        createWinGpuAccel = enabled
+        refresh()
+    }
+
+    override fun setCreateWinStep(step: Int) {
+        createWinStep = step.coerceIn(0, 3)
+        refresh()
+    }
+
+    override fun setCreateWinDeviceToggle(key: String, enabled: Boolean) {
+        when (key) {
+            "audio" -> createWinAudio = enabled
+            "network" -> createWinNetwork = enabled
+            "mouseCapture" -> createWinMouseCapture = enabled
+            "captureHotkeys" -> createWinCaptureHotkeys = enabled
+        }
+        refresh()
+    }
+
+    override fun setWinWsTab(index: Int) {
+        winWsTab = index.coerceIn(0, 2)
+        refresh()
+    }
+
+    override fun setWinDeviceToggle(key: String, enabled: Boolean) {
+        runCatching {
+            val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+            val updated = when (key) {
+                "audio" -> {
+                    prefs.edit().putBoolean("linux_audio_output_enabled", enabled).apply()
+                    cfg.withDevices(enabled, cfg.networkEnabled(), cfg.mouseCaptureEnabled(), cfg.captureHotkeysEnabled())
+                }
+                "network" -> {
+                    prefs.edit().putBoolean("linux_internet_enabled", enabled).apply()
+                    cfg.withDevices(cfg.audioEnabled(), enabled, cfg.mouseCaptureEnabled(), cfg.captureHotkeysEnabled())
+                }
+                "mouseCapture" -> {
+                    if (activity.composeRunning()) activity.composeCaptureMouse(enabled)
+                    cfg.withDevices(cfg.audioEnabled(), cfg.networkEnabled(), enabled, cfg.captureHotkeysEnabled())
+                }
+                "captureHotkeys" -> {
+                    if (enabled != activity.composeHotkeys()) activity.composeToggleHotkeys()
+                    cfg.withDevices(cfg.audioEnabled(), cfg.networkEnabled(), cfg.mouseCaptureEnabled(), enabled)
+                }
+                else -> cfg
+            }
+            WindowsWorkspaceConfig.save(activity.filesDir, updated)
+        }
+        refresh()
+    }
+
+    override fun showWinDriverLog() {
+        val banner = state.winGpuBridge
+        val logBody = banner.logText.ifBlank {
+            if (langCode == "ru") "Журнал драйверов пока пуст." else "No driver sync logs recorded yet."
+        }
+        dialog = DialogState.Message(
+            title = strings["gpu_bridge_log_title"],
+            body = banner.title.ifEmpty { banner.detail },
+            monoBlock = logBody,
+        )
+        onDialogConfirm = null
+        refresh()
+    }
+
+    override fun setWinTargetDriverVersion(version: String) {
+        if (activity.composeRunning()) { showMessage(strings["msg_busy"]); return }
+        runCatching {
+            val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+            WindowsWorkspaceConfig.save(activity.filesDir, cfg.withTargetDriverVersion(version))
+        }
+        refresh()
+    }
+
+    override fun setWinGpuAccel(enabled: Boolean) {
+        if (activity.composeRunning()) { showMessage(strings["msg_busy"]); return }
+        runCatching {
+            val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+            WindowsWorkspaceConfig.save(activity.filesDir, cfg.withGpuAccel(enabled))
+        }
+        refresh()
+    }
+
+    override fun setWinResolution(res: String) {
+        val pair = parseResolutionLabel(res)
+        runCatching {
+            val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+            WindowsWorkspaceConfig.save(activity.filesDir, cfg.withDisplay(pair.first, pair.second, cfg.refreshHz()))
+        }
+        refresh()
+    }
+
+    override fun setWinOneCpu(one: Boolean) {
+        if (activity.composeRunning()) { showMessage(strings["msg_busy"]); return }
+        runCatching {
+            val cfg = WindowsWorkspaceConfig.load(activity.filesDir)
+            WindowsWorkspaceConfig.save(activity.filesDir, cfg.withOneCpu(one))
+        }
+        refresh()
+    }
+
+    override fun expandWinDisk(newDiskGib: Int) {
+        if (activity.composeRunning()) { showMessage(strings["msg_busy"]); return }
+        activity.composeExpandWindowsDisk(
+            newDiskGib,
+            Runnable { showMessage(strings["win_disk_expand_ok"]); refresh() },
+            java.util.function.Consumer { err -> showMessage(err); refresh() },
+        )
+    }
+
+    override fun cancelInstall() {
+        dialogConfirm(
+            title = strings["inst_abort_title"],
+            body = strings["inst_abort_body"],
+            confirmLabel = strings["btn_abort"],
+            destructive = true,
+            onConfirm = Runnable {
+                activity.composeCancelWindowsHybrid()
+                winInstallStartedWallMs = 0L
+                activity.composeStop()
+                refresh()
+            },
+        )
+    }
+
+    override fun finishInstall() {
+        activity.composeClearWindowsHybrid()
+        winInstallStartedWallMs = 0L
+        navigate(AppView.HOME)
+    }
+
+    private fun parseResolutionLabel(label: String): Pair<Int, Int> {
+        val m = Regex("(\\d{3,4})\\s*[×xX]\\s*(\\d{3,4})").find(label)
+        val w = m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1920
+        val h = m?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 1200
+        return w to h
+    }
+
+    private fun buildWinInstallState(
+        active: Boolean,
+        preparing: Boolean,
+        prepPhase: String,
+        prepError: String,
+        runtime: WindowsSetupRuntime?,
+        config: WindowsWorkspaceConfig.Config,
+        s: OpenAvfStrings,
+    ): WinInstallLiveState {
+        if (!active) return WinInstallLiveState()
+        val elapsedSec = if (winInstallStartedWallMs > 0L) {
+            ((System.currentTimeMillis() - winInstallStartedWallMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            runtime?.elapsedSeconds() ?: 0L
+        }
+        if (prepError.isNotEmpty()) {
+            return WinInstallLiveState(
+                active = true,
+                stageKey = "ERROR",
+                detail = prepError,
+                percent = 0,
+                elapsedSeconds = elapsedSec,
+                errorMessage = prepError,
+                consoleLines = listOf("[OpenAVF] Preparation error: $prepError"),
+                editionLabel = config.editionName(),
+                language = config.language(),
+                diskSizeGib = config.diskSizeGib(),
+            )
+        }
+        if (preparing) {
+            val written = WindowsSetupDisk.stagingBytesWritten(activity)
+            val expectedTotal = 14.5 * (1L shl 30) // ~7.1 GiB split SWMs + ~7.4 GiB FAT32 write
+            val (pct, detail) = when (prepPhase) {
+                "CHECKING" -> 4 to (if (langCode == "ru") "Проверка установочного ISO и места…" else "Checking ISO and storage…")
+                "COPYING" -> {
+                    val frac = (written.toDouble() / expectedTotal).coerceIn(0.0, 1.0)
+                    val livePct = (5 + (frac * 14.0).toInt()).coerceIn(5, 19)
+                    val gbDone = written.toDouble() / (1L shl 30)
+                    val txt = if (written > 32L * 1024 * 1024) {
+                        if (langCode == "ru") {
+                            String.format(java.util.Locale.US, "Подготовка sparse-диска (%d ГБ) · записано %.1f ГБ", config.diskSizeGib(), gbDone)
+                        } else {
+                            String.format(java.util.Locale.US, "Preparing %d GB sparse disk · %.1f GB written", config.diskSizeGib(), gbDone)
+                        }
+                    } else {
+                        if (langCode == "ru") "Создание sparse-диска (${config.diskSizeGib()} ГБ) и нарезка install.swm…"
+                        else "Creating ${config.diskSizeGib()} GB sparse disk and splitting install.wim…"
+                    }
+                    livePct to txt
+                }
+                "FINALIZING" -> 20 to (if (langCode == "ru") "Запись WinPE, autounattend.xml и проверка GPT…" else "Staging WinPE, autounattend.xml and verifying GPT…")
+                else -> 3 to (if (langCode == "ru") "Подготовка установки…" else "Preparing installation…")
+            }
+            return WinInstallLiveState(
+                active = true,
+                stageKey = "PREP",
+                detail = detail,
+                percent = pct,
+                elapsedSeconds = elapsedSec,
+                consoleLines = listOf(
+                    "[OpenAVF] Edition: ${config.editionName()} (Index ${config.wimIndex()}, ${config.language()})",
+                    "[OpenAVF] Sparse disk: ${config.diskSizeGib()} GiB · RAM: ${config.ramGib()} GiB · GPU accel: ${if (config.gpuAccelEnabled()) "ON" else "OFF"}",
+                    "[OpenAVF] Phase: $prepPhase",
+                ),
+                editionLabel = config.editionName(),
+                language = config.language(),
+                diskSizeGib = config.diskSizeGib(),
+            )
+        }
+        if (runtime != null && runtime.error().isNotEmpty()) {
+            val snap = runtime.installerSnapshot()
+            return WinInstallLiveState(
+                active = true,
+                stageKey = "ERROR",
+                detail = runtime.error(),
+                percent = snap?.overallPercent() ?: 0,
+                elapsedSeconds = elapsedSec,
+                errorMessage = runtime.error(),
+                consoleLines = snap?.consoleLines()?.ifEmpty { listOf("[OpenAVF] Error: ${runtime.error()}") }
+                    ?: listOf("[OpenAVF] Error: ${runtime.error()}"),
+                editionLabel = config.editionName(),
+                language = config.language(),
+                diskSizeGib = config.diskSizeGib(),
+            )
+        }
+        if (runtime != null && runtime.installedBoot()) {
+            return WinInstallLiveState(
+                active = true,
+                stageKey = "FIRST_BOOT",
+                detail = s["inst_first_boot_detail"],
+                percent = 98,
+                elapsedSeconds = elapsedSec,
+                consoleLines = listOf(
+                    "[OpenAVF] WinPE deployment completed and UEFI BCD verified.",
+                    "[OpenAVF] Booting installed Windows 11 ARM64 for first-time setup...",
+                    "[OpenAVF] Waiting for desktop frame...",
+                ),
+                editionLabel = config.editionName(),
+                language = config.language(),
+                diskSizeGib = config.diskSizeGib(),
+            )
+        }
+        val snap: WindowsInstallerProgress.Snapshot? = runtime?.installerSnapshot()
+        if (snap != null && (snap.overallPercent() > 0 || snap.consoleLines().isNotEmpty() || snap.errorMessage().isNotEmpty())) {
+            return WinInstallLiveState(
+                active = true,
+                stageKey = snap.stageKey(),
+                detail = snap.detail(),
+                percent = snap.overallPercent(),
+                dismPercent = snap.dismPercent(),
+                elapsedSeconds = elapsedSec,
+                errorMessage = snap.errorMessage(),
+                consoleLines = snap.consoleLines(),
+                editionLabel = config.editionName(),
+                language = config.language(),
+                diskSizeGib = config.diskSizeGib(),
+            )
+        }
+        return WinInstallLiveState(
+            active = true,
+            stageKey = "INIT",
+            detail = if (langCode == "ru") "Запуск WinPE и инициализация дисков…" else "Booting WinPE and initializing virtual disk…",
+            percent = 21,
+            elapsedSeconds = elapsedSec,
+            consoleLines = listOf(
+                "[OpenAVF] Starting AVF WinPE VM (UEFI + SMP + virtio-blk + driver-sync)...",
+                "[OpenAVF] Waiting for WinPE progress log...",
+            ),
+            editionLabel = config.editionName(),
+            language = config.language(),
+            diskSizeGib = config.diskSizeGib(),
+        )
+    }
+
+    private fun buildPreviewWinInstallState(stage: Int, dismPct: Int, s: OpenAvfStrings): WinInstallLiveState {
+        val isRu = langCode == "ru"
+        return when (stage.coerceIn(0, 5)) {
+            0 -> WinInstallLiveState(
+                active = true, stageKey = "PREP",
+                detail = if (isRu) "Подготовка sparse-диска (32 ГБ) · записано 4.8 ГБ" else "Preparing 32 GB sparse disk · 4.8 GB written",
+                percent = 14, dismPercent = -1f, elapsedSeconds = 42L,
+                consoleLines = listOf("[OpenAVF] Reading Windows11_Client_arm64_en-us_26300_9457.iso", "[OpenAVF] Splitting install.wim -> install.swm"),
+                editionLabel = "Windows 11 Pro", language = "en-US", diskSizeGib = 32,
+            )
+            1 -> WinInstallLiveState(
+                active = true, stageKey = "PARTITION",
+                detail = if (isRu) "Создание разделов EFI (ESP), MSR и NTFS…" else "Creating EFI (ESP), MSR and NTFS partitions…",
+                percent = 28, dismPercent = -1f, elapsedSeconds = 95L,
+                consoleLines = listOf("[OpenAVF] DiskPart: GPT EFI + MSR (16 MB) + NTFS (32 GB)"),
+                editionLabel = "Windows 11 Pro", language = "en-US", diskSizeGib = 32,
+            )
+            2 -> WinInstallLiveState(
+                active = true, stageKey = "DISM",
+                detail = "DISM /Apply-Image · ${dismPct.coerceIn(0, 100)}.0%",
+                percent = 32 + (dismPct.coerceIn(0, 100) * 50) / 100,
+                dismPercent = dismPct.coerceIn(0, 100).toFloat(),
+                elapsedSeconds = 218L,
+                consoleLines = listOf(
+                    "[OpenAVF] Running DISM /Apply-Image /Index:3 /Compact...",
+                    "[===========================${dismPct}%                          ]",
+                ),
+                editionLabel = "Windows 11 Pro", language = "en-US", diskSizeGib = 32,
+            )
+            3 -> WinInstallLiveState(
+                active = true, stageKey = "DRIVERS",
+                detail = if (isRu) "Интеграция VirtIO, брокера и openavf-driver-sync…" else "Injecting VirtIO, broker & openavf-driver-sync…",
+                percent = 87, dismPercent = 100f, elapsedSeconds = 360L,
+                consoleLines = listOf("[OpenAVF] BASE.CMD: viostor.inf + viosock.inf injected", "[OpenAVF] Staged openavf-driver-sync SYSTEM task"),
+                editionLabel = "Windows 11 Pro", language = "en-US", diskSizeGib = 32,
+            )
+            4 -> WinInstallLiveState(
+                active = true, stageKey = "BOOT",
+                detail = if (isRu) "Настройка загрузчика UEFI BCD…" else "Configuring UEFI BCD boot store…",
+                percent = 95, dismPercent = 100f, elapsedSeconds = 402L,
+                consoleLines = listOf("[OpenAVF] BOOTPREP.CMD: bcdboot W:\\Windows /s S: /f UEFI OK"),
+                editionLabel = "Windows 11 Pro", language = "en-US", diskSizeGib = 32,
+            )
+            else -> WinInstallLiveState(
+                active = true, stageKey = "FIRST_BOOT",
+                detail = s["inst_first_boot_detail"],
+                percent = 98, dismPercent = 100f, elapsedSeconds = 440L,
+                consoleLines = listOf("[OpenAVF] WinPE complete. Booting installed Windows 11 ARM64..."),
+                editionLabel = "Windows 11 Pro", language = "en-US", diskSizeGib = 32,
+            )
+        }
+    }
+
+    /**
+     * Never stay silent when GPU acceleration is ON: inspects driver-pack completeness (`complete` vs
+     * `manifest_only`), live MaliBridge state, and guest `openavf-driver-sync` report.
+     */
+    private fun buildWinGpuBridgeBanner(
+        cfg: WindowsWorkspaceConfig.Config,
+        cm: ComponentManager,
+        runtime: WindowsSetupRuntime?,
+        fallbackDriverVer: String,
+    ): WinGpuBridgeBanner {
+        val isRu = langCode == "ru"
+        val ver = cfg.targetDriverVersion().ifEmpty { fallbackDriverVer }
+        val driverDir = if (ver.isNotEmpty()) {
+            cm.storage().versionDir(ComponentCatalog.ID_WINDOWS_DRIVERS, ver).takeIf { it.isDirectory }
+                ?: cm.storage().activeDir(ComponentCatalog.ID_WINDOWS_DRIVERS)
+        } else {
+            cm.storage().activeDir(ComponentCatalog.ID_WINDOWS_DRIVERS)
+        }
+        val manifest = runtime?.activeDriverManifest()
+            ?: WindowsDriverManifest.buildFromDriverDirectory(ver.ifEmpty { "31.0.179.6" }, driverDir)
+        val mavkState = runtime?.mavkBridgeState() ?: "idle"
+        val mavkError = runtime?.mavkBridgeError().orEmpty()
+        val syncStatus = cfg.lastSyncStatus()
+        val logText = buildString {
+            appendLine("=== Driver Pack Audit ===")
+            appendLine("Target version: ${manifest.packVersion()}")
+            appendLine("Completeness: ${manifest.completeness()}")
+            appendLine("Compiled .sys present: ${manifest.hasCompiledSys()}")
+            appendLine("Required files (${manifest.requiredFiles().size}): ${manifest.requiredFiles().joinToString(", ")}")
+            appendLine("Missing files (${manifest.missingFiles().size}): ${manifest.missingFiles().joinToString(", ")}")
+            appendLine()
+            appendLine("=== MaliBridge Host Status ===")
+            appendLine("GPU accel enabled: ${cfg.gpuAccelEnabled()}")
+            appendLine("MaliBridge state: $mavkState")
+            if (mavkError.isNotEmpty()) appendLine("MaliBridge error: $mavkError")
+            appendLine()
+            appendLine("=== Guest openavf-driver-sync ===")
+            appendLine("Last status: ${syncStatus.ifEmpty { "not_reported_yet" }}")
+            if (cfg.lastSyncLog().isNotBlank()) {
+                appendLine(cfg.lastSyncLog().trim())
+            }
+        }.trim()
+
+        if (!cfg.gpuAccelEnabled()) {
+            return WinGpuBridgeBanner(
+                severity = "none",
+                title = if (isRu) "Графическое ускорение выключено" else "Graphics acceleration disabled",
+                detail = if (isRu) "Используется базовый видеовывод (H.264)." else "Using basic display output (H.264).",
+                logText = logText,
+            )
+        }
+        if (manifest.completeness() == WindowsDriverManifest.MISSING_PACK) {
+            return WinGpuBridgeBanner(
+                severity = "error",
+                title = if (isRu) "Графический мост не активен: не установлен пакет драйверов"
+                else "GPU bridge inactive: Windows driver pack not installed",
+                detail = if (isRu) "Скачайте «Драйверы Windows» во вкладке «Компоненты»."
+                else "Download Windows Drivers in the Components tab.",
+                logText = logText,
+            )
+        }
+        if (!manifest.isComplete()) {
+            val missCount = manifest.missingFiles().size
+            val previewList = manifest.missingFiles().take(3).joinToString(", ")
+            return WinGpuBridgeBanner(
+                severity = "warn",
+                title = if (isRu) "Графический мост не активен: в пакете v${manifest.packVersion()} нет скомпилированных бинарников драйвера"
+                else "GPU bridge inactive: pack v${manifest.packVersion()} has no compiled driver binaries",
+                detail = if (isRu) "Отсутствует $missCount файлов из uavfgpu.inf ($previewList…). Работает базовый вывод."
+                else "Missing $missCount files from uavfgpu.inf ($previewList…). Using basic display output.",
+                logText = logText,
+            )
+        }
+        if (mavkState == "failed") {
+            return WinGpuBridgeBanner(
+                severity = "error",
+                title = if (isRu) "Ошибка запуска MaliBridge" else "MaliBridge failed to start",
+                detail = mavkError.ifEmpty { if (isRu) "Мост GPU отключился; активен резервный вывод." else "GPU bridge disconnected; fallback display active." },
+                logText = logText,
+            )
+        }
+        if (syncStatus.startsWith("error:") || syncStatus.startsWith("pnputil_exit_")) {
+            return WinGpuBridgeBanner(
+                severity = "error",
+                title = if (isRu) "Ошибка установки драйвера в Windows ($syncStatus)" else "Windows driver install error ($syncStatus)",
+                detail = if (isRu) "Откройте журнал для подробностей openavf-driver-sync." else "Open the log for openavf-driver-sync details.",
+                logText = logText,
+            )
+        }
+        if (mavkState == "connected") {
+            return WinGpuBridgeBanner(
+                severity = "ok",
+                title = if (isRu) "Графический мост MaliBridge активен (v${manifest.packVersion()})"
+                else "MaliBridge GPU active (v${manifest.packVersion()})",
+                detail = if (isRu) "Аппаратное ускорение подключено." else "Hardware acceleration connected.",
+                logText = logText,
+            )
+        }
+        if (runtime != null && runtime.installedBoot() && runtime.hasDisplayedFrame() && mavkState != "connected") {
+            return WinGpuBridgeBanner(
+                severity = "warn",
+                title = if (isRu) "Гостевой WDDM-драйвер не подключился к мосту" else "Guest WDDM driver did not connect to GPU bridge",
+                detail = if (isRu) "Состояние моста: $mavkState. Проверьте журнал синхронизации." else "Bridge state: $mavkState. Check sync log.",
+                logText = logText,
+            )
+        }
+        return WinGpuBridgeBanner(
+            severity = "ok",
+            title = if (isRu) "Пакет драйверов v${manifest.packVersion()} готов" else "Driver pack v${manifest.packVersion()} complete",
+            detail = if (isRu) "Мост GPU запустится вместе с Windows." else "GPU bridge will start with Windows.",
+            logText = logText,
+        )
+    }
 
     override fun dismissDialog() {
         dialog = null
